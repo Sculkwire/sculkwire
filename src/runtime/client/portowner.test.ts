@@ -30,7 +30,8 @@ describe("listeningInodes", () => {
 });
 
 describe("portOwner", () => {
-  it("names the process whose descriptor is the listening socket, with its command line and folder", async () => {
+  // The owner lookup reads Linux /proc; Windows symlinks read back with backslashes and are never looked up there.
+  it.skipIf(process.platform === "win32")("names the process whose descriptor is the listening socket, with its command line and folder", async () => {
     const proc = await mkdtemp(join(tmpdir(), "sculkwire-proc-"));
     cleanup.push(() => rm(proc, { recursive: true, force: true }));
     await mkdir(join(proc, "net"));
