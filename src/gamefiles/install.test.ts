@@ -20,12 +20,14 @@ describe("activeUserDir", () => {
   async function users(profiles: Record<string, Record<string, number>>): Promise<string> {
     const root = await mkdtemp(join(tmpdir(), "sw-users-"));
     dirs.push(root);
+    // One base time for every file, so equal ages are equal times (a tie).
+    const now = Date.now();
     for (const [name, files] of Object.entries(profiles)) {
       const pe = join(root, name, "games", "com.mojang", "minecraftpe");
       await mkdir(pe, { recursive: true });
       for (const [file, days] of Object.entries(files)) {
         await writeFile(join(pe, file), "");
-        const at = new Date(Date.now() - days * 86_400_000);
+        const at = new Date(now - days * 86_400_000);
         await utimes(join(pe, file), at, at);
       }
     }
@@ -41,6 +43,11 @@ describe("activeUserDir", () => {
 
   it("picks the account the game last started in", async () => {
     const root = await users({ "1234": { "telemetry_info.json": 0 }, "5678": { "telemetry_info.json": 3 }, Shared: { "NonAssertErrorLog.txt": 4 } });
+    expect(await activeUserDir(root)).toBe(mojang(root, "1234"));
+  });
+
+  it("keeps the account on a tie with the shared folder, so a signed-in player never loses their worlds to it", async () => {
+    const root = await users({ "1234": { "telemetry_info.json": 1 }, Shared: { "telemetry_info.json": 1 } });
     expect(await activeUserDir(root)).toBe(mojang(root, "1234"));
   });
 

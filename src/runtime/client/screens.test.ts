@@ -892,7 +892,10 @@ describe("Save & Quit before a stop", () => {
    * number) that show no focus at all, as a missed frame would. Down and Up move the focus; Return on Save & Quit
    * leaves the world, Return anywhere else is recorded.
    */
-  function focusMenu(blank: number[] = [], opts: { iconPicture?: boolean; quitControl?: boolean; quietReads?: number } = {}) {
+  function focusMenu(
+    blank: number[] = [],
+    opts: { iconPicture?: boolean; quitControl?: boolean; quietReads?: number; earlyFailures?: number; logAfterQuit?: boolean } = {},
+  ) {
     const buttons = [0, 1, 2, 3].map((i) => ({ x: 115, y: 150 + i * 62, width: 334, height: 50 }));
     const icons = { x: 200, y: 410, width: 44, height: 44 };
     let focus = 0;
@@ -903,6 +906,7 @@ describe("Save & Quit before a stop", () => {
     let clock = 0;
     let quiet = opts.quietReads ?? 0;
     let logged = false;
+    let early = opts.earlyFailures ?? 0;
     const draw = (): Buffer => {
       const width = 960;
       const height = 540;
@@ -927,6 +931,11 @@ describe("Save & Quit before a stop", () => {
         // While the game saves after Save & Quit, the agent's screen reads fail (`quietReads` of them).
         if (left && quiet > 0) {
           quiet--;
+          throw new Error("internal error: the handler faulted inside the game's frame");
+        }
+        // On the pause menu, before anything was pressed: `earlyFailures` reads fault (the game busy).
+        if (!left && early > 0) {
+          early--;
           throw new Error("internal error: the handler faulted inside the game's frame");
         }
         return left ? { name: "start_screen", stack: ["start_screen"], modal: false } : { name: "pause_screen", stack: ["pause_screen"], modal: false };
@@ -954,7 +963,7 @@ describe("Save & Quit before a stop", () => {
     const io: RecoveryIO = {
       // Once the world is gone the engine log names the start screen (read once, as the log is read in chunks).
       readLog: async () => {
-        if (!left || logged) return "";
+        if (!opts.logAfterQuit || !left || logged) return "";
         logged = true;
         return at("12:00:30:000", "GUI", "Created 'start.start_screen' screen in 1.0ms");
       },
@@ -988,10 +997,18 @@ describe("Save & Quit before a stop", () => {
   });
 
   it("ends left when the agent's UI never answers again after Save & Quit but the engine log shows the start screen", async () => {
-    const menu = focusMenu([], { quietReads: Number.POSITIVE_INFINITY });
+    const menu = focusMenu([], { quietReads: Number.POSITIVE_INFINITY, logAfterQuit: true });
     const result = await leaveWorld(menu.io, { screens: screensFromUi({ name: "pause_screen", stack: ["pause_screen"], modal: false }, NO_SCREENS) });
     expect(result).toMatchObject({ left: true });
     expect(menu.keys).toEqual(["Down", "Down", "Down", "Down", "Up", "Return"]);
+  });
+
+  it("waits out failed screen reads before Save & Quit on a game no host mouse reaches, then saves", async () => {
+    const menu = focusMenu([], { earlyFailures: 4 });
+    const result = await leaveWorld(menu.io, { screens: screensFromUi({ name: "pause_screen", stack: ["pause_screen"], modal: false }, NO_SCREENS) });
+    expect(result.left).toBe(true);
+    expect(menu.keys).toEqual(["Down", "Down", "Down", "Down", "Up", "Return"]);
+    expect(result.steps.some((s) => s.includes("stopped answering"))).toBe(false);
   });
 
   it("never moves back up on a frame that shows no focus, so a missed frame cannot land Return on Browse Add-ons!", async () => {

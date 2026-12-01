@@ -1110,21 +1110,29 @@ export async function leaveWorld(io: RecoveryIO, opts: LeaveOptions = {}): Promi
       if (screen) {
         screens = screensFromUi(screen, screens);
         uiFailures = 0;
-      } else if (quitSentAt !== undefined) {
-        // After Save & Quit was pressed the game saves the world on its main thread, and the agent's UI does not
-        // answer (or a screen read faults while the world goes away): that is the save in progress. Nothing is pressed
-        // meanwhile, and the game is never given up on before the deadline.
-        if (!savingNoted) {
-          savingNoted = true;
-          steps.push("the agent's UI does not answer after Save & Quit: the game is saving, waiting for it");
-        }
-        // The engine log may already say the world is gone (the start or Play screen): that is the save done.
+      } else if (quitSentAt !== undefined || ++uiFailures >= 2) {
+        // With the agent's UI quiet, the engine log may already say the world is gone (the start or Play screen).
         const logged = currentScreen(screens);
         if (!screens.inWorld && (logged === "start" || logged === "play" || logged === "disconnect")) return done(true);
-        if (io.now() > deadline) return done(false, `the game did not leave the world within ${Math.round(timeoutMs / 1000)} s (it went quiet after Save & Quit)`);
-        await io.sleep(500);
-        continue;
-      } else if (++uiFailures >= 2) {
+        if (quitSentAt !== undefined) {
+          // After Save & Quit was pressed the game saves the world on its main thread, and the agent's UI does not
+          // answer (or a screen read faults while the world goes away): that is the save in progress. Nothing is
+          // pressed meanwhile, and the game is never given up on before the deadline.
+          if (!savingNoted) {
+            savingNoted = true;
+            steps.push("the agent's UI does not answer after Save & Quit: the game is saving, waiting for it");
+          }
+          if (io.now() > deadline) return done(false, `the game did not leave the world within ${Math.round(timeoutMs / 1000)} s (it went quiet after Save & Quit)`);
+          await io.sleep(500);
+          continue;
+        }
+        if (io.click === undefined) {
+          // No host mouse reaches this game (a background window): the agent is the only way to Save & Quit, so failed
+          // reads (a screen read can fault while the game is busy) are waited out, not taken for a lost agent.
+          if (io.now() > deadline) return done(false, `the agent's UI did not answer for ${Math.round(timeoutMs / 1000)} s and nothing else reaches this game`);
+          await io.sleep(500);
+          continue;
+        }
         uiDown = true;
         steps.push("the agent's UI stopped answering: back to the log and the keyboard route");
       }

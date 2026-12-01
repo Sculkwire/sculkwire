@@ -4,6 +4,8 @@ Release notes for sculkwire. Each `## vX.Y.Z` section becomes the GitHub release
 
 ## Unreleased
 
+- Save & Quit on a game no host mouse reaches (retail in a desktop window) no longer gives up after two failed screen reads through the in-game agent before anything was pressed: the agent is the only way in there, so failed reads (a read can fault while the game is busy) are waited out until the stop's 45 s, and the engine log ends the wait once it shows the start screen.
+
 ## v0.1.15
 
 - Save & Quit no longer gives up while the game saves: after Save & Quit is pressed the in-game agent's screen reads go quiet (or fail once) while the game writes the world, which sculkwire took for a lost agent, and it then closed the game in the middle of its save. It now waits for the menu to come back, up to the stop's 45 s. Seen on retail 1.26.63 in 2 of 4 rejoins and one `game_stop` before the fix; after it, 5 rejoins and a `game_stop` all saved.
