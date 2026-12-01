@@ -69,6 +69,9 @@ export interface ValidateOptions {
   tscPath?: string;
   /** Unsaved contents by absolute path (used by validateText). */
   overlay?: Map<string, string>;
+  /** Absolute file path: the per-file checks (JSON syntax, schema) run on it alone; project checks still see every pack
+   * (used by validateText, which reports that one file). */
+  focus?: string;
 }
 
 /** The options `validate_pack`/`validate_file` and `sculk validate` take, under their MCP names. */
@@ -322,7 +325,7 @@ export async function validateProject(rootArg: string, callOpts: ValidateOptions
   for (const pack of packs) {
     for (const rel of pack.files) {
       filesChecked++;
-      if (!JSON_EXT.test(rel)) continue;
+      if (!JSON_EXT.test(rel) || (opts.focus !== undefined && resolve(pack.dir, rel) !== opts.focus)) continue;
       const doc = await ctx.json(pack, rel);
       if (!doc) continue;
       for (const check of run) await check.file?.(env, pack, rel, doc);
@@ -382,7 +385,7 @@ export async function validateText(path: string, text: string | undefined, opts:
     const { ok, summary } = verdict(diagnostics, opts.failOn);
     return { root, target: { channel: opts.channel ?? "stable" }, ok, packs: [], filesChecked: 1, checks: ["json"], diagnostics, summary, schemaSources: {} };
   }
-  const r = await validateProject(root, { ...opts, overlay, regolith: "source" });
+  const r = await validateProject(root, { ...opts, overlay, regolith: "source", focus: abs });
   const file = toPosix(relative(root, abs));
   const diagnostics = r.diagnostics.filter((d) => d.file === file);
   const schemaSources: Record<string, string> = {};

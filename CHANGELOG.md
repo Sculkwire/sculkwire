@@ -5,6 +5,8 @@ Release notes for sculkwire. Each `## vX.Y.Z` section becomes the GitHub release
 ## Unreleased
 
 - One Escape through the in-game agent (`game_ui` key, and sculkwire's own chat typing) closes the chat as a player's does. The agent's Escape reached the chat's text box first, which only ended its editing, so the chat stayed open until a second Escape; now a second one is sent only when the chat is still in front after the first had its time, never on another screen (where it would open the pause menu).
+- `validate_pack` and `validate_file` no longer report thousands of false errors with the rockide schemas. A feature file is checked against its own feature kind only, not every kind (each used to add a "missing required property" per kind and cut the rest off at 20); a file that names no kind gets one "needs one of" error. Also accepted now, as the game loads them: `minecraft:selection_box: true`/`false` on blocks, flat `match_tool` loot conditions (`count`, `minecraft:match_tool_filter_all/any/none` beside `condition`), and identifiers with a path in the name (`ns:folder/name`, in features, feature rules and elsewhere). On one large Regolith add-on, 5874 errors became the 22 real ones.
+- Validation with the rockide schemas is faster: a schema compiles only the `format_version` the file uses, and each schema file it reaches loads once before the compile. One large add-on went from 6.4 s to 2.4 s for the first `validate_pack` in a process (about 1 s after that). `validate_file` and `sculk validate <file>` check only that file's schema: `sculk validate <file>` went from 15.5 s to 1.3 s. It also no longer holds 4 GB of memory and spends 9 s closing.
 
 ## v0.1.14
 

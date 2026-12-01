@@ -12,6 +12,7 @@ import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { setFlagsFromString } from "node:v8";
 import { Ajv, type ErrorObject, type SchemaValidateFunction, type ValidateFunction } from "ajv";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { errorMessage } from "../core/errors.ts";
@@ -25,6 +26,7 @@ import { listEngineSchemas, readSchemaJson } from "../knowledge/metadata.ts";
 import { rockideLatestVersion, rockideRoutes } from "../knowledge/rockide.ts";
 import { type FileKind, formatVersionOf, versionTuple } from "./classify.ts";
 import { expandFormatVersions, inRanges, RANGE_KEYWORD, type VersionRange } from "./formatrange.ts";
+import { discriminatedUnions, widenContradictoryTypes } from "./schemapatch.ts";
 import type { Finding } from "./context.ts";
 import { type JsonDocument, parsePointer, pointerJoin, rangeAtPointer } from "./jsonc.ts";
 
@@ -59,7 +61,7 @@ export function engineSchemasBase(opts: SchemaOptions): string | undefined {
 }
 
 const MAX_ERRORS_PER_FILE = 20;
-const CALIBRATION_VERSION = 5;
+const CALIBRATION_VERSION = 6;
 
 interface EngineRoot {
   kind: FileKind;
@@ -367,6 +369,17 @@ function blockStateValues(schema: JsonObject): void {
   }
 }
 
+/** Every `$ref` string in a schema (data keywords skipped). */
+function* refsOf(node: unknown): Generator<string> {
+  if (Array.isArray(node)) {
+    for (const v of node) yield* refsOf(v);
+    return;
+  }
+  if (!isPlainObject(node)) return;
+  if (typeof node.$ref === "string") yield node.$ref;
+  for (const [k, v] of Object.entries(node)) if (k !== "enum" && k !== "const" && k !== "default" && k !== "examples" && k !== "defaultSnippets") yield* refsOf(v);
+}
+
 /**
  * `oneOf` -> `anyOf`. Bedrock schemas use `oneOf` for "one of these shapes" with overlapping branches (a filter
  * test object also matches the filter-group map); the game takes the first shape that fits, so exactly-one
@@ -406,7 +419,8 @@ function tupleItems(node: unknown): void {
 }
 
 /** Loot `match_tool` conditions take their fields directly on the condition (Mojang docs; BDS loads it);
- * Rockide only accepts them nested under a `match_tool` key. Its `count`, `durability` and enchantment `levels`
+ * Rockide 0.1 only accepts them nested under a `match_tool` key, and rockide 0.2 checks the flat condition against
+ * `match_tool` fields that leave out `condition` itself. Its `count`, `durability` and enchantment `levels`
  * also take a number or `{range_min, range_max}` (Mojang docs, LootTableConditions), not only `{min, max}`. */
 function flatMatchTool(schema: JsonObject): void {
   const defs = (schema.$defs as JsonObject | undefined) ?? {};
@@ -426,22 +440,41 @@ function flatMatchTool(schema: JsonObject): void {
   for (const branch of (schema.allOf as JsonObject[]) ?? []) {
     const cond = ((branch.if as JsonObject)?.properties as JsonObject)?.condition as JsonObject | undefined;
     const then = branch.then as JsonObject | undefined;
-    if (cond?.const === "match_tool" && then && typeof then === "object") {
-      const props = (then.properties ??= {}) as JsonObject;
-      for (const k of Object.keys(fields)) if (!(k in props)) props[k] = { $ref: `#/$defs/match_tool/properties/${k}` };
-      then.required = ["condition"];
+    if (cond?.const !== "match_tool" || !isPlainObject(then)) continue;
+    if (then.$ref === "#/$defs/match_tool") {
+      // rockide 0.2: the condition is the match_tool object itself.
+      if (isPlainObject(defs.match_tool) && isPlainObject(defs.match_tool.properties)) defs.match_tool.properties.condition ??= true;
+      continue;
     }
+    const props = (then.properties ??= {}) as JsonObject;
+    for (const k of Object.keys(fields)) if (!(k in props)) props[k] = { $ref: `#/$defs/match_tool/properties/${k}` };
+    then.required = ["condition"];
   }
+}
+
+/** Rockide's identifier pattern leaves `/` out of the name; the game takes it (`minecraft:trail_ruins/tower/tower_top`
+ * in Mojang's jigsaw docs, feature and feature rule ids like `ns:folder/name` load on BDS). */
+function identifierPath(schema: JsonObject): void {
+  if (schema.pattern === "^[a-zA-Z0-9._%+-]+:[a-zA-Z0-9._%+-]+$") schema.pattern = "^[a-zA-Z0-9._%+-]+:[a-zA-Z0-9._%+/-]+$";
 }
 
 interface SourceRuntime {
   ajv: Ajv;
   sourceRoot: string | undefined;
   rockide: boolean;
+  /** Compiled validators by schema URI (a routed root: one per set of selected version branches). */
   compiled: Map<string, Promise<ValidateFunction>>;
+  /** Loaded root schemas and their format_version routes. */
+  roots: Map<string, Promise<{ schema: JsonObject; routes: VersionRoute[] }>>;
+  /** Schema files added ahead of a compile, by URI. */
+  preloaded: Map<string, Promise<JsonObject>>;
 }
 
 function makeAjv(dialect: "draft-07" | "2020-12"): Ajv {
+  // V8's Maglev tier keeps gigabytes of native memory for the thousands of `validateN` functions Ajv generates from
+  // rockide's schemas (measured on Node 26: 4.2 GB RSS against a 0.5 GB heap for one add-on, then 9 s of teardown
+  // when the process exits). Leaving those functions to the other tiers costs no measurable speed.
+  setFlagsFromString("--maglev-filter=-validate*");
   const opts = {
     strict: false,
     allErrors: true,
@@ -452,6 +485,8 @@ function makeAjv(dialect: "draft-07" | "2020-12"): Ajv {
     unicodeRegExp: false,
     logger: false as const,
     inlineRefs: false,
+    // Ajv's code optimizer costs a fifth of the compile time and makes the generated validators no faster here.
+    code: { optimize: false },
   };
   const ajv = dialect === "2020-12" ? new Ajv2020(opts) : new Ajv(opts);
   // Rockide gates removed fields per format_version with `deprecated`, and the engine dump marks removed block
@@ -480,12 +515,47 @@ class SchemaRuntime {
     let r = this.runtimes.get(key);
     if (!r) {
       const ajv = makeAjv(dialect);
-      r = { ajv, sourceRoot, rockide, compiled: new Map() };
+      r = { ajv, sourceRoot, rockide, compiled: new Map(), roots: new Map(), preloaded: new Map() };
       const rt = r;
       ajv.opts.loadSchema = (uri: string) => this.load(uri, rt);
       this.runtimes.set(key, r);
     }
     return r;
+  }
+
+  /**
+   * Load and add every schema file `schema` reaches through `$ref`, before it compiles. Ajv's `compileAsync` loads one
+   * missing file per failed compile and then starts the compile over, which for rockide's entity schemas (hundreds of
+   * component files) multiplied the compile time.
+   */
+  private async preload(schema: JsonObject, rt: SourceRuntime): Promise<void> {
+    const seen = new Set<string>();
+    let frontier: JsonObject[] = [schema];
+    while (frontier.length) {
+      const next = new Set<string>();
+      for (const s of frontier) {
+        for (const ref of refsOf(s)) {
+          const uri = ref.split("#")[0] as string;
+          if (uri.startsWith("file:") && !seen.has(uri)) {
+            seen.add(uri);
+            next.add(uri);
+          }
+        }
+      }
+      frontier = await Promise.all(
+        [...next].map((uri) => {
+          let p = rt.preloaded.get(uri);
+          if (!p) {
+            p = this.load(uri, rt).then((loaded) => {
+              if (!rt.ajv.refs[uri] && !rt.ajv.schemas[uri]) rt.ajv.addSchema(loaded);
+              return loaded;
+            });
+            rt.preloaded.set(uri, p);
+          }
+          return p;
+        }),
+      );
+    }
   }
 
   private async load(uri: string, rt: SourceRuntime): Promise<JsonObject> {
@@ -497,32 +567,74 @@ class SchemaRuntime {
     await absolutizeRefs(schema, path, rt.sourceRoot);
     if (/[\\/]server[\\/]block[\\/][^\\/]+[\\/]States\.json$/.test(path)) blockStateValues(schema);
     oneOfToAnyOf(schema);
+    widenContradictoryTypes(schema);
+    discriminatedUnions(schema);
     if (rt.rockide) {
+      const posix = path.split("\\").join("/");
       expandFormatVersions(schema, rt.sourceRoot ? await rockideLatestVersion(rt.sourceRoot) : undefined);
-      if (path.split("\\").join("/").endsWith("/server/loot_table/condition.json")) flatMatchTool(schema);
+      if (posix.endsWith("/server/loot_table/condition.json")) flatMatchTool(schema);
+      if (posix.endsWith("/vanilla/definition/identifier.json")) identifierPath(schema);
       await vscodeMerge(schema);
       tupleItems(schema);
     }
     return schema;
   }
 
-  async validator(choice: SchemaChoice, opts: SchemaOptions): Promise<ValidateFunction> {
+  /**
+   * The validator for one document. A root schema that routes by `format_version` (`allOf: [{if: {properties:
+   * {format_version}}, then}]`, rockide's per-version folders) compiles only the branches the document's
+   * `format_version` selects, so one file costs its own version's schemas instead of every version's.
+   */
+  async validator(choice: SchemaChoice, opts: SchemaOptions, formatVersion?: unknown): Promise<ValidateFunction> {
     const rockide = choice.source === "rockide";
     const sourceRoot = rockide ? opts.rockideSchemasDir : engineSchemasBase(opts);
     // Rockide writes JSON Schema 2020-12; the engine dump is draft-07.
     const rt = this.runtime(`${choice.source}|${sourceRoot}`, rockide ? "2020-12" : "draft-07", sourceRoot, rockide);
     const uri = pathToFileURL(choice.file).href;
-    let p = rt.compiled.get(uri);
+    let root = rt.roots.get(uri);
+    if (!root) {
+      root = this.load(uri, rt).then((schema) => ({ schema, routes: versionRoutes(schema, rt.ajv) }));
+      rt.roots.set(uri, root);
+    }
+    const { schema, routes } = await root;
+    const probe = formatVersion === undefined ? {} : { format_version: formatVersion };
+    const picked = routes.filter((r) => r.test(probe)).map((r) => r.index);
+    const key = routes.length ? `${uri}?branches=${picked.join(",")}` : uri;
+    let p = rt.compiled.get(key);
     if (!p) {
       p = (async () => {
-        const existing = rt.ajv.getSchema(uri);
-        if (existing) return existing;
-        return rt.ajv.compileAsync(await this.load(uri, rt));
+        const routed = new Set(routes.map((r) => r.index));
+        const variant = routes.length ? structuredClone(schema) : schema;
+        if (routes.length) {
+          variant.$id = key;
+          variant.allOf = (schema.allOf as unknown[]).filter((_, i) => !routed.has(i) || picked.includes(i));
+        }
+        await this.preload(variant, rt);
+        return (routes.length ? undefined : rt.ajv.getSchema(uri)) ?? rt.ajv.compileAsync(variant);
       })();
-      rt.compiled.set(uri, p);
+      rt.compiled.set(key, p);
     }
     return p;
   }
+}
+
+interface VersionRoute {
+  /** Index of the branch in the root's `allOf`. */
+  index: number;
+  /** Its `if`, compiled: whether a document with this `format_version` takes the branch. */
+  test: ValidateFunction;
+}
+
+/** The `allOf` branches of a root schema whose `if` looks at `format_version` alone. */
+function versionRoutes(schema: JsonObject, ajv: Ajv): VersionRoute[] {
+  const routes: VersionRoute[] = [];
+  for (const [index, branch] of (Array.isArray(schema.allOf) ? schema.allOf : []).entries()) {
+    const cond = isPlainObject(branch) ? branch.if : undefined;
+    if (!isPlainObject(cond) || !isPlainObject(cond.properties) || !("then" in branch)) continue;
+    if (Object.keys(cond.properties).join() !== "format_version" || Object.keys(cond).some((k) => k !== "properties" && k !== "required")) continue;
+    routes.push({ index, test: ajv.compile(cond) });
+  }
+  return routes;
 }
 
 const runtime = new SchemaRuntime();
@@ -565,14 +677,14 @@ export function reduceErrors(errors: readonly ErrorObject[]): ErrorObject[] {
   );
   const deeper = (p: string): boolean => es.some((o) => o.instancePath.startsWith(`${p}/`) && !WRAPPERS[o.keyword]);
   es = es.filter((e) => !(ALTERNATIVE[e.keyword] && deeper(e.instancePath)));
-  // additionalProperties cascades from an anyOf branch that is not the explanation
-  es = es.filter(
-    (e) =>
-      !(
-        e.keyword === "additionalProperties" &&
-        es.some((o) => o.keyword !== "additionalProperties" && o.instancePath.startsWith(`${e.instancePath}/`))
-      ),
-  );
+  // additionalProperties / unevaluatedProperties cascades: a property flagged at one path while errors inside that
+  // same property explain it (another anyOf branch checked it, or the subschema that evaluates it failed)
+  es = es.filter((e) => {
+    const prop = e.keyword === "additionalProperties" ? e.params.additionalProperty : e.keyword === "unevaluatedProperties" ? e.params.unevaluatedProperty : undefined;
+    if (prop === undefined) return true;
+    const inside = pointerJoin(e.instancePath, String(prop));
+    return !es.some((o) => o.keyword !== e.keyword && under(inside, o.instancePath));
+  });
   // propertyNames failures that a `deprecated` error already explains
   es = es.filter(
     (e) =>
@@ -583,20 +695,23 @@ export function reduceErrors(errors: readonly ErrorObject[]): ErrorObject[] {
         )
       ),
   );
-  // merge type/enum/const alternatives at the same path into one error
+  // merge type/enum/const alternatives at the same path into one error, and `required` alternatives of one anyOf
+  // (a document that names none of a discriminated union's branches) into one "needs one of"
   const out: ErrorObject[] = [];
   const merged = new Map<string, ErrorObject>();
   const seen = new Set<string>();
   for (const e of es) {
-    if (ALTERNATIVE[e.keyword]) {
-      const prev = merged.get(e.instancePath);
+    const anyOfRequired = e.keyword === "required" && /\/anyOf\/\d+\/required$/.test(e.schemaPath);
+    if (ALTERNATIVE[e.keyword] || anyOfRequired) {
+      const mergeKey = anyOfRequired ? `${e.instancePath}|${e.schemaPath.replace(/\/anyOf\/\d+\/required$/, "")}|required` : e.instancePath;
+      const prev = merged.get(mergeKey);
       if (prev) {
         const alts = (prev.params.alternatives as ErrorObject[]) ?? [prev];
         prev.params = { ...prev.params, alternatives: [...alts, e] };
         continue;
       }
       const copy = { ...e, params: { ...e.params } };
-      merged.set(e.instancePath, copy);
+      merged.set(mergeKey, copy);
       out.push(copy);
       continue;
     }
@@ -638,7 +753,7 @@ export function toIssue(e: ErrorObject, base: string, kindKey: string): SchemaIs
     case "enum":
     case "const": {
       const alts = (e.params.alternatives as ErrorObject[] | undefined) ?? [e];
-      const expected = [...new Set(alts.map(expectation))].join(" or ");
+      const expected = [...new Set(alts.flatMap((a) => (a.keyword === "type" ? String(a.params.type).split(",") : [expectation(a)])))].join(" or ");
       return {
         keyword: alts.some((a) => a.keyword === "type") ? "type" : e.keyword,
         pointer,
@@ -647,7 +762,17 @@ export function toIssue(e: ErrorObject, base: string, kindKey: string): SchemaIs
       };
     }
     case "required": {
-      const missing = String(e.params.missingProperty);
+      const alts = ((e.params.alternatives as ErrorObject[] | undefined) ?? [e]).map((a) => String(a.params.missingProperty));
+      if (alts.length > 1) {
+        const named = alts.slice(0, 8).map((p) => `"${p}"`).join(", ");
+        return {
+          keyword: "required",
+          pointer,
+          message: `${where(pointer)}: needs one of ${named}${alts.length > 8 ? `, ... (${alts.length} properties)` : ""}`,
+          signatures: [`${cat}|required|${[...alts].sort().join("/")}`],
+        };
+      }
+      const missing = alts[0] as string;
       return {
         keyword: "required",
         pointer,
@@ -717,9 +842,9 @@ export interface EvaluateResult {
 
 /** Errors of one document against its schema, reduced to issues. Throws if the schema cannot compile. */
 export async function evaluate(value: unknown, choice: SchemaChoice, kindKey: string, opts: SchemaOptions): Promise<EvaluateResult> {
-  const validate = await runtime.validator(choice, opts);
   let instance: unknown = value;
   for (const s of parsePointer(choice.pointer)) instance = (instance as JsonObject)[s];
+  const validate = await runtime.validator(choice, opts, isPlainObject(instance) ? instance.format_version : undefined);
   const key = `${choice.source}:${kindKey}`;
   validate(instance);
   let reduced = reduceErrors(validate.errors ?? []);
@@ -735,8 +860,9 @@ export async function evaluate(value: unknown, choice: SchemaChoice, kindKey: st
     older.sort((a, b) => compareTuples(versionTuple(a), versionTuple(b)));
     const to = older[older.length - 1];
     if (to) {
-      validate({ ...(instance as JsonObject), format_version: to });
-      reduced = reduceErrors(validate.errors ?? []);
+      const fallbackValidate = await runtime.validator(choice, opts, to);
+      fallbackValidate({ ...(instance as JsonObject), format_version: to });
+      reduced = reduceErrors(fallbackValidate.errors ?? []);
       fallback = { from: fv, to };
     }
   }
@@ -755,7 +881,7 @@ export async function knownFormatVersions(packKind: PackKind, rel: string, kind:
   const rockide = await rockideChoice(packKind, rel, opts);
   if (rockide) {
     try {
-      const validate = await runtime.validator(rockide, opts);
+      const validate = await runtime.validator(rockide, opts, "sculkwire:none");
       validate({ ...value, format_version: "sculkwire:none" });
       const e = (validate.errors ?? []).find((x) => x.instancePath === "/format_version" && x.keyword === "enum");
       for (const v of (e?.params.allowedValues as unknown[] | undefined) ?? []) if (typeof v === "string" && versionTuple(v).length) found.add(v);
