@@ -892,7 +892,7 @@ describe("Save & Quit before a stop", () => {
    * number) that show no focus at all, as a missed frame would. Down and Up move the focus; Return on Save & Quit
    * leaves the world, Return anywhere else is recorded.
    */
-  function focusMenu(blank: number[] = [], opts: { iconPicture?: boolean; quitControl?: boolean } = {}) {
+  function focusMenu(blank: number[] = [], opts: { iconPicture?: boolean; quitControl?: boolean; quietReads?: number } = {}) {
     const buttons = [0, 1, 2, 3].map((i) => ({ x: 115, y: 150 + i * 62, width: 334, height: 50 }));
     const icons = { x: 200, y: 410, width: 44, height: 44 };
     let focus = 0;
@@ -901,6 +901,7 @@ describe("Save & Quit before a stop", () => {
     const keys: string[] = [];
     const pressed: string[] = [];
     let clock = 0;
+    let quiet = opts.quietReads ?? 0;
     const draw = (): Buffer => {
       const width = 960;
       const height = 540;
@@ -921,7 +922,14 @@ describe("Save & Quit before a stop", () => {
       return png({ width, height, channels: 3, data });
     };
     const ui: UiRecovery = {
-      screen: async () => (left ? { name: "start_screen", stack: ["start_screen"], modal: false } : { name: "pause_screen", stack: ["pause_screen"], modal: false }),
+      screen: async () => {
+        // While the game saves after Save & Quit, the agent's screen reads fail (`quietReads` of them).
+        if (left && quiet > 0) {
+          quiet--;
+          throw new Error("internal error: the handler faulted inside the game's frame");
+        }
+        return left ? { name: "start_screen", stack: ["start_screen"], modal: false } : { name: "pause_screen", stack: ["pause_screen"], modal: false };
+      },
       controls: async () =>
         opts.quitControl ? [{ name: "button.save_and_quit", type: "button" as const, rect: [115, 336, 334, 50] as [number, number, number, number], text: "Save & Quit", enabled: true }] : [],
       press: async (name) => {
@@ -962,6 +970,15 @@ describe("Save & Quit before a stop", () => {
     expect(result.left).toBe(true);
     expect(menu.keys).toEqual(["Down", "Down", "Down", "Down", "Up", "Return"]);
     expect(menu.returnedOn()).toBe(3);
+  });
+
+  it("waits while the agent's UI is quiet after Return on Save & Quit (the game saving), presses nothing more, and ends left", async () => {
+    const menu = focusMenu([], { quietReads: 12 });
+    const result = await leaveWorld(menu.io, { screens: screensFromUi({ name: "pause_screen", stack: ["pause_screen"], modal: false }, NO_SCREENS) });
+    expect(result.left).toBe(true);
+    expect(menu.keys).toEqual(["Down", "Down", "Down", "Down", "Up", "Return"]);
+    expect(result.steps.some((s) => s.includes("the game is saving"))).toBe(true);
+    expect(result.steps.some((s) => s.includes("stopped answering"))).toBe(false);
   });
 
   it("never moves back up on a frame that shows no focus, so a missed frame cannot land Return on Browse Add-ons!", async () => {

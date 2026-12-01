@@ -406,6 +406,38 @@ describe("engine command origin bootstrap", () => {
     expect(order).not.toContain("ui.key:Escape");
   });
 
+  it("types the line under a toast after a world load, and looks at the screen again when the first read faulted", async () => {
+    const agent = await makeAgent();
+    const session = makeSession(agent);
+    let captured = false;
+    let reads = 0;
+    // After a rejoin: the toast sits on top of the HUD (and of the chat once it opens).
+    let stack = ["hud_crosshair_screen", "hud_screen", "toast_screen"];
+    agent.handler = (request) => {
+      const params = request.params as Record<string, unknown> | undefined;
+      switch (request.method) {
+        case "command":
+          return captured ? reply(request, { success: true, message: "ok" }) : missingOrigin(request);
+        case "ui.screen":
+          if (reads++ === 0) return { jsonrpc: "2.0", id: request.id, error: { code: -32603, message: "internal error: the handler faulted inside the game's frame" } };
+          return reply(request, { name: stack.at(-1), stack, modal: false });
+        case "ui.key":
+          if (params?.key === "t") stack = ["hud_crosshair_screen", "hud_screen", "chat_screen", "toast_screen"];
+          if (params?.key === "Return") {
+            stack = ["hud_crosshair_screen", "hud_screen", "toast_screen"];
+            captured = true;
+          }
+          return reply(request, { sent: 1 });
+        default:
+          return reply(request, { armed: true });
+      }
+    };
+    expect(await session.command("time query daytime")).toEqual({ ok: true, value: { success: true, message: "ok" } });
+    expect(agent.requests.map((request) => [request.method, request.params])).toContainEqual(["ui.text", { text: "/testfor @s" }]);
+    const escapes = agent.requests.filter(({ method, params }) => method === "ui.key" && params && typeof params === "object" && "key" in params && params.key === "Escape");
+    expect(escapes).toEqual([]);
+  });
+
   it("never types while another screen is open, and keeps the agent's answer", async () => {
     const agent = await makeAgent();
     const session = makeSession(agent);

@@ -428,6 +428,14 @@ const PRIME_WAIT_MS = 5_000;
 /** How long `t` may take to open the chat, and Return to close it. */
 const PRIME_SCREEN_MS = 3_000;
 const PRIME_POLL_MS = 150;
+/** Scenes drawn over the HUD that take no input (a toast after a world load, the crosshair): never what is in front. */
+const HUD_OVERLAYS = new Set(["toast_screen", "hud_crosshair_screen"]);
+const isOverlay = (name: string) => HUD_OVERLAYS.has(name.slice(name.lastIndexOf(".") + 1));
+
+/** The screen in front, overlays left out: the last other entry of the stack, else the name itself. */
+export function frontScreen(screen: UiScreen): string {
+  return screen.stack.findLast((name) => !isOverlay(name)) ?? screen.name;
+}
 /**
  * The longest command line, leading slash included, the game takes in a command request: a longer one fails to parse
  * on its server (`Command exceeds maximum size of 1000 characters`) and the game kicks the player.
@@ -791,10 +799,15 @@ export class EngineSession {
    */
   async #typeInChat(line: string, prime: boolean): Promise<EngineResult<true>> {
     if (commandTooLong(line)) return invalid(COMMAND_TOO_LONG);
-    const before = await this.uiScreen();
+    // A screen read can fault once while the world is still settling (seen right after a rejoin): one more look.
+    let before = await this.uiScreen();
+    if (!before.ok) {
+      await sleep(500);
+      before = await this.uiScreen();
+    }
     if (!before.ok) return before;
-    // In a world with no screen open: the HUD is the only scene.
-    const hudOnly = before.value.name === "hud_screen" && !before.value.modal && before.value.stack.every((name) => name === "hud_screen");
+    // In a world with no screen open: the HUD is the only scene, overlays such as a toast aside.
+    const hudOnly = !before.value.modal && frontScreen(before.value) === "hud_screen" && before.value.stack.every((name) => name === "hud_screen" || isOverlay(name));
     if (!hudOnly) return invalid(`a screen is open (${uiScreenText(before.value)}): run one line in chat yourself and retry`);
     if (prime) {
       // An older agent without `command.prime` still captures the origin; the line's output then shows in chat.
@@ -803,11 +816,11 @@ export class EngineSession {
     }
     const opened = await this.uiKey("t");
     if (!opened.ok) return opened;
-    const chat = await this.#waitScreen((screen) => screen.name === CHAT_SCREEN && screen.stack.length <= 2);
+    const chat = await this.#waitScreen((screen) => frontScreen(screen) === CHAT_SCREEN && screen.stack.filter((name) => !isOverlay(name)).length <= 2);
     if (!chat.ok) {
       // `t` opened something else (or nothing): leave it untouched apart from closing it, and type nothing.
       const now = await this.uiScreen();
-      if (now.ok && now.value.name !== "hud_screen") await this.uiKey("Escape");
+      if (now.ok && frontScreen(now.value) !== "hud_screen") await this.uiKey("Escape");
       return chat;
     }
     const typed = await this.uiText(`/${line}`);
@@ -817,7 +830,7 @@ export class EngineSession {
     }
     // Return only while the chat screen is still the one in front.
     const still = await this.uiScreen();
-    if (!still.ok || still.value.name !== CHAT_SCREEN) return still.ok ? invalid(`the chat closed before Return (now ${still.value.name})`) : still;
+    if (!still.ok || frontScreen(still.value) !== CHAT_SCREEN) return still.ok ? invalid(`the chat closed before Return (now ${still.value.name})`) : still;
     const sent = await this.uiKey("Return");
     if (!sent.ok) return sent;
     // The chat lingers in the stack (under the HUD, modal) while it closes: Escape is only sent when it is still the
@@ -825,7 +838,7 @@ export class EngineSession {
     const closed = await this.#waitScreen((screen) => !screen.stack.includes(CHAT_SCREEN));
     if (!closed.ok) {
       const now = await this.uiScreen();
-      if (now.ok && now.value.name === CHAT_SCREEN) await this.uiKey("Escape");
+      if (now.ok && frontScreen(now.value) === CHAT_SCREEN) await this.uiKey("Escape");
     }
     return { ok: true, value: true };
   }

@@ -1040,6 +1040,9 @@ export async function leaveWorld(io: RecoveryIO, opts: LeaveOptions = {}): Promi
   let failedQuits = 0;
   /** Save & Quit pressed by name while the game stayed in the pause menu: a press that did nothing is not repeated. */
   let namedQuits = 0;
+  /** When a press that activates Save & Quit went out (by name, or Return with the focus on it). */
+  let quitSentAt: number | undefined;
+  let savingNoted = false;
   const uiRoute = (): UiRecovery | undefined => (uiDown ? undefined : io.ui?.(io.sleep));
   // Save & Quit through the agent is pressed by name only, so no click needs the frame's size.
   const touches = touchRoute(io, uiRoute, () => undefined);
@@ -1107,6 +1110,17 @@ export async function leaveWorld(io: RecoveryIO, opts: LeaveOptions = {}): Promi
       if (screen) {
         screens = screensFromUi(screen, screens);
         uiFailures = 0;
+      } else if (quitSentAt !== undefined) {
+        // After Save & Quit was pressed the game saves the world on its main thread, and the agent's UI does not
+        // answer (or a screen read faults while the world goes away): that is the save in progress. Nothing is pressed
+        // meanwhile, and the game is never given up on before the deadline.
+        if (!savingNoted) {
+          savingNoted = true;
+          steps.push("the agent's UI does not answer after Save & Quit: the game is saving, waiting for it");
+        }
+        if (io.now() > deadline) return done(false, `the game did not leave the world within ${Math.round(timeoutMs / 1000)} s (it went quiet after Save & Quit)`);
+        await io.sleep(500);
+        continue;
       } else if (++uiFailures >= 2) {
         uiDown = true;
         steps.push("the agent's UI stopped answering: back to the log and the keyboard route");
@@ -1133,17 +1147,20 @@ export async function leaveWorld(io: RecoveryIO, opts: LeaveOptions = {}): Promi
       continue;
     }
     let press: Press;
+    let activatesQuit = false;
     if (kind === "pause") {
       if (!touches.canClick()) return done(false, "Save & Quit cannot be pressed: no in-game agent UI and no background mouse reach this game");
       if (failedQuits === 0 && namedQuits === 0) {
         press = touches.named("Save & Quit", SAVE_AND_QUIT, LAYOUT.saveAndQuit, OPEN_PATIENCE_MS);
         if (touches.canPress()) namedQuits++;
+        activatesQuit = true;
       } else {
         // The menu's controls cannot be read (the retail pause menu), or pressing Save & Quit by its name did nothing:
         // its keyboard focus can be seen.
         const step = await quitByFocus();
         if (typeof step === "string") return done(false, step);
         press = step;
+        activatesQuit = quitFocus.returns > 0 && press.label.startsWith("Return");
       }
     } else {
       // In the world Escape opens the pause menu; over chat or any other screen it closes that screen first.
@@ -1153,6 +1170,7 @@ export async function leaveWorld(io: RecoveryIO, opts: LeaveOptions = {}): Promi
     try {
       await press.run();
       if (press.input !== false) presses++;
+      if (activatesQuit) quitSentAt = io.now();
     } catch (e) {
       steps.push(`${kind}: ${press.label} failed: ${errorMessage(e)}`);
       if (kind === "pause" && ++failedQuits >= 2 && !quitFocus.started) return done(false, `Save & Quit could not be pressed: ${errorMessage(e)}`);

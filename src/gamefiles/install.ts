@@ -62,26 +62,41 @@ function readVersion(gameDir: string | undefined): string | undefined {
   }
 }
 
-/** The numbered user folder whose options.txt changed last (the account that played last). */
-async function activeUserDir(usersDir: string): Promise<string | undefined> {
-  let best: { dir: string; mtime: number } | undefined;
+/**
+ * Files the game writes into `minecraftpe/` of the profile it plays in each time it starts, and sculkwire never writes
+ * (it does write options.txt, also into the shared folder, so options.txt says nothing about which profile played).
+ */
+const STARTUP_FILES = ["telemetry_info.json", "NonAssertErrorLog.txt"];
+
+/**
+ * The `com.mojang` folder of the profile the game played in last: a numbered user folder for a signed-in account, or
+ * `Users/Shared` for a game played signed out (it then keeps its worlds and options there, and an account's worlds are
+ * not listed). Decided by the files the game writes at each start (`STARTUP_FILES`); when no folder has them, the
+ * numbered folder whose options.txt changed last.
+ */
+export async function activeUserDir(usersDir: string): Promise<string | undefined> {
   let entries: string[];
   try {
     entries = await readdir(usersDir);
   } catch {
     return undefined;
   }
-  for (const name of entries) {
-    if (!/^\d+$/.test(name)) continue;
-    const dir = join(usersDir, name, "games", "com.mojang");
-    try {
-      const s = await stat(join(dir, "minecraftpe", "options.txt"));
-      if (!best || s.mtimeMs > best.mtime) best = { dir, mtime: s.mtimeMs };
-    } catch {
-      // not a played account
+  const newest = async (dir: string, files: readonly string[]): Promise<number | undefined> => {
+    const times = await Promise.all(files.map((f) => stat(join(dir, "minecraftpe", f)).then((s) => s.mtimeMs, () => undefined)));
+    const known = times.filter((t): t is number => t !== undefined);
+    return known.length ? Math.max(...known) : undefined;
+  };
+  const pick = async (names: readonly string[], files: readonly string[]): Promise<string | undefined> => {
+    let best: { dir: string; mtime: number } | undefined;
+    for (const name of names) {
+      const dir = join(usersDir, name, "games", "com.mojang");
+      const mtime = await newest(dir, files);
+      if (mtime !== undefined && (!best || mtime > best.mtime)) best = { dir, mtime };
     }
-  }
-  return best?.dir;
+    return best?.dir;
+  };
+  const accounts = entries.filter((name) => /^\d+$/.test(name));
+  return (await pick([...accounts, ...entries.filter((name) => name === "Shared")], STARTUP_FILES)) ?? (await pick(accounts, ["options.txt"]));
 }
 
 /**
