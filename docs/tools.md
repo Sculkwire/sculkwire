@@ -770,7 +770,7 @@ These are the inputs of each action. `action` names the action and is always req
 | `mine` | `holdMs` 0 to 30000 (default 1000) |
 | `select_slot` | `slot` 1 to 9 (required) |
 | `jump` | None |
-| `sneak` | `on`: `true` (default) starts sneaking, which stays on after the call; `false` stops |
+| `sneak` | `on`: `true` (default) starts sneaking, `false` stops. Like every held key, sneaking ends when the call ends: put what should happen while sneaking (`wait`, `hold`, a move) in the same call |
 | `hold` | `keys`, one or more xdotool key names such as `w`, `a`, `space` (required; the same names on Windows), and `ms` 0 to 30000 (required) |
 | `wait` | `ms` 0 to 60000 (required) |
 | `fight` | `target`, an entity id or type such as `zombie` or `minecraft:skeleton` (default the nearest hostile mob). `all` (default true unless `target` is an id). `radius` 1 to 64 (default 16). `crits` (default true). `stance` `auto`, `kite` or `guard` (default `auto`, see [Skills](#skills)). `timeoutMs` 500 to 300000 (default 60000) |

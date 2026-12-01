@@ -992,7 +992,7 @@ export function register(server: McpServer): void {
     z.object({ action: z.literal("jump") }),
     z.object({
       action: z.literal("sneak"),
-      on: z.boolean().default(true).describe("true (default) starts sneaking and keeps it held after the call; false stops"),
+      on: z.boolean().default(true).describe("true (default) starts sneaking, false stops; sneaking ends when the call ends, so add a wait or moves in the same call"),
     }),
     z.object({ action: z.literal("hold"), keys: z.array(z.string()).min(1).describe("xdotool key names, e.g. w, a, space, Shift_L (mapped to the same keys on Windows)"), ms: z.number().int().min(0).max(30_000) }),
     z.object({ action: z.literal("wait"), ms: z.number().int().min(0).max(60_000) }),
