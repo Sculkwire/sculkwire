@@ -34,6 +34,8 @@ let install: ClientInstall;
 /** Replaces the launcher's `waitForGame` while set. */
 let waitForGame: ((signal?: AbortSignal) => Promise<number>) | undefined;
 const stopGame = vi.fn(async () => ({ stopped: true, message: "the game was not running" }));
+/** Drops the launch state file, which may be another process's launch record. */
+const detachState = vi.fn(async () => undefined);
 /** The game processes the launcher finds. */
 let runningPids: number[] = [];
 /** Whether a launch state file exists (another process's launch, or none at all). */
@@ -49,6 +51,7 @@ vi.mock("./launcher.ts", async (original) => ({
   waitForGame: async (_install: unknown, _timeoutMs: number, signal?: AbortSignal) => (waitForGame ? waitForGame(signal) : process.pid),
   readLaunchState: async () => (stateFile ? { ...state } : undefined),
   stop: () => stopGame(),
+  detachState: () => detachState(),
   gamePids: async () => runningPids,
   systemPactl: (args: readonly string[]) => pactl.run(args),
 }));
@@ -83,6 +86,7 @@ describe("client bridge start", () => {
     launched = {};
     pactl = new FakePactl();
     stopGame.mockClear();
+    detachState.mockClear();
     delete process.env.SCULKWIRE_DATA;
     delete process.env.SCULKWIRE_CONFIG;
     await rm(dir, { recursive: true, force: true });
@@ -149,6 +153,29 @@ describe("client bridge start", () => {
     } finally {
       await new Promise((r) => taken.close(r));
       await bridge.stop();
+    }
+  });
+
+  it("leaves another process's launch alone when its ports are taken: no stop, no detach, no pack deployed", async () => {
+    // Another sculkwire process launched the running game 4242 and holds the debugger port; its record is the file.
+    stateFile = true;
+    runningPids = [4242];
+    const taken = createServer();
+    await new Promise<void>((r) => taken.listen(0, "127.0.0.1", r));
+    const debuggerPort = (taken.address() as AddressInfo).port;
+    const project = join(dir, "addon");
+    await mkdir(join(project, "BP"), { recursive: true });
+    await writeFile(
+      join(project, "BP", "manifest.json"),
+      JSON.stringify({ format_version: 2, header: { name: "p", uuid: "11111111-1111-4111-8111-111111111111", version: [1, 0, 0] }, modules: [{ type: "data", uuid: "22222222-2222-4222-8222-222222222222", version: [1, 0, 0] }] }),
+    );
+    try {
+      await expect(new ClientBridge().start({ mode: "desktop", debuggerPort, connectPort: 0, project })).rejects.toThrow(`port ${debuggerPort}`);
+      expect(stopGame).not.toHaveBeenCalled();
+      expect(detachState).not.toHaveBeenCalled();
+      await expect(access(join(dir, "development_behavior_packs"))).rejects.toThrow();
+    } finally {
+      await new Promise((r) => taken.close(r));
     }
   });
 

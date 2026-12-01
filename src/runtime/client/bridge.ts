@@ -797,6 +797,13 @@ export class ClientBridge {
     return s;
   }
 
+  /** Close this process's own debugger and /connect listeners, and nothing else (no launch record, options or packs). */
+  async #closeListeners(): Promise<void> {
+    this.closeDebugger();
+    await this.#connect?.stop();
+    this.#connect = undefined;
+  }
+
   async start(opts: BridgeStartOptions = {}): Promise<BridgeStatus> {
     this.#inputLock = opts.inputLock;
     this.#lockNote = undefined;
@@ -816,9 +823,7 @@ export class ClientBridge {
     }
     // Listeners a start that failed half-way left open: a new listener would otherwise replace them unclosed, and the
     // ports would stay taken for the life of the process (game_stop could no longer reach them).
-    this.closeDebugger();
-    await this.#connect?.stop();
-    this.#connect = undefined;
+    await this.#closeListeners();
     const abort = new AbortController();
     this.#startAbort = abort;
     const { signal } = abort;
@@ -835,6 +840,16 @@ export class ClientBridge {
       throw new Error(`Minecraft from ${install.label} is already running and this needs a game of its own: close it first, then try again`);
     }
     if (opts.scratchWorld !== undefined && opts.userWorld !== undefined) throw new Error("scratchWorld and userWorld exclude each other");
+    // The ports first, before anything shared is read or written: when another sculkwire process holds them, that
+    // process drives the game, and this failed start must leave its launch record, options, settings and packs alone
+    // (`stop` here would detach and drop the other process's launch record).
+    let debuggerPort: number;
+    try {
+      debuggerPort = await this.#openListeners(opts);
+    } catch (e) {
+      await this.#closeListeners();
+      throw e;
+    }
     this.world = undefined;
     this.#attached = undefined;
     this.#worldNote = undefined;
@@ -857,21 +872,25 @@ export class ClientBridge {
     this.#joinState = NO_JOIN_YET;
 
     let packRefs: PackRef[] = [];
-    if (opts.project) {
-      const project = resolve(opts.project);
-      this.project = project;
-      this.#deployOption = opts.deploy !== false;
-      const deployment = await deployProject(install, project, this.#deployOption, false);
-      this.#packs = deployment.packs;
-      this.#deployed.push(...deployment.owned);
-      this.#deployDiagnostics = deployment.diagnostics;
-      packRefs = deployment.refs;
-      this.#indexed = await indexProjectPacks(project, install.sharedComMojang);
+    try {
+      if (opts.project) {
+        const project = resolve(opts.project);
+        this.project = project;
+        this.#deployOption = opts.deploy !== false;
+        const deployment = await deployProject(install, project, this.#deployOption, false);
+        this.#packs = deployment.packs;
+        this.#deployed.push(...deployment.owned);
+        this.#deployDiagnostics = deployment.diagnostics;
+        packRefs = deployment.refs;
+        this.#indexed = await indexProjectPacks(project, install.sharedComMojang);
+      }
+    } catch (e) {
+      await this.#closeListeners();
+      throw e;
     }
-    if (runningPid !== undefined) return this.#startAttached(install, runningPid, opts, signal, waitFailed);
+    if (runningPid !== undefined) return this.#startAttached(install, runningPid, debuggerPort, opts, signal, waitFailed);
 
     try {
-      const debuggerPort = await this.#openListeners(opts);
       // Inside gamescope the game runs fullscreen in gamescope's own output, which never reaches the user's screen.
       const inGamescope = process.platform === "linux" && mode !== "desktop" && (await gamescopeBlocker(install)) === undefined;
       await setOptions(optionsFiles(install), bridgeOptions(debuggerPort, { fullscreen: inGamescope }));
@@ -984,6 +1003,7 @@ export class ClientBridge {
   async #startAttached(
     install: ClientInstall,
     gamePid: number,
+    debuggerPort: number,
     opts: BridgeStartOptions,
     signal: AbortSignal,
     waitFailed: (e: unknown) => void,
@@ -995,7 +1015,6 @@ export class ClientBridge {
     const ignored = FRESH_START_OPTIONS.filter(([key]) => opts[key] !== undefined && opts[key] !== false).map(([, name]) => name);
     let contentLogOn: boolean;
     try {
-      const debuggerPort = await this.#openListeners(opts);
       contentLogOn = (await optionValue(install, "content_log_file")) === "1";
       // What the open game read when it started; the agent's live value replaces it below. Unknown when absent.
       const encryption = await optionValue(install, "websocket_encryption");
