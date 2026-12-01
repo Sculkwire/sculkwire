@@ -902,6 +902,7 @@ describe("Save & Quit before a stop", () => {
     const pressed: string[] = [];
     let clock = 0;
     let quiet = opts.quietReads ?? 0;
+    let logged = false;
     const draw = (): Buffer => {
       const width = 960;
       const height = 540;
@@ -951,7 +952,12 @@ describe("Save & Quit before a stop", () => {
       },
     };
     const io: RecoveryIO = {
-      readLog: async () => "",
+      // Once the world is gone the engine log names the start screen (read once, as the log is read in chunks).
+      readLog: async () => {
+        if (!left || logged) return "";
+        logged = true;
+        return at("12:00:30:000", "GUI", "Created 'start.start_screen' screen in 1.0ms");
+      },
       key: async () => undefined,
       ui: () => ui,
       screenshot: async () => ({ path: "pause.png", png: draw() }),
@@ -979,6 +985,13 @@ describe("Save & Quit before a stop", () => {
     expect(menu.keys).toEqual(["Down", "Down", "Down", "Down", "Up", "Return"]);
     expect(result.steps.some((s) => s.includes("the game is saving"))).toBe(true);
     expect(result.steps.some((s) => s.includes("stopped answering"))).toBe(false);
+  });
+
+  it("ends left when the agent's UI never answers again after Save & Quit but the engine log shows the start screen", async () => {
+    const menu = focusMenu([], { quietReads: Number.POSITIVE_INFINITY });
+    const result = await leaveWorld(menu.io, { screens: screensFromUi({ name: "pause_screen", stack: ["pause_screen"], modal: false }, NO_SCREENS) });
+    expect(result).toMatchObject({ left: true });
+    expect(menu.keys).toEqual(["Down", "Down", "Down", "Down", "Up", "Return"]);
   });
 
   it("never moves back up on a frame that shows no focus, so a missed frame cannot land Return on Browse Add-ons!", async () => {

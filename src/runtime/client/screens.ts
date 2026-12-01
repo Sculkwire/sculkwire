@@ -1118,6 +1118,9 @@ export async function leaveWorld(io: RecoveryIO, opts: LeaveOptions = {}): Promi
           savingNoted = true;
           steps.push("the agent's UI does not answer after Save & Quit: the game is saving, waiting for it");
         }
+        // The engine log may already say the world is gone (the start or Play screen): that is the save done.
+        const logged = currentScreen(screens);
+        if (!screens.inWorld && (logged === "start" || logged === "play" || logged === "disconnect")) return done(true);
         if (io.now() > deadline) return done(false, `the game did not leave the world within ${Math.round(timeoutMs / 1000)} s (it went quiet after Save & Quit)`);
         await io.sleep(500);
         continue;
