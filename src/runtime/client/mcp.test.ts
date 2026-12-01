@@ -205,3 +205,27 @@ describe("player_act", () => {
     expect(input.parse({ actions: [{ action: "sneak", on: false }] }).actions).toEqual([{ action: "sneak", on: false }]);
   });
 });
+
+describe("game_reload", () => {
+  it("rejoins without a reload command and reports how long the way out and back in took", async () => {
+    const reload = vi.spyOn(bridge, "reload");
+    vi.spyOn(bridge, "rejoin").mockResolvedValue({ diagnostics: [], redeployed: ["/dev/packs/sculkwire_bp"], seconds: 43.2, via: "pause: Save & Quit → play: tile" });
+    const result = await call("game_reload", { rejoin: true });
+    expect(result).toMatchObject({ redeployed: ["/dev/packs/sculkwire_bp"], rejoined: { seconds: 43.2 } });
+    expect(result.command).toBeUndefined();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("refuses rejoin together with all before touching the game", async () => {
+    const rejoin = vi.spyOn(bridge, "rejoin");
+    const reload = vi.spyOn(bridge, "reload");
+    const result = await tools().get("game_reload")?.handler({ rejoin: true, all: true });
+    expect(result?.isError).toBe(true);
+    expect(rejoin).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("refuses a rejoin while no game runs", async () => {
+    await expect(bridge.rejoin()).rejects.toThrow(/no client running/);
+  });
+});

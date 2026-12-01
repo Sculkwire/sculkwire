@@ -1156,6 +1156,12 @@ export async function leaveWorld(io: RecoveryIO, opts: LeaveOptions = {}): Promi
     } catch (e) {
       steps.push(`${kind}: ${press.label} failed: ${errorMessage(e)}`);
       if (kind === "pause" && ++failedQuits >= 2 && !quitFocus.started) return done(false, `Save & Quit could not be pressed: ${errorMessage(e)}`);
+      // Nothing was pressed by name (the menu lists no Save & Quit): the keyboard focus is walked at once, without
+      // waiting out a press's patience.
+      if (kind === "pause" && !quitFocus.started) {
+        pressed = undefined;
+        continue;
+      }
     }
     pressed = { at: io.now(), patienceMs: press.patienceMs ?? PATIENCE_MS };
   }
