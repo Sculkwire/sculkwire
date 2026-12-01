@@ -4,6 +4,8 @@ Release notes for sculkwire. Each `## vX.Y.Z` section becomes the GitHub release
 
 ## Unreleased
 
+## v0.1.15
+
 - Save & Quit no longer gives up while the game saves: after Save & Quit is pressed the in-game agent's screen reads go quiet (or fail once) while the game writes the world, which sculkwire took for a lost agent, and it then closed the game in the middle of its save. It now waits for the menu to come back, up to the stop's 45 s. Seen on retail 1.26.63 in 2 of 4 rejoins and one `game_stop` before the fix; after it, 5 rejoins and a `game_stop` all saved.
 - A game played signed out (no Microsoft account) is supported: it keeps its worlds and options in `Users/Shared`, not in the account's folder, so sculkwire put the world and its settings where the game does not look (its Play screen listed no worlds). The profile folder is now the one the game itself started in last, decided by files only the game writes at each start.
 - Commands through the in-game agent work right after a world loads again (`rejoin`): the one chat line sculkwire types so the agent learns the player's command origin was refused while the game showed a toast over the HUD, and was given up on after one failed screen read.
