@@ -4,6 +4,8 @@ Release notes for sculkwire. Each `## vX.Y.Z` section becomes the GitHub release
 
 ## Unreleased
 
+## v0.1.16
+
 - Save & Quit on a game no host mouse reaches (retail in a desktop window) no longer gives up after two failed screen reads through the in-game agent before anything was pressed: the agent is the only way in there, so failed reads (a read can fault while the game is busy) are waited out until the stop's 45 s, and the engine log ends the wait once it shows the start screen.
 
 ## v0.1.15
