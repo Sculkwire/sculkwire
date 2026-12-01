@@ -91,6 +91,7 @@ import { decodeJpeg } from "./jpeg.ts";
 import { GameMute } from "./mute.ts";
 import { windowsMute } from "./windows.ts";
 import { readDevWorld, type DevWorld } from "./devworld.ts";
+import { listenExplained } from "./portowner.ts";
 import type { Difficulty } from "../../gamefiles/worlds.ts";
 import {
   currentScreen,
@@ -866,9 +867,7 @@ export class ClientBridge {
     if (runningPid !== undefined) return this.#startAttached(install, runningPid, opts, signal, waitFailed);
 
     try {
-      const debuggerPort = await this.listenDebugger(opts.debuggerPort ?? BRIDGE_DEBUGGER_PORT);
-      this.#connect = new ConnectServer({ port: opts.connectPort ?? DEFAULT_CONNECT_PORT });
-      await this.#connect.start();
+      const debuggerPort = await this.#openListeners(opts);
       // Inside gamescope the game runs fullscreen in gamescope's own output, which never reaches the user's screen.
       const inGamescope = process.platform === "linux" && mode !== "desktop" && (await gamescopeBlocker(install)) === undefined;
       await setOptions(optionsFiles(install), bridgeOptions(debuggerPort, { fullscreen: inGamescope }));
@@ -992,9 +991,7 @@ export class ClientBridge {
     const ignored = FRESH_START_OPTIONS.filter(([key]) => opts[key] !== undefined && opts[key] !== false).map(([, name]) => name);
     let contentLogOn: boolean;
     try {
-      const debuggerPort = await this.listenDebugger(opts.debuggerPort ?? BRIDGE_DEBUGGER_PORT);
-      this.#connect = new ConnectServer({ port: opts.connectPort ?? DEFAULT_CONNECT_PORT });
-      await this.#connect.start();
+      const debuggerPort = await this.#openListeners(opts);
       contentLogOn = (await optionValue(install, "content_log_file")) === "1";
       // What the open game read when it started; the agent's live value replaces it below. Unknown when absent.
       const encryption = await optionValue(install, "websocket_encryption");
@@ -1838,6 +1835,21 @@ export class ClientBridge {
     if (connect.clients().length === 0) {
       this.#connectStep = `/connect did not attach (${errors.join("; ")}): type "/${line}" in the game chat to enable it (commands use the script debugger until then)`;
     }
+  }
+
+  /**
+   * Open both listeners the game dials: the script debugger's (its port is returned) and /connect's. A port another
+   * process holds (another sculkwire server, run by another agent session) fails with a message naming that process;
+   * the caller's `stop` then closes whichever listener did open.
+   */
+  async #openListeners(opts: BridgeStartOptions): Promise<number> {
+    const debuggerPort = opts.debuggerPort ?? BRIDGE_DEBUGGER_PORT;
+    const port = await listenExplained(debuggerPort, "the script debugger listener", () => this.listenDebugger(debuggerPort));
+    const connectPort = opts.connectPort ?? DEFAULT_CONNECT_PORT;
+    const connect = new ConnectServer({ port: connectPort });
+    this.#connect = connect;
+    await listenExplained(connectPort, "the /connect listener", () => connect.start());
+    return port;
   }
 
   /** Open the debugger listener the game dials (game_launch does this) and take each session it accepts. Returns the port. */

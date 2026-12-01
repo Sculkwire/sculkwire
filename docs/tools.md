@@ -361,6 +361,9 @@ If the world join races Microsoft sign-in (the game stops on "You need to authen
 | `keepOnTimeout` | When the wait runs out, keep the game running and keep waiting in the background instead of stopping it (default false) |
 | `inputLock` | The [input lock](#game_input_lock): `auto` (default), `on` or `off`. With `auto` your keyboard and mouse are kept out of the game only while sculkwire acts through the in-game agent: a call that sends input (`player_act`, `game_ui`, `game_input`, `interact`, `screen`, `craft run`), the walk into the world and Save & Quit. Between calls you have full control, and F9 hands control back for the rest of a call. `on` adds a session lock from the moment sculkwire has the in-game agent in the game (right after attaching to a game you opened, when it attaches the agent to walk into the world, or else once the world is loaded) until `game_stop`, also in `headless` mode; whenever sculkwire hands you a step in the game (`manualSteps`) it releases that lock until it has the game back, and `lockNote` says so. `off` sets the agent's mode off until `game_stop`. In every mode the game never sees its window lose focus while sculkwire is attached, so the agent's clicks work behind another window and switching away does not pause your game (see [Input Lock](engine.md#input-lock)). All of it belongs to sculkwire's connection to the agent: `game_stop` ends it before it lets go of the game, the agent ends it by itself when that connection closes (a sculkwire that exits or dies never leaves the game locked), and sculkwire declares it again after a reconnect. `game_stop` puts back a mode `inputLock` changed and turns a mode left `on` into `auto`. While the lock holds, the keyboard route (`player_act` `input: keyboard`, `game_input` `move` or a middle click) is kept out like your own input. When the agent cannot attach, or the agent loaded in the game predates session locks, the launch still succeeds and `lockNote` in the result and in `game_status` says why the lock is not set |
 | `connect` | When the game does not dial `/connect` by itself (a game you opened, or a launch whose automation options did not take), type `/connect` in its chat so sculkwire also has the websocket channel, or ask you to in `manualSteps` where sculkwire cannot type. Default `false`: commands go through the script debugger, and sculkwire neither types in your chat nor asks you to |
+| `attach` | Load the [in-game agent](engine.md) as part of the launch, as `engine_attach` does (default `false`). The agent is built (or taken from the cache) while the world loads and loaded once the launch returns with the game up; an agent already loaded, for example for the walk into the world or the input lock, is reused. The result's `agent` reports `attached`, the agent's `build` and whether its main-thread hook runs (`hooked`), or in `note` why it is not loaded. A failed attach does not fail the launch: call `engine_attach` later |
+
+Only one sculkwire server can drive the game: the launch listens on port 19151 for the script debugger and 19150 for `/connect`. When another process already holds one (usually a second sculkwire MCP server, run by another agent session), the launch fails with a message that names the port and, on Linux, that process's pid, command line and folder, and nothing is left open.
 
 #### Attaching to a Running Game
 
@@ -422,9 +425,12 @@ No inputs.
 
 Runs a slash command in the game and returns `ok`, the `output` lines and the route it took. Through `/connect` the result also has `statusCode` and the structured `body`, and `ok` is the game's own status. Through the script debugger it runs server commands and the output comes from the game's prints. The debugger sends no status, so `ok` is false when an output line is one of the game's failure messages (`No targets matched selector`, `Function <name> not found.`, a syntax error), read from the installed game's `texts/en_US.lang` and the language in its options.txt; without that file only syntax errors and unknown commands count as failures.
 
+`commands` runs several command lines in order in one call; a failed one does not stop the rest. The result then has `results` (one result as above per command, with `error` and no `via` for one that could not be sent), `succeeded`, `failed`, and `ok` true when every one succeeded. The text has a count line, then one line per command: `ok via debugger: <output>` or `failed: <output>`, the output's own line breaks shown as ` | `. When no command could be sent at all (no game), the call fails with that error.
+
 | Input | Description |
 |---|---|
-| `command` | Command line, with or without the leading slash (required) |
+| `command` | Command line, with or without the leading slash |
+| `commands` | Several command lines, 1 to 100, run in this order. Give `command` or `commands`, not both |
 | `via` | `auto` (default, `/connect` when a client is attached, else the debugger), `connect` or `debugger` |
 
 ### game_reload
@@ -502,7 +508,7 @@ Takes a screenshot of what the game shows now and returns the image, its `path` 
 
 ### game_query
 
-Reads the world through the helper pack and returns it as `result`, with `source: "script"`.
+Reads the world through the helper pack and returns it as `result`, with `source: "script"`. An answer over 4000 characters is never cut in the text (cut JSON does not parse): the text then says how many items it holds, `file` names a JSON file under sculkwire's data dir (`client/queries/`) with the whole answer, and `result` still has all of it; narrow `radius`, `type`, `types` or `limit` for a shorter answer.
 
 When the helper pack does not answer (the world has no helper pack, or no game was launched through `game_launch`) and the in-game agent is attached, `player`, `entities`, `block` and `blocks` are read from the game's memory instead ([In-Game Agent](engine.md#entities-blocks-and-the-content-log-without-the-helper-pack)): `source` is `engine` and `note` says why. That route has the same shapes with less in them: `player` is the local player's `location`, `rotation` (`x` pitch, `y` yaw) and `dimension` only; `entities` have `id`, `typeId`, `location`, `dimension`, `velocity` and `health`, without tags, effects, name tags or held items; a block's `states` are the ones the game saves for it, so a state kept only for upgrading old saves (`old_log_type` on `minecraft:oak_log`) is missing; a block above the build limit reads as air. An answer the helper pack gives itself (a refusal such as an unknown objective) is never replaced. The other kinds need the helper pack and say so.
 
@@ -524,7 +530,7 @@ When the helper pack does not answer (the world has no helper pack, or no game w
 | `kind` | One of the kinds above (required) |
 | `type` | Only this entity or block type id. For `components`, `dynamic_properties` and `entity_properties`: read the nearest entity of this type (within `radius`, default 64) |
 | `types` | Blocks only: an array of block type ids, keeping the blocks of any of them in one scan of the cube (`type` is then ignored) |
-| `radius` | 0 to 256. Entities default to 16 blocks. Blocks default to 4 and are capped at 16 |
+| `radius` | 0 to 1024. Entities default to 16 blocks and reach up to 1024 (only loaded chunks hold entities; the in-game agent's route reads at most 256). Blocks default to 4 and are capped at 16. The nearest entity of `type` is looked for within at most 256 |
 | `limit` | Entities to return, 1 to 200 (default 50). Rows for `scores` (default 100, at most 1000) and ids for `dynamic_properties` (default and at most 500) |
 | `x`, `y`, `z` | The point to search around instead of the player |
 | `dimension` | Dimension of `x`, `y`, `z` (default the player's) |
@@ -605,7 +611,7 @@ Drives the game's own UI from inside the process: the screen, its controls, and 
 | `action` | `screen`, `controls`, `press`, `key`, `text`, `click` or `scroll` (required) |
 | `name` | `press`: the control's name, as `controls` lists it |
 | `filter` | `controls`: only names or labels containing this |
-| `key` | `key`: one key or chord, with the key names `game_input` takes, e.g. `Escape`, `Return`, `space`, `F3`, `ctrl+a` |
+| `key` | `key`: one key or chord, with the key names `game_input` takes, e.g. `Escape`, `Return`, `space`, `F3`, `ctrl+a`, `Control_L`. When the loaded agent refuses a name or a chord as one key, sculkwire sends it again in plain names, a chord key by key (modifiers down, the key, modifiers up); a name it still refuses fails with the list of key names |
 | `keyAction` | `key`: `press` (default), `down` or `up` |
 | `text` | `text`: what to type into the focused text box |
 | `x`, `y` | `click` and `scroll`: client pixels, the same frame a screenshot shows |
@@ -761,7 +767,7 @@ These are the inputs of each action. `action` names the action and is always req
 | `mine` | `holdMs` 0 to 30000 (default 1000) |
 | `select_slot` | `slot` 1 to 9 (required) |
 | `jump` | None |
-| `sneak` | `on` (required) |
+| `sneak` | `on`: `true` (default) starts sneaking, which stays on after the call; `false` stops |
 | `hold` | `keys`, one or more xdotool key names such as `w`, `a`, `space` (required; the same names on Windows), and `ms` 0 to 30000 (required) |
 | `wait` | `ms` 0 to 60000 (required) |
 | `fight` | `target`, an entity id or type such as `zombie` or `minecraft:skeleton` (default the nearest hostile mob). `all` (default true unless `target` is an id). `radius` 1 to 64 (default 16). `crits` (default true). `stance` `auto`, `kite` or `guard` (default `auto`, see [Skills](#skills)). `timeoutMs` 500 to 300000 (default 60000) |
@@ -1051,13 +1057,14 @@ No inputs.
 
 ### engine_command
 
-Runs a command on the game's main thread as the local player, through the engine's command dispatcher, exactly as if it were typed: chat commands, client-side commands and `/reload` all work. The result carries the `command`, `success`, taken from the command's own output (`false` when it reported an error, `null` when it prints nothing, as `say` does), and the game's output text in `message`.
+Runs a command on the game's main thread as the local player, through the engine's command dispatcher, exactly as if it were typed: chat commands, client-side commands and `/reload` all work. The result carries the `command`, `success`, taken from the command's own output (`false` when it reported an error, `null` when it prints nothing, as `say` does), and the game's output text in `message`. The text is one line: `ok: <message>` or `failed: <message>`.
 
 The agent replays the origin of a real player command, so the first command after an attach or a world change types `/testfor @s` in chat itself, with its output kept out of chat. It does so only while the HUD alone is showing; with another screen open the call fails with `anchor_missing` `command.origin` and says to run one line in chat yourself and retry. An empty command or one with a newline is `invalid_params`, and so is a command over 1000 characters (leading slash included): the game kicks the player for one. `game_command` sends such a long line through the script debugger, never `/connect`.
 
 | Input | Description |
 |---|---|
-| `command` | Command line, with or without the leading slash (required). Newlines are rejected, because the game would split them into several commands |
+| `command` | Command line, with or without the leading slash. Newlines are rejected, because the game would split them into several commands |
+| `commands` | Several command lines, 1 to 100, run in this order; a failed one does not stop the rest. Give `command` or `commands`, not both. The result then has `results` (one result as above per command, or the failure of one that did not reach the game), `succeeded`, `failed` and `success` (every one succeeded), and the text one line per command; when none reached the game the call fails once with that reason |
 
 ### engine_player
 

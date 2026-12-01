@@ -5,7 +5,7 @@ import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/proto
 import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { formatDiagnostic, summarize } from "../../core/diagnostic.ts";
-import { diagnosticSchema, diagText, fail, ok, summarySchema } from "../../core/mcp.ts";
+import { commandList, commandsInput, diagnosticSchema, diagText, fail, ok, summarySchema } from "../../core/mcp.ts";
 import { dataDir } from "../../core/paths.ts";
 import { errorMessage } from "../../core/errors.ts";
 import { onShutdown } from "../../core/shutdown.ts";
@@ -31,6 +31,7 @@ import { FOREGROUND_MESSAGE } from "./windows.ts";
 import { deleteScene, listScenes, resetScene, saveScene, SCENE_DEFAULT_RADIUS, SCENE_MAX_RADIUS, SCENE_NAME } from "./scenes.ts";
 import type { InputRoute } from "./input.ts";
 import { COMPARE_OPS, readEvents, WAIT_DEFAULT_MS, WAIT_MAX_MS, waitUntil } from "./waits.ts";
+import { QUERY_RADIUS_MAX, QUERY_TEXT_MAX, queryAnswer, runCommandBatch } from "./answers.ts";
 
 const statusSchema = {
   running: z.boolean(),
@@ -92,6 +93,20 @@ const commandSchema = {
   output: z.array(z.string()),
   statusCode: z.number().optional(),
   body: z.record(z.string(), z.unknown()).optional(),
+};
+/** `game_command`: one command's result (`command`), or a batch (`commands`) with `results` and the counts. */
+const commandBatchSchema = {
+  ...commandSchema,
+  command: commandSchema.command.optional(),
+  via: commandSchema.via.optional(),
+  output: commandSchema.output.optional(),
+  ok: z.boolean().describe("command: it succeeded. commands: every one succeeded"),
+  results: z
+    .array(z.object({ ...commandSchema, via: commandSchema.via.optional(), error: z.string().optional().describe("Why it could not be sent") }))
+    .optional()
+    .describe("commands: one result per command, in order"),
+  succeeded: z.number().optional(),
+  failed: z.number().optional(),
 };
 
 /** True when `A` and `B` accept the same values. */
@@ -164,6 +179,55 @@ function statusText(s: BridgeStatus): string {
   if (s.prunedWorlds?.length) parts.push(`removed ${s.prunedWorlds.length} old test world(s): ${s.prunedWorlds.join(", ")}`);
   if (s.defaultWorld) parts.push(`default dev world ${s.defaultWorld.name} [${s.defaultWorld.levelId}]`);
   return parts.join("; ");
+}
+
+/** game_launch `attach`: the in-game agent after the launch. */
+export interface LaunchAgent {
+  attached: boolean;
+  build?: string;
+  hooked?: boolean;
+  note?: string;
+}
+
+const launchSchema = {
+  ...statusSchema,
+  agent: z
+    .object({ attached: z.boolean(), build: z.string().optional(), hooked: z.boolean().optional(), note: z.string().optional() })
+    .optional()
+    .describe("attach: whether the in-game agent is loaded (its build and main-thread hook, as engine_attach reports them), else in note why not; the launch stands either way"),
+};
+
+/**
+ * game_launch `attach`, after the launch returned: load the in-game agent as engine_attach does, through the input
+ * provider when one is installed (it also holds the game's focus), else the engine itself. `prepared` is the build
+ * that ran during the launch (its error, if any). Never throws: a failure is the note.
+ */
+export async function attachAfterLaunch(running: boolean, prepared: Promise<string | undefined>): Promise<LaunchAgent> {
+  const buildError = await prepared;
+  if (!running) {
+    return {
+      attached: false,
+      note: "the game is not running yet (see manualSteps): once it is up sculkwire loads the agent to walk into the world, or call engine_attach",
+    };
+  }
+  try {
+    const provider = inputProvider();
+    if (provider) await provider.attach();
+    else await engine.attach();
+  } catch (e) {
+    const build = buildError ? ` (the build during the launch failed too: ${buildError})` : "";
+    return { attached: false, note: `the in-game agent could not be attached: ${errorMessage(e)}${build}. The launch stands; retry with engine_attach` };
+  }
+  // An extension's provider attaches its own agent, which the built-in engine session does not see.
+  if (!engine.attached) return { attached: true, note: "attached through the installed input provider" };
+  const status = await engine.status();
+  return status.ok ? { attached: true, build: status.value.build, hooked: status.value.hooked } : { attached: true, note: `attached, but engine.status failed: ${status.message}` };
+}
+
+function agentText(agent: LaunchAgent): string {
+  if (!agent.attached) return `in-game agent not attached: ${agent.note ?? "unknown"}`;
+  if (agent.note) return `in-game agent attached: ${agent.note}`;
+  return `in-game agent attached: build ${agent.build || "unknown"}, ${agent.hooked ? "main thread hooked" : "main thread not hooked"}`;
 }
 
 type ActionResultOut = { action: string; ok: boolean; message: string; durationMs: number; input?: "engine" | "keyboard"; fight?: FightStats };
@@ -316,12 +380,18 @@ export function register(server: McpServer): void {
           .boolean()
           .optional()
           .describe("When the game does not dial /connect by itself, type /connect in its chat (or, where sculkwire cannot type, ask the user in manualSteps) to attach the websocket channel. Default false: commands go through the script debugger, and nothing is typed in or asked for the user's chat"),
+        attach: z
+          .boolean()
+          .optional()
+          .describe("Load the in-game agent as part of the launch, as engine_attach does: the agent is built while the world loads and loaded once the game is up (one already loaded is reused). agent in the result reports it; a failed attach does not fail the launch. Default false"),
       }).strict(),
-      outputSchema: statusSchema,
+      outputSchema: launchSchema,
     },
     async (a) => {
       try {
         await playJobs.stopAll("game_launch restarts the game");
+        // The agent's build (a cached file, or a cargo build or download the first time) runs while the game starts.
+        const prepared = a.attach ? engine.prepare().then(() => undefined, (e: unknown) => errorMessage(e)) : undefined;
         const s = await bridge.start({
           ...(a.project ? { project: a.project } : {}),
           ...(a.deploy !== undefined ? { deploy: a.deploy } : {}),
@@ -338,7 +408,9 @@ export function register(server: McpServer): void {
           inputLock: a.inputLock ?? "auto",
           ...(a.connect ? { connect: true } : {}),
         });
-        return ok(statusText(s), s);
+        if (!prepared) return ok(statusText(s), s);
+        const agent = await attachAfterLaunch(s.running, prepared);
+        return ok(`${statusText(s)}\n${agentText(agent)}`, { ...s, agent });
       } catch (err) {
         return fail(err);
       }
@@ -456,17 +528,26 @@ export function register(server: McpServer): void {
       description:
         "Run a slash command in the running client. Uses /connect when attached (structured status and body), else the " +
         "script debugger (server commands; output from the game's prints, `ok` false when a line is one of the game's " +
-        "failure messages such as `No targets matched selector`).",
+        "failure messages such as `No targets matched selector`). `commands` runs several in order in one call (a " +
+        "failed one does not stop the rest): `results` holds one result per command and `ok` is true when all " +
+        "succeeded; the text has one line per command (`ok via debugger: <output>` or `failed: <output>`).",
       inputSchema: {
-        command: z.string().describe("Command line, with or without the leading slash"),
+        command: z.string().optional().describe("Command line, with or without the leading slash"),
+        commands: commandsInput,
         via: z.enum(["auto", "connect", "debugger"]).optional(),
       },
-      outputSchema: commandSchema,
+      outputSchema: commandBatchSchema,
     },
-    async ({ command, via }) => {
+    async ({ command, commands, via }) => {
+      const list = commandList(command, commands);
+      if (typeof list === "string") return fail(new Error(list));
       try {
-        const r = await bridge.command(command, via ?? "auto");
-        return ok(`${r.ok ? "ok" : "failed"} via ${r.via}: ${r.output.join("\n") || "(no output)"}`, r);
+        if (command !== undefined) {
+          const r = await bridge.command(command, via ?? "auto");
+          return ok(`${r.ok ? "ok" : "failed"} via ${r.via}: ${r.output.join("\n") || "(no output)"}`, r);
+        }
+        const batch = await runCommandBatch(list, (line) => bridge.command(line, via ?? "auto"));
+        return ok(batch.text, batch.structured);
       } catch (err) {
         return fail(err);
       }
@@ -688,7 +769,12 @@ export function register(server: McpServer): void {
         kind: z.enum(["player", "entities", "blocks", "block", "ping", "components", "dynamic_properties", "scores", "raycast", "entity_properties"]),
         type: z.string().optional().describe("Filter by entity/block type id; components, dynamic_properties, entity_properties: the nearest entity of this type"),
         types: z.array(z.string()).optional().describe("blocks: keep any of these block type ids (one scan for several types)"),
-        radius: z.number().min(0).max(256).optional(),
+        radius: z
+          .number()
+          .min(0)
+          .max(QUERY_RADIUS_MAX)
+          .optional()
+          .describe(`entities: up to ${QUERY_RADIUS_MAX} blocks (default 16; the in-game agent's route reads at most 256); blocks: at most 16 (default 4); the nearest entity of \`type\`: at most 256 (default 64)`),
         limit: z.number().int().min(1).max(1000).optional().describe("entities: at most 200 (default 50); scores: rows (default 100); dynamic_properties: ids (default 500)"),
         x: z.number().optional(),
         y: z.number().optional(),
@@ -706,20 +792,32 @@ export function register(server: McpServer): void {
         includeLiquidBlocks: z.boolean().optional().describe("raycast: water and lava stop the ray (default false)"),
         includePassableBlocks: z.boolean().optional().describe("raycast: passable blocks such as grass stop the ray (default false)"),
       },
-      outputSchema: { result: z.unknown(), source: z.enum(["script", "engine"]), note: z.string().optional() },
+      outputSchema: {
+        result: z.unknown(),
+        source: z.enum(["script", "engine"]),
+        note: z.string().optional(),
+        file: z.string().optional().describe(`Set when the answer is over ${QUERY_TEXT_MAX} characters: the file holding the whole answer as JSON (the text then only summarises it)`),
+      },
     },
     async ({ kind, ...input }) => {
       const params: Record<string, unknown> = Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined));
       let helperError: unknown;
+      let answered: { result: unknown } | undefined;
       try {
         if (kind === "entity_properties" && !input.ids?.length) {
           params.ids = await entityPropertyIdsFor(input, { query: (k, p) => bridge.query(k, p), declared: (t) => bridge.entityPropertyIds(t) });
         }
-        const result = await bridge.query(kind, params);
-        const text = JSON.stringify(result);
-        return ok(text.length > 4000 ? `${text.slice(0, 4000)}…` : text, { result, source: "script" });
+        answered = { result: await bridge.query(kind, params) };
       } catch (err) {
         helperError = err;
+      }
+      if (answered) {
+        try {
+          const shown = await queryAnswer(kind, answered.result);
+          return ok(shown.text, { result: answered.result, source: "script", ...(shown.file ? { file: shown.file } : {}) });
+        } catch (err) {
+          return fail(err);
+        }
       }
       // The helper's own refusal (bad input, nothing there) is the answer; only a helper that did not answer falls back.
       if (helperError instanceof HelperQueryError) return fail(helperError);
@@ -729,8 +827,8 @@ export function register(server: McpServer): void {
         if (!answer) return fail(new Error(`${why}; ${kind} needs the helper pack (the in-game agent answers only player, entities, block and blocks)`));
         if (!answer.ok) return fail(new Error(`${why}; the in-game agent did not answer either: ${answer.message}`));
         const note = `the helper pack did not answer (${why}); read from the game's memory through the in-game agent`;
-        const text = JSON.stringify(answer.value);
-        return ok(`${text.length > 4000 ? `${text.slice(0, 4000)}…` : text}\n${note}`, { result: answer.value, source: "engine", note });
+        const shown = await queryAnswer(kind, answer.value);
+        return ok(`${shown.text}\n${note}`, { result: answer.value, source: "engine", note, ...(shown.file ? { file: shown.file } : {}) });
       } catch (err) {
         return fail(err);
       }
@@ -872,7 +970,10 @@ export function register(server: McpServer): void {
     z.object({ action: z.literal("mine"), holdMs: z.number().int().min(0).max(30_000).optional().describe("Hold left click (default 1000)") }),
     z.object({ action: z.literal("select_slot"), slot: z.number().int().min(1).max(9) }),
     z.object({ action: z.literal("jump") }),
-    z.object({ action: z.literal("sneak"), on: z.boolean() }),
+    z.object({
+      action: z.literal("sneak"),
+      on: z.boolean().default(true).describe("true (default) starts sneaking and keeps it held after the call; false stops"),
+    }),
     z.object({ action: z.literal("hold"), keys: z.array(z.string()).min(1).describe("xdotool key names, e.g. w, a, space, Shift_L (mapped to the same keys on Windows)"), ms: z.number().int().min(0).max(30_000) }),
     z.object({ action: z.literal("wait"), ms: z.number().int().min(0).max(60_000) }),
     z.object({

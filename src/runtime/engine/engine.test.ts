@@ -484,6 +484,29 @@ describe("engine command origin bootstrap", () => {
     expect(agent.requests.filter((request) => request.method === "ui.key")).toHaveLength(1);
     expect(screen).toBe("hud_screen");
   });
+
+  it("sends a chord key by key in plain names to an agent that refuses it as one key, and names the keys when even that fails", async () => {
+    const agent = await makeAgent();
+    const session = makeSession(agent);
+    // An agent whose key table takes one plain key per call (no chords, no Control_L).
+    const known = ["ctrl", "a", "escape"];
+    agent.handler = (request) => {
+      const params = request.params as { key?: string; action?: string } | undefined;
+      if (request.method !== "ui.key") return reply(request, {});
+      return known.includes(String(params?.key).toLowerCase()) ? reply(request, { sent: 1, route: "window" }) : rpcError(request, -32602, "unknown key name");
+    };
+    expect((await session.uiKey("Control_L+a")).ok).toBe(true);
+    const keys = agent.requests.map((request) => request.params as { key: string; action?: string });
+    expect(keys).toEqual([{ key: "Control_L+a" }, { key: "ctrl", action: "down" }, { key: "a", action: "press" }, { key: "ctrl", action: "up" }]);
+
+    agent.requests.length = 0;
+    const refused = await session.uiKey("ctrl+Hyper_L");
+    if (refused.ok) throw new Error("expected Hyper_L to be refused");
+    expect(refused.reason).toBe("invalid_params");
+    expect(refused.message).toMatch(/Key names: Escape, Return/);
+    // The modifier held for the refused key is let go.
+    expect(agent.requests.map((request) => request.params)).toContainEqual({ key: "ctrl", action: "up" });
+  });
 });
 
 describe("engine tick arguments", () => {

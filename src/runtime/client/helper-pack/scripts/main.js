@@ -57,9 +57,12 @@ function entityInfo(e) {
   return out;
 }
 
+/** Farthest `entities` reads (game_query's radius cap). Only entities in loaded chunks are found, so this bounds little. */
+const ENTITY_RADIUS_MAX = 1024;
+
 function entities(q) {
   const { dim, at } = anchor(q);
-  const radius = Math.min(Number(q.radius ?? 16), 256);
+  const radius = Math.min(Number(q.radius ?? 16), ENTITY_RADIUS_MAX);
   const opts = { location: at, maxDistance: radius };
   if (q.type) opts.type = q.type;
   return dim.getEntities(opts).slice(0, Math.min(Number(q.limit ?? 50), MAX_ENTITIES)).map(entityInfo);

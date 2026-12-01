@@ -125,6 +125,68 @@ export function scrollParams(x: number, y: number, delta: number): Record<string
   return { x, y, delta };
 }
 
+/** The key names `ui.key` takes, for a refusal: what to send instead. */
+export const UI_KEY_NAMES =
+  "Escape, Return, Tab, space, BackSpace, Delete, Insert, Home, End, Page_Up, Page_Down, Up, Down, Left, Right, " +
+  "F1-F24, a-z, 0-9, KP_0-KP_9, minus, equal, comma, period, slash, semicolon, apostrophe, grave, bracketleft, " +
+  "bracketright, backslash; modifiers ctrl, shift, alt, super (also Control_L, Shift_L, Alt_L, Super_L and the _R " +
+  "twins); a chord joins them with + (ctrl+a, ctrl+shift+t)";
+
+/**
+ * The plainest spelling of each key name with several: an agent whose key table knows fewer names still takes these
+ * (`Control_L` → `ctrl`, `Page_Up` → `pageup`). Names not listed are sent as they are.
+ */
+const PLAIN_KEY: Readonly<Record<string, string>> = {
+  control: "ctrl",
+  control_l: "ctrl",
+  control_r: "ctrl",
+  ctrl_l: "ctrl",
+  ctrl_r: "ctrl",
+  shift_l: "shift",
+  shift_r: "shift",
+  alt_l: "alt",
+  alt_r: "alt",
+  super_l: "super",
+  super_r: "super",
+  meta: "super",
+  meta_l: "super",
+  meta_r: "super",
+  win: "super",
+  windows: "super",
+  cmd: "super",
+  command: "super",
+  enter: "Return",
+  esc: "Escape",
+  back_space: "backspace",
+  page_up: "pageup",
+  page_down: "pagedown",
+  prior: "pageup",
+  next: "pagedown",
+  caps_lock: "capslock",
+  num_lock: "numlock",
+  scroll_lock: "scrolllock",
+};
+
+/** One key name in its plainest spelling (`Control_L` → `ctrl`); unknown names unchanged. */
+export function plainKeyName(name: string): string {
+  return PLAIN_KEY[name.trim().toLowerCase()] ?? name.trim();
+}
+
+/**
+ * A chord as separate keys in their plainest spellings: the modifiers, held in this order and let go in reverse, and
+ * the key itself. For an agent that refuses the chord (or a name in it) as one `ui.key`.
+ */
+export function chordSteps(chord: string): { modifiers: string[]; key: string } {
+  const parts = chord.trim().split("+").map(plainKeyName);
+  const key = parts.pop() ?? "";
+  return { modifiers: parts, key };
+}
+
+/** True when an agent's -32602 answer refuses the key name itself (not a store screen or a route). */
+export function refusesKeyName(message: string): boolean {
+  return /not a key|unknown key/i.test(message);
+}
+
 /**
  * True when this screen name or OreUI route is a store, the Marketplace, Minecoins, the Dressing Room or the persona
  * editor: only Escape is allowed.

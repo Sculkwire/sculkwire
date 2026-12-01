@@ -8,7 +8,7 @@ import { readFile } from "node:fs/promises";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { isPlainObject } from "../../core/json.ts";
-import { ok, type ToolResult } from "../../core/mcp.ts";
+import { commandList, commandsInput, oneLine, ok, type ToolResult } from "../../core/mcp.ts";
 import { DIFFICULTIES, GAME_TYPES, type Difficulty } from "../../gamefiles/worlds.ts";
 import type { EngineDeps } from "./deps.ts";
 import {
@@ -22,7 +22,7 @@ import {
   type WorldChange,
   type WorldState,
 } from "./engine.ts";
-import { failureSchema } from "./failure.ts";
+import { failureSchema, type EngineFailure } from "./failure.ts";
 import { registerInventoryTools } from "./inventory.ts";
 import { KEYBOARD_LOCK_NOTE, LOCK_MODES, lockText } from "./lock.ts";
 import { changeText, getSetting, listSettings, setSetting } from "./settings.ts";
@@ -43,10 +43,16 @@ export function schemas() {
     ...Object.fromEntries(Object.entries(ENGINE_STATUS_DIAGNOSTICS).map(([key, schema]) => [key, schema.optional()])),
   };
 
-  const commandSchema = {
+  const commandResultSchema = z.object({
     ...failureSchema,
     command: z.string().optional(),
     success: z.boolean().nullable().optional(),
+  });
+  const commandSchema = {
+    ...commandResultSchema.shape,
+    results: z.array(commandResultSchema).optional().describe("commands: one result per command, in order"),
+    succeeded: z.number().optional().describe("commands: how many succeeded (or printed nothing)"),
+    failed: z.number().optional().describe("commands: how many failed or did not reach the game"),
   };
 
   const tickSchema = {
@@ -224,6 +230,11 @@ function statusText(s: EngineStatus): string {
   return parts.join(", ");
 }
 
+/** One line for a command's answer: `ok: <output>` or `failed: <output>`. */
+function engineCommandLine(success: boolean | null, message: string): string {
+  return `${success === false ? "failed" : "ok"}: ${oneLine(message) || "(no output)"}`;
+}
+
 function tickText(t: EngineTickResult): string {
   if (t.paused !== undefined) return `paused: ${t.paused}`;
   if (t.ticks !== undefined) return `ran ${t.ticks} tick(s)`;
@@ -297,18 +308,46 @@ export function register(server: McpServer, deps: EngineDeps): void {
       description:
         "Run a command in the game on the game's main thread as the local player, exactly as if it were typed: chat " +
         "commands, client-side commands and a pack reload all work. The leading slash is optional. Returns whether the " +
-        "command succeeded (null when it printed nothing, like say) and its output text.",
+        "command succeeded (null when it printed nothing, like say) and its output text. `commands` runs several in " +
+        "order in one call (a failed one does not stop the rest): `results` holds one result per command, the text one " +
+        "line per command (`ok: <output>` or `failed: <output>`).",
       inputSchema: {
-        command: z.string().describe("Command line, with or without the leading slash. Newlines are rejected"),
+        command: z.string().optional().describe("Command line, with or without the leading slash. Newlines are rejected"),
+        commands: commandsInput,
       },
       outputSchema: commandSchema,
     },
-    async ({ command }) => {
-      const result = await engine.command(command);
-      if (!result.ok) return failureResult(result);
-      const { success, message } = result.value;
-      const text = `${success === false ? "failed" : success ? "ok" : "no output"}${message ? `: ${message}` : ""}`;
-      return ok(text, { ok: true, command, success, message });
+    async ({ command, commands }) => {
+      const list = commandList(command, commands);
+      if (typeof list === "string") return invalidParamsResult(list);
+      if (command !== undefined) {
+        const result = await engine.command(command);
+        if (!result.ok) return failureResult(result);
+        const { success, message } = result.value;
+        return ok(engineCommandLine(success, message), { ok: true, command, success, message });
+      }
+      const results: Record<string, unknown>[] = [];
+      const lines: string[] = [];
+      let failed = 0;
+      let firstFailure: EngineFailure | undefined;
+      for (const line of list) {
+        const result = await engine.command(line);
+        if (result.ok) {
+          const { success, message } = result.value;
+          if (success === false) failed++;
+          results.push({ ok: true, command: line, success, message });
+          lines.push(engineCommandLine(success, message));
+        } else {
+          failed++;
+          firstFailure ??= result;
+          results.push({ ...result, command: line });
+          lines.push(`failed: ${result.reason} (${result.code}): ${oneLine(result.message)}`);
+        }
+      }
+      // Nothing reached the game (not attached, no world): one failure says so, not one per command.
+      if (firstFailure && results.every((r) => r.ok === false)) return failureResult({ ...firstFailure, message: `${firstFailure.message} (none of the ${list.length} commands ran)` });
+      const succeeded = list.length - failed;
+      return ok([`${succeeded} of ${list.length} command(s) ok`, ...lines].join("\n"), { ok: true, success: failed === 0, results, succeeded, failed });
     },
   );
 

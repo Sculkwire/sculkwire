@@ -18,6 +18,28 @@ export function fail(err: unknown): ToolResult {
   return { content: [{ type: "text", text: errorMessage(err) }], isError: true };
 }
 
+/** Most commands one call of a tool that takes `commands` runs. */
+export const MAX_BATCH = 100;
+
+/** `commands`, the batch input of a tool that also takes one `command`. */
+export const commandsInput = z
+  .array(z.string())
+  .min(1)
+  .max(MAX_BATCH)
+  .describe(`Several command lines, run in this order (1 to ${MAX_BATCH}); a failed one does not stop the rest. Instead of command`)
+  .optional();
+
+/** The command lines a call runs: `command` or `commands`, exactly one of them; else why the input is wrong. */
+export function commandList(command: string | undefined, commands: readonly string[] | undefined): string[] | string {
+  if ((command === undefined) === (commands === undefined)) return "give exactly one of command (one line) or commands (a list)";
+  return command !== undefined ? [command] : [...(commands ?? [])];
+}
+
+/** Text on one line, its line breaks shown as ` | `: a batch answers with one line per command. */
+export function oneLine(text: string): string {
+  return text.trim().replace(/\s*\r?\n\s*/g, " | ");
+}
+
 /** The first `max` diagnostics, one per line, and how many more there are. */
 export function diagText(diagnostics: readonly Diagnostic[], max = 20): string {
   const lines = diagnostics.slice(0, max).map(formatDiagnostic);

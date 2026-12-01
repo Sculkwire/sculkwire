@@ -139,7 +139,7 @@ describe("client bridge start", () => {
     const connectPort = (taken.address() as AddressInfo).port;
     const bridge = new ClientBridge();
     try {
-      await expect(bridge.start({ mode: "desktop", debuggerPort, connectPort })).rejects.toThrow(/EADDRINUSE/);
+      await expect(bridge.start({ mode: "desktop", debuggerPort, connectPort })).rejects.toThrow(`port ${connectPort} (the /connect listener) is already in use`);
       const again = createServer();
       await new Promise<void>((resolve, reject) => {
         again.once("error", reject);

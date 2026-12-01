@@ -36,8 +36,12 @@ import { InputLock, parseLockState } from "./lock.ts";
 import { INPUT_TIMEOUT_MS, METHODS, methodTimeout, type MethodName } from "./methods.ts";
 import { recompressPngFile } from "./png.ts";
 import {
+  chordSteps,
   clickParams,
   keyParams,
+  plainKeyName,
+  refusesKeyName,
+  UI_KEY_NAMES,
   parseUiControls,
   parseUiScreen,
   scrollParams,
@@ -561,6 +565,7 @@ export class EngineSession {
   #client: AgentClient | undefined;
   #connecting: Promise<AgentClient> | undefined;
   #attaching: Promise<EngineStatus> | undefined;
+  #preparing: Promise<void> | undefined;
   #everAttached = false;
   #install: ClientInstall | undefined;
   #paused = false;
@@ -617,6 +622,21 @@ export class EngineSession {
     return this.#attaching;
   }
 
+  /**
+   * Build the agent for the game sculkwire finds (or find it in the cache) without injecting it, so that a later
+   * `attach` only injects and connects. game_launch `attach` runs this while the world loads. A later `attach` waits
+   * for a build still running here rather than starting a second one. Rejects as the build step of `attach` does.
+   */
+  async prepare(): Promise<void> {
+    this.#preparing ??= (async () => {
+      const install = await findInstall();
+      await buildAgent({ gameDir: engineGameDir(install) });
+    })().finally(() => {
+      this.#preparing = undefined;
+    });
+    return this.#preparing;
+  }
+
   async #attach(): Promise<EngineStatus> {
     if (this.#everAttached && this.#client?.connected) {
       const current = await this.status();
@@ -644,6 +664,8 @@ export class EngineSession {
     const gameDir = engineGameDir(install);
     let build: AgentBuild;
     try {
+      // A build `prepare` still runs finishes first; its result is then in the cache.
+      await this.#preparing?.catch(() => undefined);
       build = await buildAgent({ gameDir });
     } catch (err) {
       throw new EngineAttachError("build", errorMessage(err), { cause: err });
@@ -1270,20 +1292,54 @@ export class EngineSession {
 
   /**
    * `ui.key`: one key or chord (`ctrl+a`) through the game's own input path, so it lands without the game window being
-   * in the foreground. `action` is a press (the default), a hold or a release.
+   * in the foreground. `action` is a press (the default), a hold or a release. An agent that refuses the key name (its
+   * key table knows fewer spellings, or takes one key per call) gets it again in the plainest spellings, a chord as its
+   * keys one by one (modifiers down, the key, modifiers up); a name it still refuses fails with the names to use.
    */
   async uiKey(key: string, action?: UiKeyAction): Promise<EngineResult<unknown>> {
     const params = keyParams(key, action);
     if (typeof params === "string") return invalid(params);
     const sent = await this.#call<{ screen?: unknown }>("ui.key", params);
+    if (!sent.ok) return sent.reason === "invalid_params" && refusesKeyName(sent.message) ? this.#keyOneByOne(key.trim(), action, sent) : sent;
     // On the chat screen the agent's Escape reaches the text box first, which only ends its editing; a player's
     // Escape closes the chat. A second Escape is sent only when the chat is still in front after the first had its
     // time (one more on any other screen would open the pause menu).
-    if (!sent.ok || key !== "Escape" || (action !== undefined && action !== "press") || sent.value?.screen !== CHAT_SCREEN) return sent;
+    if (key !== "Escape" || (action !== undefined && action !== "press") || sent.value?.screen !== CHAT_SCREEN) return sent;
     const closed = await this.#waitScreen((screen) => !screen.stack.includes(CHAT_SCREEN));
     if (closed.ok) return sent;
     const now = await this.uiScreen();
     return now.ok && now.value.name === CHAT_SCREEN ? this.#call("ui.key", params) : sent;
+  }
+
+  /** `uiKey`'s second try after the agent refused the name: plain spellings, a chord key by key. */
+  async #keyOneByOne(chord: string, action: UiKeyAction | undefined, refused: EngineFailure): Promise<EngineResult<unknown>> {
+    const withNames = (failure: EngineFailure): EngineFailure =>
+      failure.reason === "invalid_params" && refusesKeyName(failure.message) ? { ...failure, message: `${failure.message}. Key names: ${UI_KEY_NAMES}` } : failure;
+    const { modifiers, key } = chordSteps(chord);
+    const edge = (name: string, edgeAction: UiKeyAction) => this.#call<unknown>("ui.key", { key: name, action: edgeAction });
+    if (!modifiers.length) {
+      if (plainKeyName(chord) === chord) return withNames(refused);
+      const plain = await this.#call<unknown>("ui.key", { key, ...(action !== undefined ? { action } : {}) });
+      return plain.ok ? plain : withNames(plain);
+    }
+    const held: string[] = [];
+    const release = async () => {
+      for (const name of held.reverse()) await edge(name, "up");
+    };
+    if (action !== "up") {
+      for (const name of modifiers) {
+        const down = await edge(name, "down");
+        if (!down.ok) {
+          await release();
+          return withNames(down);
+        }
+        held.push(name);
+      }
+    } else held.push(...modifiers);
+    const main = await this.#call<unknown>("ui.key", { key, action: action ?? "press" });
+    // A held chord (`down`) keeps its modifiers down until the matching `up`; a failed key never leaves them held.
+    if (action !== "down" || !main.ok) await release();
+    return main.ok ? main : withNames(main);
   }
 
   async uiText(text: string): Promise<EngineResult<unknown>> {

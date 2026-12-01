@@ -1,5 +1,5 @@
 /** The client tools' results: `game_input` reports the route its input took, and the result fits its output schema. */
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -113,5 +113,95 @@ describe("game_launch", () => {
       expect(schema.safeParse(removed).success, JSON.stringify(removed)).toBe(false);
     }
     expect(schema.safeParse({ project: "/tmp/addon", userWorld: "My Base", inputLock: "on" }).success).toBe(true);
+  });
+});
+
+describe("game_command", () => {
+  const output = (command: string, ok: boolean, lines: string[]) => ({ command, via: "debugger" as const, ok, output: lines });
+
+  it("runs a batch in order past a failed command and reports one result and one line per command", async () => {
+    const run = vi.spyOn(bridge, "command").mockImplementation(async (line: string) => {
+      if (line === "tp @e[type=nobody] 0 0 0") return output(line, false, ["No targets matched selector"]);
+      if (line === "boom") throw new Error("the debugger session closed");
+      return output(line, true, [`did ${line}`, "second line"]);
+    });
+    const tool = tools().get("game_command");
+    const result = (await tool?.handler({ commands: ["time set noon", "tp @e[type=nobody] 0 0 0", "boom", "weather clear"] })) as {
+      content: { text: string }[];
+      structuredContent: Record<string, unknown>;
+    };
+    expect(run.mock.calls.map((c) => c[0])).toEqual(["time set noon", "tp @e[type=nobody] 0 0 0", "boom", "weather clear"]);
+    expect(result.content[0]?.text.split("\n")).toEqual([
+      "2 of 4 command(s) ok",
+      "ok via debugger: did time set noon | second line",
+      "failed via debugger: No targets matched selector",
+      "failed: the debugger session closed",
+      "ok via debugger: did weather clear | second line",
+    ]);
+    const structured = z.object(tool?.config.outputSchema ?? {}).strict().parse(result.structuredContent);
+    expect(structured).toMatchObject({ ok: false, succeeded: 2, failed: 2 });
+    expect((structured.results as { command: string; error?: string }[]).map((r) => [r.command, r.error])).toEqual([
+      ["time set noon", undefined],
+      ["tp @e[type=nobody] 0 0 0", undefined],
+      ["boom", "the debugger session closed"],
+      ["weather clear", undefined],
+    ]);
+  });
+
+  it("keeps the single-command result shape, and fails a batch nothing could be sent for or an input with both or neither", async () => {
+    vi.spyOn(bridge, "command").mockResolvedValueOnce(output("say hi", true, ["hi"]));
+    expect(await call("game_command", { command: "say hi" })).toEqual(output("say hi", true, ["hi"]));
+    vi.spyOn(bridge, "command").mockRejectedValue(new Error("the client bridge is not running"));
+    const handler = tools().get("game_command")?.handler;
+    const none = (await handler?.({ commands: ["a", "b"] })) as { isError?: boolean; content: { text: string }[] };
+    expect(none.isError).toBe(true);
+    expect(none.content[0]?.text).toBe("the client bridge is not running");
+    expect((await handler?.({ command: "a", commands: ["b"] }))?.isError).toBe(true);
+    expect((await handler?.({}))?.isError).toBe(true);
+  });
+});
+
+describe("game_query", () => {
+  it("summarises an answer too long for the text and writes it whole to a file, keeping it all in structuredContent", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sculkwire-mcp-query-"));
+    vi.stubEnv("SCULKWIRE_DATA", dir);
+    try {
+      const many = Array.from({ length: 200 }, (_, i) => ({ id: `-${i}`, typeId: "minecraft:zombie", location: { x: i, y: 64, z: 0 } }));
+      vi.spyOn(bridge, "query").mockResolvedValue(many);
+      const tool = tools().get("game_query");
+      const result = (await tool?.handler({ kind: "entities", radius: 400 })) as { content: { text: string }[]; structuredContent: Record<string, unknown> };
+      const structured = z.object(tool?.config.outputSchema ?? {}).strict().parse(result.structuredContent);
+      expect(structured.result).toEqual(many);
+      const file = String(structured.file);
+      expect(file.startsWith(join(dir, "client", "queries"))).toBe(true);
+      expect(JSON.parse(await readFile(file, "utf8"))).toEqual(many);
+      const text = result.content[0]?.text ?? "";
+      expect(text.length).toBeLessThan(600);
+      expect(text).toContain("200 item(s)");
+      expect(text).toContain(file);
+      expect(text).toMatch(/narrow radius/);
+
+      vi.spyOn(bridge, "query").mockResolvedValue([{ id: "-1" }]);
+      const small = (await tool?.handler({ kind: "entities" })) as { content: { text: string }[]; structuredContent: Record<string, unknown> };
+      expect(JSON.parse(small.content[0]?.text ?? "")).toEqual([{ id: "-1" }]);
+      expect(small.structuredContent.file).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("takes an entity radius past 256", () => {
+    const radius = z.object(tools().get("game_query")?.config.inputSchema as z.ZodRawShape);
+    expect(radius.safeParse({ kind: "entities", radius: 400 }).success).toBe(true);
+    expect(radius.safeParse({ kind: "entities", radius: 5000 }).success).toBe(false);
+  });
+});
+
+describe("player_act", () => {
+  it("starts sneaking when sneak gives no on", () => {
+    const input = z.object(tools().get("player_act")?.config.inputSchema as z.ZodRawShape);
+    expect(input.parse({ actions: [{ action: "sneak" }] }).actions).toEqual([{ action: "sneak", on: true }]);
+    expect(input.parse({ actions: [{ action: "sneak", on: false }] }).actions).toEqual([{ action: "sneak", on: false }]);
   });
 });
