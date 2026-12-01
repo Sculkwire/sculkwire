@@ -141,6 +141,10 @@ const AUTO_ENTER_EVERY_MS = 20_000;
 const AUTO_ENTER_ATTEMPTS = 3;
 /** One walk's limit. */
 const AUTO_ENTER_TIMEOUT_MS = 90_000;
+/** How long game_reload `rejoin` waits for the way back into the world, and then for the world to load. */
+const REJOIN_TIMEOUT_MS = 120_000;
+/** After Save & Quit, how long a rejoin waits for the game to write the world's new `world_icon.jpeg`. */
+const ICON_REWRITE_WAIT_MS = 10_000;
 /** On an install the user starts, attach the in-game agent once the start screen shows, or this long after the process came up. */
 const AUTO_ATTACH_AFTER_MS = 30_000;
 /** A walk-in attach that failed (a game still loading answers no agent call) is tried again this often, this many times. */
@@ -2216,17 +2220,7 @@ export class ClientBridge {
   async reload(all = false, timing: Partial<ReloadTiming> = {}): Promise<{ command: CommandOutput; diagnostics: Diagnostic[]; redeployed: string[] }> {
     this.#requireRunning();
     const t: ReloadTiming = { readyMs: all ? 60_000 : 30_000, redialMs: 10_000, helperMs: 15_000, ...timing };
-    const redeployed: string[] = [];
-    let deployDiagnostics: Diagnostic[] = [];
-    if (this.project && this.install) {
-      const deployment = await deployProject(this.install, this.project, this.#deployOption, true);
-      this.#packs = deployment.packs;
-      for (const dir of deployment.owned) if (!this.#deployed.includes(dir)) this.#deployed.push(dir);
-      redeployed.push(...deployment.copied);
-      deployDiagnostics = deployment.diagnostics;
-      this.#deployDiagnostics = deployment.diagnostics;
-      this.#indexed = await indexProjectPacks(this.project, this.install.sharedComMojang);
-    }
+    const { redeployed, diagnostics: deployDiagnostics } = await this.#redeploy();
     const before = { printSeq: this.#printSeq, ...(this.#logCursor ? { log: this.#logCursor } : {}) };
     const name = all ? "reload all" : "reload";
     // The helper's scripts restart: its replies are unknown until it prints ready again.
@@ -2256,6 +2250,80 @@ export class ClientBridge {
       });
     }
     return { command, diagnostics: [...deployDiagnostics, ...diagnostics], redeployed };
+  }
+
+  /** Copy the project's packs into the game again (`deployProject`): the copied folders and the deploy's problems. */
+  async #redeploy(): Promise<{ redeployed: string[]; diagnostics: Diagnostic[] }> {
+    if (!this.project || !this.install) return { redeployed: [], diagnostics: [] };
+    const deployment = await deployProject(this.install, this.project, this.#deployOption, true);
+    this.#packs = deployment.packs;
+    for (const dir of deployment.owned) if (!this.#deployed.includes(dir)) this.#deployed.push(dir);
+    this.#deployDiagnostics = deployment.diagnostics;
+    this.#indexed = await indexProjectPacks(this.project, this.install.sharedComMojang);
+    return { redeployed: deployment.copied, diagnostics: deployment.diagnostics };
+  }
+
+  /**
+   * Redeploy the project, then leave the world with Save & Quit and open the same world again, without restarting the
+   * game: the world loads every pack from scratch (changed entity, block, item and resource-pack JSON, new entity
+   * properties, new .mcfunction files), which `/reload all` does not do on a client that stays in the world. The way
+   * out is `#saveAndQuit`, the way back `#returnToWorld` (the world's tile by its own picture), then the wait for the
+   * helper pack's ready and spawn prints. Refused on a game sculkwire attached to (the user's own session). Returns
+   * the copied folders, the content-log and script errors logged by the load, and how long it took.
+   */
+  async rejoin(timeoutMs = REJOIN_TIMEOUT_MS): Promise<{ diagnostics: Diagnostic[]; redeployed: string[]; seconds: number; via: string }> {
+    this.#requireRunning();
+    const state = this.launchState;
+    const signal = this.#startAbort?.signal;
+    if (this.#attached) throw new Error("game_launch attached to a game you opened: Save & Quit and open the world again in the game yourself");
+    if (!state || !this.world || !signal) throw new Error("the game is not running");
+    if (!this.#ready) throw new Error("the world is not loaded yet: wait for game_status ready, then rejoin");
+    const started = Date.now();
+    const { redeployed, diagnostics: deployDiagnostics } = await this.#redeploy();
+    const before = { printSeq: this.#printSeq, ...(this.#logCursor ? { log: this.#logCursor } : {}) };
+    const quitAt = Date.now();
+    const quit = await this.#saveAndQuit(state);
+    if (!quit?.saved) throw new Error(`Save & Quit did not work, so the world is still open: ${quit?.detail ?? "the game shows no world"}`);
+    this.#ready = false;
+    this.#helperUp = false;
+    // Save & Quit writes a new world_icon.jpeg (the last view), which the Play screen's tile shows: the walk back finds
+    // the tile by that picture, so it waits for the file to be rewritten first (mtimes have 1 s steps on some disks).
+    const icon = join(this.world.dir, ICON_FILE);
+    for (let waited = 0; waited < ICON_REWRITE_WAIT_MS; waited += 250) {
+      const written = await stat(icon).then((s) => s.mtimeMs >= quitAt - 1000, () => false);
+      if (written) break;
+      await sleep(250);
+    }
+    // A step handed over by an earlier walk is stale now: this walk hands over its own when it needs the user.
+    const handedOver = (m: string) => m.startsWith(OPEN_YOURSELF) || m.startsWith(WORLD_DIALOG);
+    const entered = () => {
+      this.#ready = true;
+      this.#helperUp = true;
+      this.#manual = this.#manual.filter((m) => !handedOver(m));
+      this.#userStep = undefined;
+    };
+    this.#manual = this.#manual.filter((m) => !handedOver(m));
+    this.#userStep = undefined;
+    const back = await this.#returnToWorld(timeoutMs);
+    if (!back.recovered) {
+      // The step is the user's (a dialog, a tile that cannot be told apart): game_status turns ready once they did it.
+      if (this.#userStep !== undefined) this.#waitForWorld(BACKGROUND_WAIT_MS, before.printSeq, signal).then(entered, () => undefined);
+      throw new Error(
+        `left the world with Save & Quit, but the way back into "${this.world.name}" did not work (${back.reason ?? "unknown"}; ` +
+          `last screen: ${currentScreen(back.screens)}; pressed: ${back.steps.join(" → ") || "nothing"}). ` +
+          `${this.#userStep ? `${this.#userStep}. ` : ""}game_status turns ready once the world is in`,
+      );
+    }
+    await untilStopped(this.#waitForWorld(timeoutMs, before.printSeq, signal), signal);
+    entered();
+    await sleep(1000);
+    const { diagnostics } = await this.logs(before);
+    return {
+      diagnostics: [...deployDiagnostics, ...diagnostics],
+      redeployed,
+      seconds: Math.round((Date.now() - started) / 100) / 10,
+      via: `${quit.detail} → ${back.steps.join(" → ")}`,
+    };
   }
 
   /**

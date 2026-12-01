@@ -563,27 +563,47 @@ export function register(server: McpServer): void {
         "profile runs filters, run `rgl run` or keep `rgl watch` running before reloading; the folder rgl exported to is " +
         "used as it is, a build exported elsewhere is copied again), then run " +
         "`/reload` (scripts and functions; it re-reads known .mcfunction files but does not register a new one) or " +
-        "`/reload all`, which the game documents as rejoining the world to reload every pack (new .mcfunction files, new " +
-        "or changed blocks, items, entities and other JSON). The retail client 1.26.63 answers " +
-        "`/reload all` (over /connect and over the script debugger) like `/reload` and stays in the world, so a new " +
-        ".mcfunction file or new JSON content needs a relaunch with game_launch there. When the helper pack does not print ready again (retail `/reload all` over the script " +
+        "`/reload all`, which the game documents as rejoining the world to reload every pack. The client stays in the " +
+        "world on `/reload all` (retail 1.26.63, over /connect and over the script debugger), so new or changed blocks, " +
+        "items, entities, entity properties, resource-pack JSON and new .mcfunction files need `rejoin`: Save & Quit, then " +
+        "the same world opened again without restarting the game (refused on a game game_launch attached to). When the " +
+        "helper pack does not print ready again (retail `/reload all` over the script " +
         "debugger), it re-establishes the debugger; if that fails the result has a client.helper-lost error and game_status " +
         "shows ready false with the step to take. Returns the redeployed folders and the content-log and script errors " +
         "logged by the reload.",
-      inputSchema: { all: z.boolean().optional().describe("Run /reload all instead of /reload") },
+      inputSchema: {
+        all: z.boolean().optional().describe("Run /reload all instead of /reload"),
+        rejoin: z
+          .boolean()
+          .optional()
+          .describe("Save & Quit and open the same world again (no game restart), so every pack change loads; not with all"),
+      },
       outputSchema: {
-        command: z.object(commandSchema),
+        command: z.object(commandSchema).optional().describe("The reload command's answer; absent with rejoin"),
+        rejoined: z.object({ seconds: z.number(), via: z.string() }).optional().describe("rejoin: how long the way out and back in took, and what was pressed"),
         diagnostics: z.array(diagnosticSchema),
         redeployed: z.array(z.string()),
         summary: summarySchema,
       },
     },
-    async ({ all }) => {
+    async ({ all, rejoin }) => {
       try {
+        if (rejoin && all) throw new Error("pass rejoin or all, not both: rejoin already loads every pack");
+        const copied = (n: number) => (n ? `, redeployed ${n} pack(s)` : "");
+        if (rejoin) {
+          const r = await bridge.rejoin();
+          const summary = summarize(r.diagnostics);
+          const head = `rejoined in ${r.seconds} s${copied(r.redeployed.length)}: ${summary.errors} error(s), ${summary.warnings} warning(s)`;
+          return ok(r.diagnostics.length ? `${head}\n${diagText(r.diagnostics)}` : head, {
+            diagnostics: r.diagnostics,
+            redeployed: r.redeployed,
+            rejoined: { seconds: r.seconds, via: r.via },
+            summary,
+          });
+        }
         const r = await bridge.reload(all ?? false);
         const summary = summarize(r.diagnostics);
-        const copied = r.redeployed.length ? `, redeployed ${r.redeployed.length} pack(s)` : "";
-        const head = `reload${all ? " all" : ""}${copied}: ${summary.errors} error(s), ${summary.warnings} warning(s)`;
+        const head = `reload${all ? " all" : ""}${copied(r.redeployed.length)}: ${summary.errors} error(s), ${summary.warnings} warning(s)`;
         return ok(r.diagnostics.length ? `${head}\n${diagText(r.diagnostics)}` : head, { ...r, summary });
       } catch (err) {
         return fail(err);
