@@ -32,7 +32,7 @@ import {
  * a flat blue one for a featured server), and its name row with, on local worlds, the light divider
  * before the edit button. Only the first 8 tiles are visible.
  */
-function playScreen(tiles: readonly string[], shift = 0): Buffer {
+function playScreen(tiles: readonly string[], shift = 0, drift = 0): Buffer {
   const width = 1280;
   const height = 668;
   const image = frame(width, height, 72);
@@ -45,7 +45,7 @@ function playScreen(tiles: readonly string[], shift = 0): Buffer {
     if (tile === "LAN") fill(image, thumb, [30, 90, 160]);
     else drawPicture(image, thumb, testPicture(tile));
     if (tile === "LAN") return;
-    const x = Math.round((0.1992 + (slot % 4) * 0.2375) * width);
+    const x = Math.round((0.1992 + (slot % 4) * 0.2375) * width) + drift;
     fill(image, { x, y: Math.round((slot < 4 ? 0.4985 : 0.864) * height) - shift, width: 1, height: 59 }, [90, 90, 90]);
   });
   // The tab strip stays put over a list scrolled under it.
@@ -156,6 +156,12 @@ describe("screen tracking from Debug_Log", () => {
     expect(localWorldTiles(decodePng(playScreen([])) as Pixels)).toEqual([]);
   });
 
+  it("finds the edit button's divider a few pixels off its layout place, as frames of other sizes draw it", () => {
+    expect(localWorldTiles(decodePng(playScreen(["LAN", "a", "b", "c", "d"], 0, 15)) as Pixels)).toEqual([1, 2, 3, 4]);
+    // Farther off than any frame size moves it: not a divider of that tile.
+    expect(localWorldTiles(decodePng(playScreen(["a", "b"], 0, 40)) as Pixels)).toEqual([]);
+  });
+
   it("sees Ore UI documents opened over the pause and start screens (Debug_Log2026-11-09_13-28-45.txt)", () => {
     let s = read(RACE, REJOIN);
     s = screensInLog(at("13:30:48:365", "GUI", "Created 'pause.pause_screen' screen in 0.5ms"), s);
@@ -200,6 +206,8 @@ interface FakeGameOptions {
   quiet?: boolean;
   /** The OreUI route the agent reports when the Play screen opens (it then lists the Realms, Worlds and Servers tabs). */
   route?: string;
+  /** The Play screen is an OreUI page whose route the agent cannot read (`route: null`). */
+  routeUnread?: boolean;
   /** The first double-click on the test world's tile opens this world instead. */
   opensInstead?: string;
   /** The pause screen's control tree lists Browse Add-ons! but no Save & Quit. */
@@ -368,7 +376,7 @@ class FakeGame {
       case "disconnect":
         return "disconnect_screen";
       case "play":
-        return this.route ? "ui://./hbui/index.html" : "play_screen";
+        return this.route || this.opts.routeUnread ? "ui://./hbui/index.html" : "play_screen";
       case "store":
         return "store_data_driven_screen";
       case "loading":
@@ -431,7 +439,7 @@ class FakeGame {
           name: this.uiName(),
           stack: [this.uiName()],
           modal: false,
-          ...(this.screen === "play" && this.route ? { route: this.route } : {}),
+          ...(this.screen === "play" && this.route ? { route: this.route } : this.screen === "play" && this.opts.routeUnread ? { route: null } : {}),
         };
       },
       controls: async () => this.uiControls(),
@@ -810,6 +818,14 @@ describe("join recovery through the agent's UI", () => {
     ]);
   });
 
+  it("opens the tile on an OreUI Play screen whose route the agent cannot read, by the tile's picture", async () => {
+    const game = uiOnly({ start: "play", routeUnread: true });
+    const result = await recoverJoin(game.io(), start);
+    expect(result.recovered).toBe(true);
+    expect(game.opened).toEqual(["sculkwire-bridge"]);
+    expect(game.joinedServer).toBe(false);
+  });
+
   it("scrolls a tile cut off under the tab strip into view instead of away, then opens it", async () => {
     const game = uiOnly({ start: "play", tiles: ["sculkwire-bridge", "sculkwire-a"], shift: 110 });
     const result = await recoverJoin(game.io(), start);
@@ -876,13 +892,14 @@ describe("Save & Quit before a stop", () => {
    * number) that show no focus at all, as a missed frame would. Down and Up move the focus; Return on Save & Quit
    * leaves the world, Return anywhere else is recorded.
    */
-  function focusMenu(blank: number[] = []) {
+  function focusMenu(blank: number[] = [], opts: { iconPicture?: boolean; quitControl?: boolean } = {}) {
     const buttons = [0, 1, 2, 3].map((i) => ({ x: 115, y: 150 + i * 62, width: 334, height: 50 }));
-    const icons = { x: 200, y: 410, width: 44, height: 30 };
+    const icons = { x: 200, y: 410, width: 44, height: 44 };
     let focus = 0;
     let shots = 0;
     let left = false;
     const keys: string[] = [];
+    const pressed: string[] = [];
     let clock = 0;
     const draw = (): Buffer => {
       const width = 960;
@@ -894,13 +911,25 @@ describe("Save & Quit before a stop", () => {
         const colour = i === shown ? [31, 125, 15] : [200, 200, 200];
         for (let y = b.y; y < b.y + b.height; y++) for (let x = b.x; x < b.x + b.width; x++) data.set(colour, (y * width + x) * 3);
       });
+      if (opts.iconPicture) {
+        // The icon button's picture (a book) covers its middle: its green focus shows only as a frame around it.
+        for (let y = icons.y + 8; y < icons.y + icons.height - 8; y++) {
+          for (let x = icons.x + 4; x < icons.x + icons.width - 4; x++) data.set([180, 40, 50], (y * width + x) * 3);
+        }
+      }
       shots++;
       return png({ width, height, channels: 3, data });
     };
     const ui: UiRecovery = {
       screen: async () => (left ? { name: "start_screen", stack: ["start_screen"], modal: false } : { name: "pause_screen", stack: ["pause_screen"], modal: false }),
-      controls: async () => [],
-      press: async () => {
+      controls: async () =>
+        opts.quitControl ? [{ name: "button.save_and_quit", type: "button" as const, rect: [115, 336, 334, 50] as [number, number, number, number], text: "Save & Quit", enabled: true }] : [],
+      press: async (name) => {
+        // The control is listed, but pressing it does nothing (the game stays in the pause menu).
+        if (opts.quitControl) {
+          pressed.push(name);
+          return;
+        }
         throw new Error("no such control");
       },
       key: async (k) => {
@@ -924,7 +953,7 @@ describe("Save & Quit before a stop", () => {
       },
       now: () => clock,
     };
-    return { io, keys, returnedOn: () => (keys.includes("Return") ? focus : undefined), left: () => left };
+    return { io, keys, pressed, returnedOn: () => (keys.includes("Return") ? focus : undefined), left: () => left };
   }
 
   it("reaches Save & Quit by the keyboard focus on a pause menu whose controls cannot be read, and presses Return only there", async () => {
@@ -943,6 +972,22 @@ describe("Save & Quit before a stop", () => {
     expect(result.reason).toMatch(/could not be seen/);
     expect(menu.keys).not.toContain("Up");
     expect(menu.keys).not.toContain("Return");
+  });
+
+  it("walks the focus past an icon button whose picture hides most of its green fill, then back up to Save & Quit", async () => {
+    const menu = focusMenu([], { iconPicture: true });
+    const result = await leaveWorld(menu.io, { screens: screensFromUi({ name: "pause_screen", stack: ["pause_screen"], modal: false }, NO_SCREENS) });
+    expect(result.left).toBe(true);
+    expect(menu.keys).toEqual(["Down", "Down", "Down", "Down", "Up", "Return"]);
+    expect(menu.returnedOn()).toBe(3);
+  });
+
+  it("presses Save & Quit by name once and, when the game stays in the pause menu, walks the keyboard focus to it instead", async () => {
+    const menu = focusMenu([], { quitControl: true });
+    const result = await leaveWorld(menu.io, { screens: screensFromUi({ name: "pause_screen", stack: ["pause_screen"], modal: false }, NO_SCREENS) });
+    expect(result.left).toBe(true);
+    expect(menu.pressed).toEqual(["button.save_and_quit"]);
+    expect(menu.keys).toEqual(["Down", "Down", "Down", "Down", "Up", "Return"]);
   });
 
   /** A game in the user's world, and the screen state the bridge has read so far. */

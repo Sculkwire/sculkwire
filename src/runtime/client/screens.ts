@@ -182,7 +182,9 @@ export function playTab(route: string | null | undefined): string | undefined {
 /**
  * The stack the agent reports (`ui.screen`), which needs no inference from the log. `opened` stays what the log said,
  * because only the log says which world the game opened; a world screen anywhere in the stack means the client is in
- * a world, as it is under the pause menu. On an OreUI page the route names the screen.
+ * a world, as it is under the pause menu. On an OreUI page the route names the screen; a page whose route the agent
+ * could not read (`route: null`) is the unnamed Ore UI document the log tracking knows (`ore`), which the Play
+ * screen's tiles, when a screenshot shows them, identify.
  */
 export function screensFromUi(screen: UiScreen, state: ScreenState): ScreenState {
   // The always-present overlays (the debug screen is created on every launch) are never what the player looks at.
@@ -191,6 +193,7 @@ export function screensFromUi(screen: UiScreen, state: ScreenState): ScreenState
   if (!stack.length) stack.push({ kind: kindOfScreenName(screen.name), name: screen.name });
   const top = stack.at(-1) as Screen;
   if (screen.route && top.name === screen.name) top.kind = kindOfRoute(screen.route) ?? top.kind;
+  else if (screen.route === null && top.name === ORE_SCREEN && top.kind === "other") top.name = "ore";
   const before = state.stack.at(-1);
   return {
     stack,
@@ -225,7 +228,9 @@ export const LAYOUT = {
  * Which visible Play-screen tiles are local worlds, in reading order. A local world's name row ends in an edit
  * button, whose divider is a light line (about 90,91,92) on the darker row (72,73,74); a featured server's "LAN
  * world" tile has player counts there instead. Clicking a featured server would join a public server, so only tiles
- * with the divider are ever opened.
+ * with the divider are ever opened. The grid's columns drift a few pixels from `LAYOUT` with the frame's size (at
+ * 1280x720 the dividers sit 3 to 15 px right of it), so the divider is looked for within 1.5% of the width around
+ * its place, as one column of a dim grey (white text and icons are far brighter) in at least 4 of 6 rows.
  */
 export function localWorldTiles(image: Pixels): number[] {
   const out: number[] = [];
@@ -233,17 +238,26 @@ export function localWorldTiles(image: Pixels): number[] {
     const at = (Math.round(y) * image.width + Math.round(x)) * image.channels;
     return ((image.data[at] ?? 0) + (image.data[at + 1] ?? 0) + (image.data[at + 2] ?? 0)) / 3;
   };
+  const drift = Math.round(image.width * 0.015);
   for (let slot = 0; slot < 8; slot++) {
-    const divider = (0.1992 + (slot % 4) * 0.2375) * image.width;
+    const expected = Math.round((0.1992 + (slot % 4) * 0.2375) * image.width);
     const rowTop = (slot < 4 ? 0.509 : 0.874) * image.height;
-    let hits = 0;
-    for (let i = 0; i < 6; i++) {
-      const y = rowTop + (i * 0.067 * image.height) / 6;
-      if (y >= image.height) break;
-      const line = grey(divider, y);
-      if (line > grey(divider - 4, y) + 8 && line > grey(divider + 4, y) + 8) hits++;
+    for (let dx = 0; dx <= drift * 2; dx++) {
+      // Nearest first: expected, +1, -1, +2, -2, ...
+      const divider = expected + (dx % 2 ? (dx + 1) / 2 : -dx / 2);
+      if (divider < 4 || divider >= image.width - 4) continue;
+      let hits = 0;
+      for (let i = 0; i < 6; i++) {
+        const y = rowTop + (i * 0.067 * image.height) / 6;
+        if (y >= image.height) break;
+        const line = grey(divider, y);
+        if (line < 130 && line > grey(divider - 4, y) + 8 && line > grey(divider + 4, y) + 8) hits++;
+      }
+      if (hits >= 4) {
+        out.push(slot);
+        break;
+      }
     }
-    if (hits >= 4) out.push(slot);
   }
   return out;
 }
@@ -939,7 +953,9 @@ const MAX_QUIT_KEYS = 8;
 /**
  * The focused button of a JSON-UI menu such as the pause menu: the keyboard focus fills it green (the other buttons are
  * grey), found as the largest block of rows holding a long run of that green. Grass in the world behind is far less
- * saturated. Undefined when no button shows the focus.
+ * saturated. A row an icon or a label crosses keeps the block going while its green still starts and ends at the
+ * block's edges (the icon buttons under the pause menu are mostly picture, framed by a thin green border). Undefined when
+ * no button shows the focus.
  */
 export function focusedButton(image: Pixels): Box | undefined {
   const { width, height, channels, data } = image;
@@ -970,7 +986,8 @@ export function focusedButton(image: Pixels): Box | undefined {
       }
     }
     const run = count >= minRun && count >= (x1 - x0 + 1) * 0.4 ? { x0, x1 } : undefined;
-    if (run && group && Math.abs(run.x0 - group.x0) <= 6 && Math.abs(run.x1 - group.x1) <= 6) group.y1 = y;
+    const onEdges = group !== undefined && Math.abs(x0 - group.x0) <= 6 && Math.abs(x1 - group.x1) <= 6;
+    if (group && onEdges && (run || count >= 2)) group.y1 = y;
     else {
       close();
       if (run) group = { y0: y, y1: y, ...run };
@@ -1002,10 +1019,11 @@ export interface LeaveResult {
 
 /**
  * Save & Quit like a player: leave the world the game has open through its pause menu, so the game saves it, and wait
- * for the start or Play screen. In the world Escape opens the pause menu; on the pause menu Save & Quit is pressed by its
- * name through the in-game agent's UI, else clicked at its known place with a background mouse, never pressed near it by
- * guess (through the agent a pixel next to it may be a store entry). Chat and other screens over the world get Escape;
- * loading (saving) screens are waited out. Gives up after `timeoutMs`, and after Save & Quit failed to press twice.
+ * for the start or Play screen. In the world Escape opens the pause menu; on the pause menu Save & Quit is pressed once by
+ * its name through the in-game agent's UI, else clicked at its known place with a background mouse, never pressed near it
+ * by guess (through the agent a pixel next to it may be a store entry). When the menu lists no Save & Quit, or a press by
+ * name left the game in the pause menu, the menu's keyboard focus is walked onto Save & Quit instead (`quitByFocus`).
+ * Chat and other screens over the world get Escape; loading (saving) screens are waited out. Gives up after `timeoutMs`.
  */
 export async function leaveWorld(io: RecoveryIO, opts: LeaveOptions = {}): Promise<LeaveResult> {
   const timeoutMs = opts.timeoutMs ?? LEAVE_TIMEOUT_MS;
@@ -1020,6 +1038,8 @@ export async function leaveWorld(io: RecoveryIO, opts: LeaveOptions = {}): Promi
   let since = io.now();
   let pressed: { at: number; patienceMs: number } | undefined;
   let failedQuits = 0;
+  /** Save & Quit pressed by name while the game stayed in the pause menu: a press that did nothing is not repeated. */
+  let namedQuits = 0;
   const uiRoute = (): UiRecovery | undefined => (uiDown ? undefined : io.ui?.(io.sleep));
   // Save & Quit through the agent is pressed by name only, so no click needs the frame's size.
   const touches = touchRoute(io, uiRoute, () => undefined);
@@ -1115,9 +1135,12 @@ export async function leaveWorld(io: RecoveryIO, opts: LeaveOptions = {}): Promi
     let press: Press;
     if (kind === "pause") {
       if (!touches.canClick()) return done(false, "Save & Quit cannot be pressed: no in-game agent UI and no background mouse reach this game");
-      if (failedQuits === 0) press = touches.named("Save & Quit", SAVE_AND_QUIT, LAYOUT.saveAndQuit, OPEN_PATIENCE_MS);
-      else {
-        // The menu's controls cannot be read (the retail pause menu): its keyboard focus can be seen.
+      if (failedQuits === 0 && namedQuits === 0) {
+        press = touches.named("Save & Quit", SAVE_AND_QUIT, LAYOUT.saveAndQuit, OPEN_PATIENCE_MS);
+        if (touches.canPress()) namedQuits++;
+      } else {
+        // The menu's controls cannot be read (the retail pause menu), or pressing Save & Quit by its name did nothing:
+        // its keyboard focus can be seen.
         const step = await quitByFocus();
         if (typeof step === "string") return done(false, step);
         press = step;
