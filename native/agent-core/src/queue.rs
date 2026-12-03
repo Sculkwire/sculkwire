@@ -28,6 +28,7 @@ const FREE: u8 = 0;
 const QUEUED: u8 = 1;
 const RUNNING: u8 = 2;
 const DONE: u8 = 3;
+const PREPARING: u8 = 4;
 
 struct Slot {
     state: AtomicU8,
@@ -149,8 +150,8 @@ pub fn submit(method: &'static str, params: Value) -> Option<Pending> {
         slot.timeout_ms.store(timeout_for(method), Ordering::Release);
         *slot.method.lock() = method;
         *slot.result.lock() = None;
-        *slot.request.lock() = None;
         *slot.request.lock() = Some((method, params));
+        slot.state.store(QUEUED, Ordering::Release);
         return Some(Pending { slot: index, method });
     }
     None
@@ -160,17 +161,14 @@ pub fn submit(method: &'static str, params: Value) -> Option<Pending> {
 /// — its request timed out before the handler answered, or an unload failed it — after clearing it. A
 /// `DONE` slot nobody takes would be unusable for the life of the process, and sixteen of them would
 /// end every later request with "queue full".
+///
+/// Claims the slot into `PREPARING` so neither `drain` nor another `submit` touches it until
+/// `submit` has written the request payload and published `QUEUED` with `Release` ordering.
 fn take_for(_method: &str, slot: &Slot) -> bool {
-    if slot.state.compare_exchange(FREE, QUEUED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+    if slot.state.compare_exchange(FREE, PREPARING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         return true;
     }
-    if slot.state.compare_exchange(DONE, FREE, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        return false;
-    }
-    *slot.request.lock() = None;
-    *slot.result.lock() = None;
-    slot.cancelled.store(false, Ordering::Release);
-    slot.state.compare_exchange(FREE, QUEUED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    slot.state.compare_exchange(DONE, PREPARING, Ordering::AcqRel, Ordering::Acquire).is_ok()
 }
 
 /// Main-thread handlers run so far ([`ran`]).

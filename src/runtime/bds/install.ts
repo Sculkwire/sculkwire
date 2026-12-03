@@ -167,7 +167,10 @@ export async function installBds(opts: InstallOptions = {}): Promise<BdsInstall 
   if (existing && !opts.force) return { channel, version: link.version, dir, url: link.url, downloaded: false };
 
   log(`downloading BDS ${channel} ${link.version} from ${link.url}`);
-  const res = await fetch(link.url, { headers: { "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) sculkwire" } });
+  const res = await fetch(link.url, {
+    headers: { "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) sculkwire" },
+    signal: AbortSignal.timeout(300_000),
+  });
   if (!res.ok) throw new Error(`BDS download failed: HTTP ${res.status} ${link.url}`);
   const zip = new Uint8Array(await res.arrayBuffer());
   log(`unpacking ${(zip.byteLength / 1e6).toFixed(1)} MB`);

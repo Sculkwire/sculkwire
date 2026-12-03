@@ -1885,11 +1885,23 @@ export class ClientBridge {
 
   #acceptLoop(listener: DebuggerListener): void {
     void (async () => {
+      let consecutiveErrors = 0;
       while (this.#listener === listener) {
         let session: DebuggerSession;
         try {
           session = await listener.accept(10 * 60_000);
-        } catch {
+          consecutiveErrors = 0;
+        } catch (err) {
+          if (this.#listener !== listener || !listener.server.listening) return;
+          const msg = errorMessage(err);
+          if (/\bclosed\b/i.test(msg)) return;
+          if (/within \d+ ms/.test(msg)) {
+            consecutiveErrors = 0;
+            continue;
+          }
+          consecutiveErrors++;
+          if (consecutiveErrors >= 5) return;
+          await sleep(250 * consecutiveErrors);
           continue;
         }
         if (this.#listener !== listener) {

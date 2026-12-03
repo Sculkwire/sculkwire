@@ -19,7 +19,7 @@
  */
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -85,6 +85,7 @@ export interface Watch {
 export interface FocusDeps {
   exec(file: string, args: string[]): Promise<string>;
   watch(file: string, args: string[]): Watch;
+  mkdtemp(prefix: string): Promise<string>;
   writeFile(path: string, text: string): Promise<void>;
   removeFile(path: string): Promise<void>;
 }
@@ -98,8 +99,9 @@ const realDeps: FocusDeps = {
     child.on("error", () => undefined);
     return { lines: createInterface({ input: child.stdout }), kill: () => child.kill() };
   },
+  mkdtemp: (prefix) => mkdtemp(prefix),
   writeFile: (path, text) => writeFile(path, text),
-  removeFile: (path) => rm(path, { force: true }),
+  removeFile: (path) => rm(path, { recursive: true, force: true }),
 };
 
 export interface HostFocusOptions {
@@ -195,14 +197,14 @@ export class HostFocus {
   async #startKwin(pid: number): Promise<void> {
     const tag = `t${process.pid}x${Date.now()}`;
     const plugin = `sculkwire_focus_${tag}`;
-    const file = join(tmpdir(), `${plugin}.js`);
+    const dir = await this.#deps.mkdtemp(join(tmpdir(), "sculkwire-focus-"));
+    const file = join(dir, `${plugin}.js`);
     const monitor = this.#deps.watch("dbus-monitor", ["--session", "type='method_call',interface='org.freedesktop.DBus',member='GetNameOwner'"]);
     const kwin = (method: string, ...args: string[]) =>
       this.#deps.exec("gdbus", ["call", "--session", "--dest", "org.kde.KWin", "--object-path", "/Scripting", "--method", `org.kde.kwin.Scripting.${method}`, ...args]);
     this.#cleanup = async () => {
       monitor.kill();
       await kwin("unloadScript", plugin).catch(() => undefined);
-      await this.#deps.removeFile(file).catch(() => undefined);
     };
     void (async () => {
       for await (const line of monitor.lines) {
@@ -211,10 +213,14 @@ export class HostFocus {
       }
       this.#ended();
     })();
-    await this.#deps.writeFile(file, kwinScript(pid, tag));
-    const id = /-?\d+/.exec(await kwin("loadScript", file, plugin))?.[0];
-    if (id === undefined || Number(id) < 0) throw new Error(`KWin did not load the focus script (loadScript answered ${id ?? "nothing"})`);
-    await kwin("start");
+    try {
+      await this.#deps.writeFile(file, kwinScript(pid, tag));
+      const id = /-?\d+/.exec(await kwin("loadScript", file, plugin))?.[0];
+      if (id === undefined || Number(id) < 0) throw new Error(`KWin did not load the focus script (loadScript answered ${id ?? "nothing"})`);
+      await kwin("start");
+    } finally {
+      await this.#deps.removeFile(dir).catch(() => undefined);
+    }
   }
 
   #startX11(pid: number): void {

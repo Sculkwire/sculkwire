@@ -35,6 +35,7 @@ function fakeDeps(opts: { loadFails?: boolean } = {}) {
       calls.push([file, ...args]);
       return { lines: lines(), kill: () => ((ended = true), kick()) };
     },
+    mkdtemp: async (prefix) => `${prefix}test`,
     writeFile: async () => undefined,
     removeFile: async () => undefined,
   };

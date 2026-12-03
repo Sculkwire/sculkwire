@@ -500,10 +500,21 @@ pub fn memory_info(address: usize) -> Option<MemoryBasicInformation> {
 /// True when `[address, address+len)` is committed and readable: the guard every read of an address that
 /// came from somewhere else goes through.
 pub fn readable(address: usize, len: usize) -> bool {
-    if address < 0x1_0000 {
+    #[cfg(target_pointer_width = "64")]
+    const MAX_USER_ADDRESS: usize = 0x0000_7FFF_FFFF_0000;
+    #[cfg(target_pointer_width = "32")]
+    const MAX_USER_ADDRESS: usize = 0x7FFF_0000;
+
+    let mut left = len.max(1);
+    if address < 0x1_0000 || address >= MAX_USER_ADDRESS {
         return false;
     }
-    let mut left = len.max(1);
+    let Some(limit) = address.checked_add(left) else {
+        return false;
+    };
+    if limit > MAX_USER_ADDRESS {
+        return false;
+    }
     let mut cursor = address;
     while left > 0 {
         let Some(info) = memory_info(cursor) else {

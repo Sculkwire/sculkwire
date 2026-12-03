@@ -28,6 +28,7 @@ const MEM_RELEASE: u32 = 0x8000;
 const PAGE_READWRITE: u32 = 0x04;
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+const WAIT_OBJECT_0: u32 = 0;
 
 #[repr(C)]
 struct ProcessEntry32W {
@@ -590,7 +591,13 @@ fn run() -> u32 {
 
     // SAFETY: waiting on a thread this call created.
     unsafe {
-        WaitForSingleObject(thread, 60_000);
+        let wait = WaitForSingleObject(thread, 60_000);
+        if wait != WAIT_OBJECT_0 {
+            CloseHandle(thread);
+            CloseHandle(process);
+            write_err(b"sculkwire-injector: LoadLibrary timed out or wait failed\n");
+            return 1;
+        }
         let mut code = 0u32;
         GetExitCodeThread(thread, &mut code);
         CloseHandle(thread);

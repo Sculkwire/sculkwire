@@ -263,8 +263,13 @@ async function runOnServer(prepared: PreparedRun, opts: GameTestOptions, t0: num
   }
   await server.stop();
   if (await exists(resultsPath)) {
-    summary = parseTestResults(JSON.parse(await readFile(resultsPath, "utf8")));
-  } else {
+    try {
+      summary = parseTestResults(JSON.parse(await readFile(resultsPath, "utf8")));
+    } catch {
+      // Half-written or malformed JSON; fall back to console parsing below.
+    }
+  }
+  if (!summary) {
     const { results, expected } = parseConsoleResults(server.text());
     const passed = results.filter((r) => r.result === "passed").length;
     summary = { passed, failed: results.length - passed, total: Math.max(expected, results.length), results, runTimedOut: timedOut, missingTags: [] };
