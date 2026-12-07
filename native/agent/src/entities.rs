@@ -154,25 +154,26 @@ pub(crate) fn actors(level: usize, player: usize) -> Result<(usize, Vec<Actor>),
 
 /// The feet of an entity in `registry`, as `player.state` reads them.
 pub(crate) fn feet(registry: usize, entity: u32) -> Option<[f32; 3]> {
-    let state = workstation::storage_in(registry, anchors::component_hash("StateVectorComponent"))
-        .and_then(|storage| ecs::element(storage, entity, ecs::STATE_VECTOR_STRIDE))?;
-    let position = ecs::read_vec3(state + ecs::STATE_POSITION).filter(ecs::plausible_position)?;
-    workstation::storage_in(registry, anchors::component_hash("AABBShapeComponent"))
-        .and_then(|storage| ecs::element(storage, entity, ecs::AABB_STRIDE))
-        .and_then(|shape| ecs::feet_of(shape, &position))
+    let state_storage = workstation::storage_in(registry, anchors::component_hash("StateVectorComponent"))?;
+    let aabb_storage = workstation::storage_in(registry, anchors::component_hash("AABBShapeComponent"))?;
+    feet_in(state_storage, aabb_storage, entity)
 }
 
-/// Per-tick movement of an entity in `registry` (blocks per tick).
-fn velocity(registry: usize, entity: u32) -> Option<[f32; 3]> {
-    let state = workstation::storage_in(registry, anchors::component_hash("StateVectorComponent"))
-        .and_then(|storage| ecs::element(storage, entity, ecs::STATE_VECTOR_STRIDE))?;
+fn feet_in(state_storage: usize, aabb_storage: usize, entity: u32) -> Option<[f32; 3]> {
+    let state = ecs::element(state_storage, entity, ecs::STATE_VECTOR_STRIDE)?;
+    let position = ecs::read_vec3(state + ecs::STATE_POSITION).filter(ecs::plausible_position)?;
+    ecs::element(aabb_storage, entity, ecs::AABB_STRIDE).and_then(|shape| ecs::feet_of(shape, &position))
+}
+
+/// Per-tick movement of an entity in pre-resolved `StateVectorComponent` storage (blocks per tick).
+fn velocity_in(state_storage: usize, entity: u32) -> Option<[f32; 3]> {
+    let state = ecs::element(state_storage, entity, ecs::STATE_VECTOR_STRIDE)?;
     ecs::read_vec3(state + ecs::STATE_DELTA)
 }
 
-/// The type id of an entity in `registry`: its definition identifier's canonical name.
-fn type_id(registry: usize, entity: u32) -> Option<String> {
-    let element = workstation::storage_in(registry, anchors::component_hash("ActorDefinitionIdentifierComponent"))
-        .and_then(|storage| ecs::element(storage, entity, IDENTIFIER_STRIDE))?;
+/// The type id of an entity in pre-resolved `ActorDefinitionIdentifierComponent` storage.
+fn type_id_in(ident_storage: usize, entity: u32) -> Option<String> {
+    let element = ecs::element(ident_storage, entity, IDENTIFIER_STRIDE)?;
     let name = pe::std_string(element + IDENTIFIER_NAME)?;
     let canonical = pe::std_string(element + IDENTIFIER_CANONICAL)?;
     let (namespace, tail) = canonical.split_once(':')?;
@@ -206,10 +207,19 @@ fn entities_on_server(params: &Value) -> Result<Value, RpcError> {
         Some(id) => id as i32,
         None => dimension_of(player, &dimensions).ok_or_else(|| RpcError::anchor("container.actor_dimension"))?,
     };
+    // Hoist the 4 ECS component storage lookups out of the per-entity loop.
+    let state_storage = workstation::storage_in(registry, anchors::component_hash("StateVectorComponent"));
+    let aabb_storage = workstation::storage_in(registry, anchors::component_hash("AABBShapeComponent"));
+    let ident_storage = workstation::storage_in(registry, anchors::component_hash("ActorDefinitionIdentifierComponent"));
+    let attr_storage = workstation::storage_in(registry, anchors::component_hash("AttributesComponent"));
+
     let point = match params.get("point").and_then(Value::as_array) {
         Some(point) => [0, 1, 2].map(|index| point.get(index).and_then(Value::as_f64).unwrap_or(0.0)),
         None => {
-            let [x, y, z] = feet(registry, player_entity).ok_or_else(|| RpcError::anchor("world.position"))?;
+            let [x, y, z] = state_storage
+                .zip(aabb_storage)
+                .and_then(|(s, a)| feet_in(s, a, player_entity))
+                .ok_or_else(|| RpcError::anchor("world.position"))?;
             [x as f64, y as f64, z as f64]
         }
     };
@@ -221,7 +231,7 @@ fn entities_on_server(params: &Value) -> Result<Value, RpcError> {
         if dimension_of(actor, &dimensions) != Some(wanted) {
             continue;
         }
-        let Some(location) = feet(registry, entity) else {
+        let Some(location) = state_storage.zip(aabb_storage).and_then(|(s, a)| feet_in(s, a, entity)) else {
             continue;
         };
         let distance = {
@@ -231,7 +241,7 @@ fn entities_on_server(params: &Value) -> Result<Value, RpcError> {
         if distance > radius {
             continue;
         }
-        let type_id = type_id(registry, entity);
+        let type_id = ident_storage.and_then(|storage| type_id_in(storage, entity));
         if let Some(kind) = kind {
             if type_id.as_deref() != Some(kind) {
                 continue;
@@ -242,10 +252,10 @@ fn entities_on_server(params: &Value) -> Result<Value, RpcError> {
         entry.insert(String::from("typeId"), type_id.map(Value::String).unwrap_or(Value::Null));
         entry.insert(String::from("location"), vector(location));
         entry.insert(String::from("dimension"), inventory::dimension_name(wanted).map(Value::from).unwrap_or(Value::Null));
-        if let Some(velocity) = velocity(registry, entity) {
+        if let Some(velocity) = state_storage.and_then(|storage| velocity_in(storage, entity)) {
             entry.insert(String::from("velocity"), vector(velocity));
         }
-        if let Some((current, max)) = inventory::attribute_in(registry, entity, "minecraft:health") {
+        if let Some((current, max)) = attr_storage.and_then(|storage| inventory::attribute_in_storage(storage, entity, "minecraft:health")) {
             entry.insert(String::from("health"), json!({ "current": live::number(current), "max": live::number(max) }));
         }
         found.push((distance, Value::Object(entry)));

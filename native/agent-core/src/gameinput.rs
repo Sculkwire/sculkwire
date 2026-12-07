@@ -108,6 +108,8 @@ use crate::{lock, log, win};
 
 /// `IUnknown::QueryInterface(REFIID, void**)`.
 const SLOT_QUERY_INTERFACE: usize = 0;
+/// `IUnknown::AddRef`.
+const SLOT_ADD_REF: usize = 1;
 /// `IUnknown::Release`.
 const SLOT_RELEASE: usize = 2;
 /// `IGameInput::GetCurrentReading(GameInputKind, IGameInputDevice*, IGameInputReading**)`, in every
@@ -146,6 +148,8 @@ struct Layout {
     iid: Guid,
     /// `IGameInput::RegisterReadingCallback`.
     register: usize,
+    /// `IGameInput::UnregisterCallback`.
+    unregister: usize,
     /// `RegisterReadingCallback` takes `float analogThreshold` between the kind and the context (v0).
     threshold: bool,
     /// `IGameInputReading::GetKeyCount()`.
@@ -173,6 +177,7 @@ const LAYOUTS: [Layout; 3] = [
         text: "11BE2A7E-4254-445A-9C09-FFC40F006918",
         iid: IID_V0,
         register: 8,
+        unregister: 13,
         threshold: true,
         key_count: 14,
         key_state: 15,
@@ -184,6 +189,7 @@ const LAYOUTS: [Layout; 3] = [
         text: "40FFB7E4-6150-407A-B439-132BADC08D2D",
         iid: IID_V1,
         register: 7,
+        unregister: 12,
         threshold: false,
         key_count: 12,
         key_state: 13,
@@ -195,6 +201,7 @@ const LAYOUTS: [Layout; 3] = [
         text: "BBAA66D2-837A-40F7-A303-917D500955F4",
         iid: IID_V2,
         register: 7,
+        unregister: 12,
         threshold: false,
         key_count: 12,
         key_state: 13,
@@ -1363,12 +1370,15 @@ fn hook_slot(set: usize, table: usize, index: usize, replacement: usize, origina
         log::line("gameinput: the patch table is full; not patching");
         return false;
     };
+    // Store the original before patching the vtable slot so a concurrent caller entering our wrapper
+    // immediately after write_slot already sees the original function pointer.
+    let previous = original.swap(current, Ordering::AcqRel);
     if !write_slot(slot, replacement) {
+        original.store(previous, Ordering::Release);
         log::fmt(format_args!("gameinput: slot 0x{slot:x} is not writable"));
         return false;
     }
     *record = Patch { slot, original: current, set };
-    original.store(current, Ordering::Release);
     true
 }
 
@@ -1431,11 +1441,52 @@ fn restore_set(set: usize) -> usize {
     restore_where(|other| other == set)
 }
 
-/// Puts every patched slot back, and returns how many were restored. Called by the unload before this
-/// image is freed: a slot left pointing at this DLL is a crash once the DLL is gone.
+/// Puts every patched slot back and unregisters wrapped reading callbacks, returning how many slots
+/// were restored. Called by the unload before this image is freed: a slot or callback left pointing
+/// at this DLL is a crash once the DLL is gone.
 pub fn restore() -> usize {
     SETTLED.store(true, Ordering::Release);
-    restore_where(|_| true)
+    let restored = restore_where(|_| true);
+    unregister_callbacks();
+    restored
+}
+
+/// Unregisters every reading callback wrapped through [`register_reading`] /
+/// [`register_reading_threshold`] so the runtime does not invoke `reading_wrapper` after unload.
+fn unregister_callbacks() {
+    for record in REGISTRATIONS.iter() {
+        if record.used.swap(0, Ordering::AcqRel) == 0 {
+            continue;
+        }
+        let instance = record.instance.swap(0, Ordering::AcqRel);
+        let tok = record.token.swap(0, Ordering::AcqRel);
+        let set = record.set.load(Ordering::Acquire);
+        record.callback.store(0, Ordering::Release);
+        if instance != 0 {
+            if tok != 0 {
+                unregister_callback(set, instance, tok);
+            }
+            release(instance);
+        }
+    }
+}
+
+fn unregister_callback(set: usize, instance: usize, token: u64) {
+    let layout = &LAYOUTS[set % LAYOUTS.len()];
+    let Some(vtable) = read_slot(instance) else {
+        return;
+    };
+    let slot = vtable_slot(vtable, layout.unregister);
+    if !executable(slot) {
+        return;
+    }
+    // v0 takes `(this, token, timeoutInMicroseconds)`; v1/v2 take `(this, token)`. On Windows x64,
+    // the third argument (`r8`) is volatile and ignored by a 2-parameter callee.
+    type UnregisterFn = unsafe extern "system" fn(usize, u64, u64) -> u8;
+    let unregister: UnregisterFn = unsafe { core::mem::transmute(slot) };
+    unsafe {
+        unregister(instance, token, 50_000);
+    }
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -1496,12 +1547,14 @@ unsafe extern "system" fn previous_reading<const S: usize>(this: usize, referenc
 /// `E_FAIL` (0x80004005), for a replacement whose original was taken away by the unload.
 const E_FAIL: i32 = -2147467259;
 
-/// One registration's game callback and context, and the hook set it came through, so the wrapper can
-/// hand the reading over unchanged and count it for the right version.
+/// One registration's game callback and context, the hook set it came through, and the owning
+/// `IGameInput` instance and callback token so [`restore`] can unregister it cleanly on unload.
 struct Registration {
     callback: AtomicUsize,
     context: AtomicUsize,
     set: AtomicUsize,
+    instance: AtomicUsize,
+    token: AtomicU64,
     used: AtomicUsize,
 }
 
@@ -1510,6 +1563,8 @@ impl Registration {
         callback: AtomicUsize::new(0),
         context: AtomicUsize::new(0),
         set: AtomicUsize::new(0),
+        instance: AtomicUsize::new(0),
+        token: AtomicU64::new(0),
         used: AtomicUsize::new(0),
     };
 }
@@ -1557,9 +1612,20 @@ unsafe extern "system" fn register_reading<const S: usize>(
     let Some(record) = wrap_registration(S, callback, context) else {
         return unsafe { function(this, device, kind, context, callback, token) };
     };
-    let hr = unsafe { function(this, device, kind, record as *const Registration as usize, reading_wrapper as *const () as usize, token) };
+    let mut local_token = 0u64;
+    let token_ptr = if token.is_null() { &mut local_token } else { token };
+    let hr = unsafe {
+        function(this, device, kind, record as *const Registration as usize, reading_wrapper as *const () as usize, token_ptr)
+    };
     if hr < 0 {
         record.used.store(0, Ordering::Release);
+    } else {
+        let tok = unsafe { core::ptr::read_unaligned(token_ptr) };
+        if this != 0 && tok != 0 {
+            add_ref(this);
+            record.instance.store(this, Ordering::Release);
+            record.token.store(tok, Ordering::Release);
+        }
     }
     hr
 }
@@ -1582,11 +1648,28 @@ unsafe extern "system" fn register_reading_threshold<const S: usize>(
     let Some(record) = wrap_registration(S, callback, context) else {
         return unsafe { function(this, device, kind, threshold, context, callback, token) };
     };
+    let mut local_token = 0u64;
+    let token_ptr = if token.is_null() { &mut local_token } else { token };
     let hr = unsafe {
-        function(this, device, kind, threshold, record as *const Registration as usize, reading_wrapper as *const () as usize, token)
+        function(
+            this,
+            device,
+            kind,
+            threshold,
+            record as *const Registration as usize,
+            reading_wrapper as *const () as usize,
+            token_ptr,
+        )
     };
     if hr < 0 {
         record.used.store(0, Ordering::Release);
+    } else {
+        let tok = unsafe { core::ptr::read_unaligned(token_ptr) };
+        if this != 0 && tok != 0 {
+            add_ref(this);
+            record.instance.store(this, Ordering::Release);
+            record.token.store(tok, Ordering::Release);
+        }
     }
     hr
 }
@@ -1599,6 +1682,8 @@ fn wrap_registration(set: usize, callback: usize, context: usize) -> Option<&'st
     }
     for record in REGISTRATIONS.iter() {
         if record.used.swap(1, Ordering::AcqRel) == 0 {
+            record.instance.store(0, Ordering::Release);
+            record.token.store(0, Ordering::Release);
             record.callback.store(callback, Ordering::Release);
             record.context.store(context, Ordering::Release);
             record.set.store(set, Ordering::Release);
@@ -1970,6 +2055,19 @@ fn valid_vtable(table: usize, last: usize) -> bool {
     executable(vtable_slot(table, 0)) && executable(vtable_slot(table, SLOT_RELEASE)) && executable(vtable_slot(table, last))
 }
 
+/// `IUnknown::AddRef` on an interface pointer, through its own vtable.
+fn add_ref(interface: usize) {
+    let Some(vtable) = read_slot(interface) else {
+        return;
+    };
+    let slot = vtable_slot(vtable, SLOT_ADD_REF);
+    if !executable(slot) {
+        return;
+    }
+    let add_ref: ReleaseFn = unsafe { core::mem::transmute(slot) };
+    unsafe { add_ref(interface) };
+}
+
 /// `IUnknown::Release` on an interface pointer, through its own vtable.
 fn release(interface: usize) {
     let Some(vtable) = read_slot(interface) else {
@@ -1991,7 +2089,10 @@ fn executable(address: usize) -> bool {
     let Some(info) = win::memory_info(address) else {
         return false;
     };
-    let protect = info.protect & !win::PAGE_GUARD;
+    if (info.protect & win::PAGE_GUARD) != 0 {
+        return false;
+    }
+    let protect = info.protect & 0xFF;
     protect == win::PAGE_EXECUTE
         || protect == win::PAGE_EXECUTE_READ
         || protect == win::PAGE_EXECUTE_READWRITE

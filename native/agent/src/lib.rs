@@ -261,6 +261,7 @@ impl Engine for Retail {
         input::close_abandoned_scopes(usize::MAX);
         input::frame();
         contentlog::frame();
+        options::frame();
     }
 
     /// The timers this engine installs carry this crate's code as their callback, so they are killed
@@ -271,6 +272,8 @@ impl Engine for Retail {
         workstation::detach();
         ui::detach();
         contentlog::detach();
+        options::detach();
+        capture::detach();
     }
 }
 

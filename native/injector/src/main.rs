@@ -222,76 +222,76 @@ fn write_err(bytes: &[u8]) {
  * Command line and process lookup
  * ---------------------------------------------------------------------------------------------- */
 
-/// The command line's two arguments — `<process.exe>` and `<dll-path>` — as ASCII with their lengths,
-/// plus how many tokens the line had (1 = program only, 3 = both arguments). Quotes group a token and
-/// are not kept; a path may contain spaces, so the whole rest of the line after the program name is
-/// never split on anything but unquoted whitespace.
-fn arguments() -> ([u8; 1024], usize, [u8; 1024], usize, usize) {
-    let mut text = [0u8; 1024];
+/// The command line's two arguments — `<process.exe>` and `<dll-path>` — kept as raw UTF-16 units
+/// from `GetCommandLineW()` so non-ASCII paths are preserved verbatim, plus how many tokens the line
+/// had (1 = program only, 3 = both arguments). Quotes group a token and are not kept.
+fn arguments() -> ([u16; 1024], usize, [u16; 1024], usize, usize) {
+    let mut text = [0u16; 2048];
     let mut len = 0usize;
     // SAFETY: the OS owns the command line for the life of the process.
     let raw = unsafe { GetCommandLineW() };
     if !raw.is_null() {
-        let mut index = 0usize;
-        while len + 4 < text.len() {
+        while len < text.len() {
             // SAFETY: the string is NUL-terminated by the OS.
-            let unit = unsafe { core::ptr::read(raw.add(index)) };
+            let unit = unsafe { core::ptr::read(raw.add(len)) };
             if unit == 0 {
                 break;
             }
-            index += 1;
-            // ASCII verbatim, anything else as '?': the paths this tool takes are ASCII.
-            text[len] = if unit < 0x80 { unit as u8 } else { b'?' };
+            text[len] = unit;
             len += 1;
         }
     }
 
+    const QUOTE: u16 = b'"' as u16;
+    const SPACE: u16 = b' ' as u16;
+    const TAB: u16 = b'\t' as u16;
+
     // Skip the program name (argv[0]); a quoted one is legal.
     let mut index = 0usize;
-    if index < len && text[index] == b'"' {
+    if index < len && text[index] == QUOTE {
         index += 1;
-        while index < len && text[index] != b'"' {
+        while index < len && text[index] != QUOTE {
             index += 1;
         }
         if index < len {
             index += 1;
         }
     } else {
-        while index < len && text[index] != b' ' && text[index] != b'\t' {
+        while index < len && text[index] != SPACE && text[index] != TAB {
             index += 1;
         }
     }
 
-    let mut first = [0u8; 1024];
-    let mut second = [0u8; 1024];
+    let mut first = [0u16; 1024];
+    let mut second = [0u16; 1024];
     let mut first_len = 0usize;
     let mut second_len = 0usize;
     let mut found = 1usize; // the program name
     while found < 3 {
-        while index < len && (text[index] == b' ' || text[index] == b'\t') {
+        while index < len && (text[index] == SPACE || text[index] == TAB) {
             index += 1;
         }
         if index >= len {
             break;
         }
-        let quoted = text[index] == b'"';
+        let quoted = text[index] == QUOTE;
         if quoted {
             index += 1;
         }
         let buffer = if found == 1 { &mut first } else { &mut second };
         let mut n = 0usize;
         while index < len {
-            let byte = text[index];
+            let unit = text[index];
             if quoted {
-                if byte == b'"' {
+                if unit == QUOTE {
                     index += 1;
                     break;
                 }
-            } else if byte == b' ' || byte == b'\t' {
+            } else if unit == SPACE || unit == TAB {
                 break;
             }
             if n + 1 < buffer.len() {
-                buffer[n] = byte;
+                buffer[n] = unit;
                 n += 1;
             }
             index += 1;
@@ -306,17 +306,41 @@ fn arguments() -> ([u8; 1024], usize, [u8; 1024], usize, usize) {
     (first, first_len, second, second_len, found)
 }
 
-fn basename(path: &[u8]) -> &[u8] {
+fn wide_len(units: &[u16]) -> usize {
+    let mut n = 0;
+    while n < units.len() && units[n] != 0 {
+        n += 1;
+    }
+    n
+}
+
+fn basename_wide(path: &[u16]) -> &[u16] {
     let mut start = 0;
-    for (index, byte) in path.iter().enumerate() {
-        if *byte == b'\\' || *byte == b'/' {
+    for (index, unit) in path.iter().enumerate() {
+        if *unit == b'\\' as u16 || *unit == b'/' as u16 {
             start = index + 1;
         }
     }
     &path[start..]
 }
 
-/// UTF-16 to ASCII (non-ASCII units become `?`), stopping at the first NUL.
+fn eq_ignore_ascii_case_wide(a: &[u16], b: &[u16]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if x == y {
+            continue;
+        }
+        if x < 0x80 && y < 0x80 && (x as u8).eq_ignore_ascii_case(&(y as u8)) {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// UTF-16 to ASCII (non-ASCII units become `?`) for stderr messages, stopping at the first NUL.
 fn ascii(units: &[u16], out: &mut [u8]) -> usize {
     let mut used = 0usize;
     for unit in units {
@@ -332,7 +356,7 @@ fn ascii(units: &[u16], out: &mut [u8]) -> usize {
 /// Whether the main module of `pid` (the first entry of its module snapshot) is called `name`. Launchers that start
 /// the game from a staged, already deleted copy of the executable leave the process image name empty, while the
 /// loader still records the module under the name it was mapped as.
-fn main_module_is(pid: u32, name: &[u8]) -> bool {
+fn main_module_is(pid: u32, name: &[u16]) -> bool {
     // SAFETY: the snapshot handle is owned here and closed below.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid) };
     if snapshot == INVALID_HANDLE_VALUE || snapshot == 0 {
@@ -352,11 +376,9 @@ fn main_module_is(pid: u32, name: &[u8]) -> bool {
     };
     // SAFETY: the entry is valid for the call.
     let matched = unsafe { Module32FirstW(snapshot, &mut entry) } != 0 && {
-        let mut module = [0u8; 256];
-        let used = ascii(&entry.name, &mut module);
-        let mut path = [0u8; 260];
-        let path_used = ascii(&entry.path, &mut path);
-        module[..used].eq_ignore_ascii_case(name) || basename(&path[..path_used]).eq_ignore_ascii_case(name)
+        let mod_name = &entry.name[..wide_len(&entry.name)];
+        let mod_path = &entry.path[..wide_len(&entry.path)];
+        eq_ignore_ascii_case_wide(mod_name, name) || eq_ignore_ascii_case_wide(basename_wide(mod_path), name)
     };
     // SAFETY: the handle was created above.
     unsafe {
@@ -371,7 +393,7 @@ fn main_module_is(pid: u32, name: &[u8]) -> bool {
 /// existing handle. Injecting an agent that is still loaded therefore succeeds and changes nothing — no
 /// server, no attach, no port — which looks exactly like a broken hot reload. The injector refuses that
 /// case by name instead.
-fn loaded_module_path(pid: u32, wanted: &[u8]) -> Option<([u8; 260], usize)> {
+fn loaded_module_path(pid: u32, wanted: &[u16]) -> Option<([u8; 260], usize)> {
     // SAFETY: the snapshot handle is owned here and closed below.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid) };
     if snapshot == INVALID_HANDLE_VALUE || snapshot == 0 {
@@ -390,15 +412,17 @@ fn loaded_module_path(pid: u32, wanted: &[u8]) -> Option<([u8; 260], usize)> {
         path: [0; 260],
     };
     let mut found = None;
+    let wanted_base = basename_wide(wanted);
     // SAFETY: the entry is valid for the call.
     if unsafe { Module32FirstW(snapshot, &mut entry) } != 0 {
         loop {
-            let mut path = [0u8; 260];
-            let used = ascii(&entry.path, &mut path);
-            if used != 0
-                && (path[..used].eq_ignore_ascii_case(wanted)
-                    || basename(&path[..used]).eq_ignore_ascii_case(basename(wanted)))
+            let mod_path = &entry.path[..wide_len(&entry.path)];
+            if !mod_path.is_empty()
+                && (eq_ignore_ascii_case_wide(mod_path, wanted)
+                    || eq_ignore_ascii_case_wide(basename_wide(mod_path), wanted_base))
             {
+                let mut path = [0u8; 260];
+                let used = ascii(mod_path, &mut path);
                 found = Some((path, used));
                 break;
             }
@@ -417,7 +441,7 @@ fn loaded_module_path(pid: u32, wanted: &[u8]) -> Option<([u8; 260], usize)> {
 
 /// The pid of the first process whose executable name is `name`; failing that, the first process without an image
 /// name whose main module is `name`.
-fn find_process(name: &[u8]) -> Option<u32> {
+fn find_process(name: &[u16]) -> Option<u32> {
     // SAFETY: the snapshot handle is owned here and closed below.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE || snapshot == 0 {
@@ -441,13 +465,12 @@ fn find_process(name: &[u8]) -> Option<u32> {
     // SAFETY: the entry is valid for the call.
     if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
         loop {
-            let mut bytes = [0u8; 260];
-            let used = ascii(&entry.exe_file, &mut bytes);
-            if bytes[..used].eq_ignore_ascii_case(name) {
+            let exe = &entry.exe_file[..wide_len(&entry.exe_file)];
+            if eq_ignore_ascii_case_wide(exe, name) {
                 found = Some(entry.process_id);
                 break;
             }
-            if used == 0 && unnamed_len < unnamed.len() {
+            if exe.is_empty() && unnamed_len < unnamed.len() {
                 unnamed[unnamed_len] = entry.process_id;
                 unnamed_len += 1;
             }
@@ -469,15 +492,17 @@ fn find_process(name: &[u8]) -> Option<u32> {
  * ---------------------------------------------------------------------------------------------- */
 
 fn run() -> u32 {
-    let (process_name, process_len, dll_path, dll_len, found) = arguments();
+    let (process_name, process_len, mut dll_path, dll_len, found) = arguments();
     if found < 3 || process_len == 0 || dll_len == 0 {
         write_err(b"usage: sculkwire-injector.exe <process.exe> <dll-path>\n");
         return 1;
     }
-    let name = basename(&process_name[..process_len]);
+    let name = basename_wide(&process_name[..process_len]);
     let Some(pid) = find_process(name) else {
+        let mut ascii_name = [0u8; 260];
+        let used = ascii(name, &mut ascii_name);
         write_err(b"sculkwire-injector: process not found: ");
-        write_err(name);
+        write_err(&ascii_name[..used]);
         write_err(b"\n");
         return 1;
     };
@@ -508,23 +533,17 @@ fn run() -> u32 {
         return 1;
     }
 
-    // The DLL path as UTF-16, NUL-terminated.
-    let mut wide = [0u16; 1024];
-    let mut wide_len = 0usize;
-    for byte in &dll_path[..dll_len] {
-        if wide_len + 1 >= wide.len() {
-            // SAFETY: the handle was opened above.
-            unsafe {
-                CloseHandle(process);
-            }
-            write_err(b"sculkwire-injector: dll path too long\n");
-            return 1;
+    // The DLL path is already raw UTF-16 from GetCommandLineW(); ensure NUL termination.
+    if dll_len + 1 >= dll_path.len() {
+        // SAFETY: the handle was opened above.
+        unsafe {
+            CloseHandle(process);
         }
-        wide[wide_len] = *byte as u16;
-        wide_len += 1;
+        write_err(b"sculkwire-injector: dll path too long\n");
+        return 1;
     }
-    wide[wide_len] = 0;
-    let bytes = (wide_len + 1) * 2;
+    dll_path[dll_len] = 0;
+    let bytes = (dll_len + 1) * 2;
 
     // SAFETY: allocating in the target process, which was opened for it.
     let remote = unsafe {
@@ -538,9 +557,9 @@ fn run() -> u32 {
         write_err(b"sculkwire-injector: VirtualAllocEx failed\n");
         return 1;
     }
-    // SAFETY: `remote` is a writable block of `bytes` in the target; `wide` is that many bytes.
+    // SAFETY: `remote` is a writable block of `bytes` in the target; `dll_path` holds that many bytes.
     let written = unsafe {
-        WriteProcessMemory(process, remote, wide.as_ptr().cast(), bytes, core::ptr::null_mut())
+        WriteProcessMemory(process, remote, dll_path.as_ptr().cast(), bytes, core::ptr::null_mut())
     };
     if written == 0 {
         // SAFETY: the block and handle were created above.
@@ -603,7 +622,9 @@ fn run() -> u32 {
         CloseHandle(thread);
         VirtualFreeEx(process, remote, 0, MEM_RELEASE);
         CloseHandle(process);
-        if code == 0 {
+        // GetExitCodeThread truncates the 64-bit HMODULE return value to its low 32 bits; if the DLL
+        // mapped at a 4 GiB-aligned base (`low32 == 0`), verify via the module snapshot before failing.
+        if code == 0 && loaded_module_path(pid, &dll_path[..dll_len]).is_none() {
             write_err(b"sculkwire-injector: LoadLibrary returned 0 (bad DLL / 32-bit / missing deps)\n");
             return 1;
         }

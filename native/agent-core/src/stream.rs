@@ -5,9 +5,10 @@
 //! connection carries its own cursor, and a connection that falls behind loses the oldest lines
 //! instead of stalling the game.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use crate::sync::SpinLock;
+use crate::win;
 
 /// Lines the ring holds.
 pub const RING: u32 = 128;
@@ -39,12 +40,58 @@ static RING_DATA: SpinLock<Ring> = SpinLock::new(Ring { head: 0, lines: [const {
 /// Connections that subscribed.
 static SUBSCRIBERS: AtomicU32 = AtomicU32::new(0);
 
+/// Auto-reset Win32 event waking `stream_thread` whenever a tick is published, lock state changes,
+/// or the server stops. 0 until initialized.
+static WAKE: AtomicUsize = AtomicUsize::new(0);
+
+/// Ensures the stream wakeup event exists.
+pub fn init_event() {
+    if WAKE.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let created = win::create_event(false, false);
+    if created == 0 {
+        return;
+    }
+    if WAKE.compare_exchange(0, created, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        win::close_handle(created);
+    }
+}
+
+/// Wakes `stream_thread` immediately when its wakeup event is initialized.
+pub fn notify() {
+    let handle = WAKE.load(Ordering::Acquire);
+    if handle != 0 {
+        win::set_event(handle);
+    }
+}
+
+/// Waits up to `timeout_ms` for [`notify`], falling back to a bounded sleep if the event could not
+/// be created.
+pub fn wait(timeout_ms: u32) {
+    let handle = WAKE.load(Ordering::Acquire);
+    if handle != 0 {
+        win::wait_event(handle, timeout_ms);
+    } else {
+        win::sleep_ms(timeout_ms.min(10));
+    }
+}
+
+/// Closes the wakeup event on unload after `stream_thread` has exited.
+pub fn cleanup() {
+    let handle = WAKE.swap(0, Ordering::AcqRel);
+    if handle != 0 {
+        win::close_handle(handle);
+    }
+}
+
 pub fn subscribers() -> u32 {
     SUBSCRIBERS.load(Ordering::Acquire)
 }
 
 pub fn subscribe() {
     SUBSCRIBERS.fetch_add(1, Ordering::AcqRel);
+    notify();
 }
 
 pub fn unsubscribe() {
@@ -57,13 +104,16 @@ pub fn push(tick: u32, json: &[u8]) {
     if json.len() > LINE {
         return;
     }
-    let mut ring = RING_DATA.lock();
-    let head = ring.head;
-    let slot = &mut ring.lines[(head % RING) as usize];
-    slot.tick = tick;
-    slot.len = json.len();
-    slot.text[..json.len()].copy_from_slice(json);
-    ring.head = head.wrapping_add(1);
+    {
+        let mut ring = RING_DATA.lock();
+        let head = ring.head;
+        let slot = &mut ring.lines[(head % RING) as usize];
+        slot.tick = tick;
+        slot.len = json.len();
+        slot.text[..json.len()].copy_from_slice(json);
+        ring.head = head.wrapping_add(1);
+    }
+    notify();
 }
 
 /// The number of lines ever produced.

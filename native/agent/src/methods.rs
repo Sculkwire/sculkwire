@@ -142,30 +142,27 @@ pub(crate) fn screenshot(_core: &'static Core, params: &Value) -> Result<Value, 
  * runtime from the `Options` object the engine finds; nothing is resolved by save tag.
  * ---------------------------------------------------------------------------------------------- */
 
-/// The `Options` object, discovered on first use (`-32001 options.object` when it cannot be found).
-fn options_ready(core: &'static Core) -> Result<(), RpcError> {
-    options::ready(core.image())
-}
-
 /// `settings.list {filter?}` → `{settings: [...]}`.
 pub(crate) fn settings_list(core: &'static Core, params: &Value) -> Result<Value, RpcError> {
     let filter = match params.get("filter") {
-        Some(filter) => Some(filter.as_str().ok_or_else(|| RpcError::invalid_params("filter must be a string"))?),
+        Some(filter) => Some(String::from(
+            filter.as_str().ok_or_else(|| RpcError::invalid_params("filter must be a string"))?,
+        )),
         None => None,
     };
-    options_ready(core)?;
-    options::list(filter)
+    options::dispatch(core, options::Op::List(filter))
 }
 
 /// `settings.get {id}` → one entry.
 pub(crate) fn settings_get(core: &'static Core, params: &Value) -> Result<Value, RpcError> {
-    options_ready(core)?;
-    options::get(text(params, "id")?.trim())
+    let id = String::from(text(params, "id")?.trim());
+    options::dispatch(core, options::Op::Get(id))
 }
 
 /// `settings.set {id, value}` → `{id, previous, value}`.
 pub(crate) fn settings_set(core: &'static Core, params: &Value) -> Result<Value, RpcError> {
-    if text(params, "id")?.trim().is_empty() {
+    let id = text(params, "id")?.trim();
+    if id.is_empty() {
         return Err(RpcError::invalid_params("id must not be empty"));
     }
     let value = required(params, "value")?;
@@ -174,8 +171,7 @@ pub(crate) fn settings_set(core: &'static Core, params: &Value) -> Result<Value,
         Value::Number(number) if number.as_f64().is_some_and(f64::is_finite) => {}
         _ => return Err(RpcError::invalid_params("value must be a boolean, a finite number or a string")),
     }
-    options_ready(core)?;
-    options::set(text(params, "id")?.trim(), value)
+    options::dispatch(core, options::Op::Set(String::from(id), value.clone()))
 }
 
 /* ------------------------------------------------------------------------------------------------

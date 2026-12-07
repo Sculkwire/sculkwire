@@ -27,6 +27,7 @@ const FREE: u8 = 0;
 const QUEUED: u8 = 1;
 const RUNNING: u8 = 2;
 const DONE: u8 = 3;
+const PREPARING: u8 = 4;
 
 /// One request for the server thread.
 pub(crate) enum Request {
@@ -67,11 +68,11 @@ impl Slot {
     }
 
     fn clear(&self) {
-        self.state.store(FREE, Ordering::Release);
         *self.request.lock() = None;
         *self.deferred.lock() = None;
         *self.reply.lock() = None;
         self.cancelled.store(false, Ordering::Release);
+        self.state.store(FREE, Ordering::Release);
     }
 }
 
@@ -120,16 +121,21 @@ pub(crate) fn run(request: Request, timeout_ms: u32) -> Result<Value, RpcError> 
     loop {
         match slot.state.load(Ordering::Acquire) {
             DONE => {
-                let reply = slot.reply.lock().take();
-                slot.clear();
-                return reply.unwrap_or_else(|| Err(RpcError::standard(agent_core::engine::INTERNAL_ERROR)));
+                if slot.state.compare_exchange(DONE, PREPARING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    let reply = slot.reply.lock().take();
+                    slot.clear();
+                    return reply.unwrap_or_else(|| Err(RpcError::standard(agent_core::engine::INTERNAL_ERROR)));
+                }
+                continue;
             }
             FREE => return Err(RpcError::timeout()),
             _ => {}
         }
         if agent_core::win::tick_ms().saturating_sub(start) >= timeout_ms as u64 {
-            slot.cancelled.store(true, Ordering::Release);
-            if slot.state.compare_exchange(QUEUED, FREE, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            slot.cancelled.store(true, Ordering::SeqCst);
+            if slot.state.compare_exchange(QUEUED, PREPARING, Ordering::SeqCst, Ordering::Acquire).is_ok()
+                || slot.state.compare_exchange(DONE, PREPARING, Ordering::SeqCst, Ordering::Acquire).is_ok()
+            {
                 slot.clear();
             }
             return Err(RpcError::timeout());
@@ -141,13 +147,18 @@ pub(crate) fn run(request: Request, timeout_ms: u32) -> Result<Value, RpcError> 
 fn enqueue(request: Request, deferred: Option<queue::Deferred>) -> Option<usize> {
     for index in 0..JOBS {
         let slot = &SLOTS[index];
-        if slot.state.compare_exchange(FREE, QUEUED, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        let claimed = slot.state.compare_exchange(FREE, PREPARING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+            || (slot.state.load(Ordering::Acquire) == DONE
+                && slot.cancelled.load(Ordering::Acquire)
+                && slot.state.compare_exchange(DONE, PREPARING, Ordering::AcqRel, Ordering::Acquire).is_ok());
+        if !claimed {
             continue;
         }
         slot.cancelled.store(false, Ordering::Release);
         *slot.request.lock() = Some(request);
         *slot.deferred.lock() = deferred;
         *slot.reply.lock() = None;
+        slot.state.store(QUEUED, Ordering::Release);
         return Some(index);
     }
     None
@@ -157,6 +168,14 @@ fn enqueue(request: Request, deferred: Option<queue::Deferred>) -> Option<usize>
 pub(crate) fn drain(minecraft: usize) {
     for index in 0..JOBS {
         let slot = &SLOTS[index];
+        // Reclaim synchronous slots whose caller timed out before picking up the reply.
+        if slot.state.load(Ordering::Acquire) == DONE
+            && slot.cancelled.load(Ordering::Acquire)
+            && slot.state.compare_exchange(DONE, PREPARING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        {
+            slot.clear();
+            continue;
+        }
         if slot.state.compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_err() {
             continue;
         }
@@ -188,8 +207,17 @@ pub(crate) fn drain(minecraft: usize) {
                 slot.clear();
             }
             None => {
-                *slot.reply.lock() = Some(result);
-                slot.state.store(DONE, Ordering::Release);
+                if slot.cancelled.load(Ordering::SeqCst) {
+                    slot.clear();
+                } else {
+                    *slot.reply.lock() = Some(result);
+                    slot.state.store(DONE, Ordering::SeqCst);
+                    if slot.cancelled.load(Ordering::SeqCst)
+                        && slot.state.compare_exchange(DONE, PREPARING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                    {
+                        slot.clear();
+                    }
+                }
             }
         }
     }

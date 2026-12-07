@@ -8,6 +8,7 @@
 //! state, found inside the `Block` by content (a compound whose `name` is the block's type) and read
 //! with the same compound walk as an item's user data.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -119,6 +120,9 @@ fn blocks_on_server(params: &Value) -> Result<Value, RpcError> {
     let mut out: Vec<Value> = Vec::new();
     // Chunk columns already checked: (chunk x, chunk z, loaded).
     let mut columns: Vec<(i64, i64, bool)> = Vec::new();
+    // Memoize `Block* -> Option<(typeId, states)>` so identical blocks (`air`, `stone`, ...) do not
+    // re-read identifiers and NBT trees thousands of times across the cube.
+    let mut cache: BTreeMap<usize, Option<(String, Option<Map<String, Value>>)>> = BTreeMap::new();
     'cube: for y in (cy - radius).max(floor)..=cy + radius {
         for x in cx - radius..=cx + radius {
             for z in cz - radius..=cz + radius {
@@ -141,14 +145,25 @@ fn blocks_on_server(params: &Value) -> Result<Value, RpcError> {
                 let Some(block) = inventory::block_at(region, &position) else {
                     continue;
                 };
-                let id = inventory::block_identifier(block);
-                let Some(name) = id.as_str() else {
+                let cached = cache.entry(block).or_insert_with(|| {
+                    let id = inventory::block_identifier(block);
+                    let name = id.as_str()?;
+                    if name == AIR || (!types.is_empty() && !types.contains(&name)) {
+                        return None;
+                    }
+                    let block_states = states(block, name).filter(|states| !states.is_empty());
+                    Some((String::from(name), block_states))
+                });
+                let Some((name, block_states)) = cached else {
                     continue;
                 };
-                if name == AIR || (!types.is_empty() && !types.contains(&name)) {
-                    continue;
+                let mut entry = Map::new();
+                entry.insert(String::from("typeId"), Value::String(name.clone()));
+                entry.insert(String::from("location"), location(&position));
+                if let Some(block_states) = block_states {
+                    entry.insert(String::from("states"), Value::Object(block_states.clone()));
                 }
-                out.push(describe(block, name, &position));
+                out.push(Value::Object(entry));
             }
         }
     }

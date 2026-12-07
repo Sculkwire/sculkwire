@@ -3,17 +3,32 @@
 //! The log is the only channel that survives a crash or an attach that resolved nothing, so it is
 //! opened per line and never held open: a game that dies mid-write still leaves the earlier lines.
 //! Lines carry the process tick count, which is what makes a frozen attach readable afterwards.
+//!
+//! The log path lives in a lock-free static UTF-16 buffer published once during [`init`], and short
+//! lines format on the stack with no heap allocation or lock, so the vectored fault handler can log
+//! safely even after heap corruption or while another thread holds a spin lock.
 
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::sync::SpinLock;
 use crate::win;
 
 const LOG_NAME: &str = "sculkwire-agent.log";
+const PATH_CAP: usize = 1024;
+const STACK_LINE_MAX: usize = 512;
 
-/// The log file's full path, UTF-16 and NUL-terminated. Empty until [`init`].
-static PATH: SpinLock<Vec<u16>> = SpinLock::new(Vec::new());
+struct PathStorage(UnsafeCell<[u16; PATH_CAP]>);
+
+// SAFETY: written once in `init` while `PATH_LEN == PATH_WRITING`, before `PATH_LEN` is published
+// with Release ordering; readers only read `&[..len]` after Acquire-loading a valid `PATH_LEN`.
+unsafe impl Sync for PathStorage {}
+
+const PATH_WRITING: usize = usize::MAX;
+static PATH_BUF: PathStorage = PathStorage(UnsafeCell::new([0u16; PATH_CAP]));
+/// Number of UTF-16 units in `PATH_BUF` (including trailing NUL), 0 until initialized.
+static PATH_LEN: AtomicUsize = AtomicUsize::new(0);
 
 /// Points the log at `sculkwire-agent.log` beside `module` (this DLL).
 pub fn init(module: win::Hmodule) {
@@ -30,25 +45,35 @@ pub fn init(module: win::Hmodule) {
     path.truncate(cut);
     path.extend(LOG_NAME.encode_utf16());
     path.push(0);
-    *PATH.lock() = path;
-}
-
-/// Appends one line, with a trailing newline.
-pub fn line(text: &str) {
-    let path = PATH.lock().clone();
-    if path.is_empty() {
+    if path.len() > PATH_CAP {
         return;
     }
-    let mut bytes = Vec::with_capacity(text.len() + 32);
-    push_u64(&mut bytes, win::tick_ms());
-    bytes.extend_from_slice(b" ");
-    bytes.extend_from_slice(text.as_bytes());
-    bytes.push(b'\n');
+    if PATH_LEN.compare_exchange(0, PATH_WRITING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    // SAFETY: exclusive ownership while `PATH_LEN == PATH_WRITING`.
+    unsafe {
+        let dst = &mut *PATH_BUF.0.get();
+        dst[..path.len()].copy_from_slice(&path);
+    }
+    PATH_LEN.store(path.len(), Ordering::Release);
+}
 
-    // SAFETY: `path` is NUL-terminated and owned for the call; the handle is closed below.
+/// Lock-free pointer to the NUL-terminated UTF-16 log path, or `None` before [`init`].
+fn path_ptr() -> Option<*const u16> {
+    let len = PATH_LEN.load(Ordering::Acquire);
+    if len == 0 || len == PATH_WRITING {
+        return None;
+    }
+    // SAFETY: `PATH_BUF` is immutable once `PATH_LEN` is published.
+    Some(unsafe { (*PATH_BUF.0.get()).as_ptr() })
+}
+
+fn write_file_bytes(path: *const u16, bytes: &[u8]) {
+    // SAFETY: `path` is NUL-terminated and static for the lifetime of the DLL; handle is closed below.
     unsafe {
         let handle = win::CreateFileW(
-            path.as_ptr(),
+            path,
             win::FILE_APPEND_DATA,
             win::FILE_SHARE_READ_WRITE,
             core::ptr::null_mut(),
@@ -66,30 +91,70 @@ pub fn line(text: &str) {
     }
 }
 
-/// Appends one formatted line. Arguments are truncated at 480 bytes: a log line is diagnostic, not a
-/// data channel.
+/// Lock-free, heap-free line append for crash/fault contexts: truncates long text on the stack.
+pub(crate) fn raw_line(text: &str) {
+    let Some(path) = path_ptr() else {
+        return;
+    };
+    let mut buf = [0u8; STACK_LINE_MAX + 32];
+    let mut len = write_u64(&mut buf, win::tick_ms());
+    buf[len] = b' ';
+    len += 1;
+    let room = buf.len() - len - 1;
+    let mut take = text.len().min(room);
+    while take > 0 && !text.is_char_boundary(take) {
+        take -= 1;
+    }
+    buf[len..len + take].copy_from_slice(&text.as_bytes()[..take]);
+    len += take;
+    buf[len] = b'\n';
+    len += 1;
+    write_file_bytes(path, &buf[..len]);
+}
+
+/// Appends one line, with a trailing newline.
+pub fn line(text: &str) {
+    let Some(path) = path_ptr() else {
+        return;
+    };
+    if text.len() <= STACK_LINE_MAX {
+        raw_line(text);
+        return;
+    }
+    let mut bytes = Vec::with_capacity(text.len() + 32);
+    let mut num = [0u8; 20];
+    let n = write_u64(&mut num, win::tick_ms());
+    bytes.extend_from_slice(&num[..n]);
+    bytes.push(b' ');
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.push(b'\n');
+    write_file_bytes(path, &bytes);
+}
+
+/// Appends one formatted line. Arguments are truncated at 480 bytes on a valid UTF-8 boundary: a log
+/// line is diagnostic, not a data channel.
 pub fn fmt(args: fmt::Arguments<'_>) {
     let mut buffer = Line::default();
     let _ = buffer.write_fmt(args);
-    line(buffer.as_str());
+    raw_line(buffer.as_str());
 }
 
-fn push_u64(out: &mut Vec<u8>, mut value: u64) {
+fn write_u64(out: &mut [u8], mut value: u64) -> usize {
+    if value == 0 {
+        out[0] = b'0';
+        return 1;
+    }
     let mut digits = [0u8; 20];
     let mut n = 0;
-    if value == 0 {
-        out.push(b'0');
-        return;
-    }
     while value > 0 {
         digits[n] = b'0' + (value % 10) as u8;
         value /= 10;
         n += 1;
     }
-    while n > 0 {
-        n -= 1;
-        out.push(digits[n]);
+    for i in 0..n {
+        out[i] = digits[n - 1 - i];
     }
+    n
 }
 
 /// A fixed-size UTF-8 line buffer.
@@ -113,7 +178,10 @@ impl Line {
 impl Write for Line {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         let room = self.bytes.len() - self.len;
-        let take = text.len().min(room);
+        let mut take = text.len().min(room);
+        while take > 0 && !text.is_char_boundary(take) {
+            take -= 1;
+        }
         self.bytes[self.len..self.len + take].copy_from_slice(&text.as_bytes()[..take]);
         self.len += take;
         Ok(())

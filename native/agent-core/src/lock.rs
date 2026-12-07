@@ -55,8 +55,10 @@ static MODE: AtomicI32 = AtomicI32::new(MODE_AUTO);
 static ACTIVE: AtomicU32 = AtomicU32::new(0);
 /// One bit per connection that holds a session lock.
 static SESSION: AtomicU32 = AtomicU32::new(0);
-/// The last change came from F9.
-static BY_USER: AtomicBool = AtomicBool::new(false);
+/// The user took control with F9 and has not given it back.
+static USER_CONTROL: AtomicBool = AtomicBool::new(false);
+/// The last state change came from F9 (reported as `"by": "user"` vs `"agent"`).
+static LAST_BY_USER: AtomicBool = AtomicBool::new(false);
 /// Bumped for every state change; the stream thread watches it.
 static SEQUENCE: AtomicU32 = AtomicU32::new(0);
 static F9_DOWN: AtomicBool = AtomicBool::new(false);
@@ -152,12 +154,12 @@ fn held() -> bool {
 
 /// True while the user's input is being kept out of the game.
 pub fn on() -> bool {
-    wanted() && !BY_USER.load(Ordering::Acquire)
+    wanted() && !USER_CONTROL.load(Ordering::Acquire)
 }
 
 /// True when the user took control with F9.
 pub fn user_has_control() -> bool {
-    BY_USER.load(Ordering::Acquire) && wanted()
+    USER_CONTROL.load(Ordering::Acquire) && wanted()
 }
 
 /// The state generation, for the `lock` notification.
@@ -165,9 +167,14 @@ pub fn sequence() -> u32 {
     SEQUENCE.load(Ordering::Acquire)
 }
 
-fn changed(was_held: bool, by_user: bool) {
-    BY_USER.store(by_user, Ordering::Release);
+fn bump_sequence() {
     SEQUENCE.fetch_add(1, Ordering::AcqRel);
+    crate::stream::notify();
+}
+
+fn changed(was_held: bool, by_user: bool) {
+    LAST_BY_USER.store(by_user, Ordering::Release);
+    bump_sequence();
     focus_changed(was_held);
 }
 
@@ -210,8 +217,8 @@ fn f9(down: bool) -> bool {
     }
     if down && !F9_DOWN.load(Ordering::Acquire) {
         let was = held();
-        BY_USER.store(!BY_USER.load(Ordering::Acquire), Ordering::Release);
-        if BY_USER.load(Ordering::Acquire) {
+        let now_user = !USER_CONTROL.fetch_xor(true, Ordering::AcqRel);
+        if now_user {
             // The agent is not playing any more: drop what it held.
             if let Some(core) = crate::hub::started() {
                 core.clear_movement();
@@ -395,9 +402,19 @@ fn install() {
     if window == 0 {
         return;
     }
+    let replacement = wndproc as *const () as usize as isize;
+    // Pre-seed PREVIOUS before SetWindowLongPtrW so any message delivered on the window thread
+    // before SetWindowLongPtrW returns still forwards to the original procedure.
+    // SAFETY: reading the current window procedure of a window this process owns.
+    let current = unsafe { win::GetWindowLongPtrW(window, win::GWLP_WNDPROC) };
+    if current == 0 || current == replacement {
+        return;
+    }
+    PREVIOUS.store(current as usize, Ordering::Release);
     // SAFETY: replacing the procedure of a window this process owns; the previous one is kept.
-    let previous = unsafe { win::SetWindowLongPtrW(window, win::GWLP_WNDPROC, wndproc as *const () as usize as isize) };
+    let previous = unsafe { win::SetWindowLongPtrW(window, win::GWLP_WNDPROC, replacement) };
     if previous == 0 {
+        PREVIOUS.store(0, Ordering::Release);
         log::fmt(format_args!("input lock: SetWindowLongPtrW failed ({})", win::last_error()));
         return;
     }
@@ -1002,7 +1019,7 @@ pub fn frame(core: &'static Core) {
     install_pad_hooks();
     give_focus();
     let locked = on();
-    let user = BY_USER.load(Ordering::Acquire) && wanted();
+    let user = user_has_control();
     let now = win::tick_ms();
     // The camera permission follows the lock only when asked for; a camera it disabled is enabled again
     // once the gate is turned off.
@@ -1071,7 +1088,7 @@ pub fn request(conn: usize, params: &Value) -> Result<Value, RpcError> {
     }
     if let Some(camera) = camera {
         CAMERA_GATE.store(camera, Ordering::Release);
-        SEQUENCE.fetch_add(1, Ordering::AcqRel);
+        bump_sequence();
     }
     if let Some(focus) = focus {
         // Focus alone never touches who has control.
@@ -1082,14 +1099,14 @@ pub fn request(conn: usize, params: &Value) -> Result<Value, RpcError> {
         } else {
             FOCUS_HOLD.fetch_and(!bit, Ordering::AcqRel);
         }
-        SEQUENCE.fetch_add(1, Ordering::AcqRel);
+        bump_sequence();
         focus_changed(was);
     }
     if set_mode >= 0 || active.is_some() || session.is_some() {
         let was = held();
         if set_mode >= 0 {
             if set_mode != MODE_AUTO {
-                BY_USER.store(false, Ordering::Release);
+                USER_CONTROL.store(false, Ordering::Release);
             }
             MODE.store(set_mode, Ordering::Release);
         }
@@ -1111,7 +1128,7 @@ pub fn request(conn: usize, params: &Value) -> Result<Value, RpcError> {
         }
         // Nothing runs or is held any more in auto: there is no control left to give back.
         if nothing_held() {
-            BY_USER.store(false, Ordering::Release);
+            USER_CONTROL.store(false, Ordering::Release);
         }
         changed(was, false);
     }
@@ -1123,7 +1140,7 @@ pub fn focus(params: &Value) -> Result<Value, RpcError> {
     let focused = params.get("focused").and_then(Value::as_bool).ok_or_else(|| RpcError::invalid_params("focused must be a boolean"))?;
     if focused != HOST_FOCUSED.load(Ordering::Acquire) {
         HOST_FOCUSED.store(focused, Ordering::Release);
-        SEQUENCE.fetch_add(1, Ordering::AcqRel);
+        bump_sequence();
     }
     Ok(json())
 }
@@ -1139,7 +1156,7 @@ pub fn connection_closed(conn: usize) {
     SESSION.fetch_and(!bit, Ordering::AcqRel);
     FOCUS_HOLD.fetch_and(!bit, Ordering::AcqRel);
     if nothing_held() {
-        BY_USER.store(false, Ordering::Release);
+        USER_CONTROL.store(false, Ordering::Release);
     }
     changed(was, false);
 }
@@ -1154,7 +1171,7 @@ pub fn json() -> Value {
     json!({
         "locked": on(),
         "mode": mode,
-        "by": if BY_USER.load(Ordering::Acquire) { "user" } else { "agent" },
+        "by": if LAST_BY_USER.load(Ordering::Acquire) { "user" } else { "agent" },
         "user": user_has_control(),
         "active": ACTIVE.load(Ordering::Acquire) != 0,
         "session": SESSION.load(Ordering::Acquire) != 0,

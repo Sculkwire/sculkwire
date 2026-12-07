@@ -239,47 +239,68 @@ impl Site {
         }
     }
 
-    /// The site's name, or `None` for a free slot.
+    /// The site's name, or `None` for a free or claiming slot.
     fn text(&self) -> Option<&'static str> {
         let pointer = self.name.load(Ordering::Acquire);
-        if pointer == 0 {
+        if pointer <= SITE_CLAIMING {
             return None;
         }
         let len = self.len.load(Ordering::Acquire) as usize;
         // SAFETY: the pointer and length are a `&'static str` the engine registered; it lives as long
-        // as the process, and it is only written before `name` is published.
+        // as the process, and `len` is written before `name` is published.
         Some(unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(pointer as *const u8, len)) })
     }
 }
+
+/// Sentinel stored in `Site::name` while a thread writes `Site::len` before publishing the pointer.
+const SITE_CLAIMING: usize = 1;
 
 static SITE_TABLE: [Site; SITES] = [const { Site::new() }; SITES];
 
 /// The index of `name` in the site table, claiming a free slot when `claim` is set.
 fn site_index(name: &str, claim: bool) -> Option<usize> {
     let pointer = name.as_ptr() as usize;
-    let mut free = None;
-    for (index, site) in SITE_TABLE.iter().enumerate() {
-        let existing = site.name.load(Ordering::Acquire);
-        if existing == 0 {
-            free.get_or_insert(index);
-            continue;
+    loop {
+        let mut free = None;
+        let mut claiming_seen = false;
+        for (index, site) in SITE_TABLE.iter().enumerate() {
+            let existing = site.name.load(Ordering::Acquire);
+            if existing == 0 {
+                free.get_or_insert(index);
+                continue;
+            }
+            if existing == SITE_CLAIMING {
+                claiming_seen = true;
+                continue;
+            }
+            if existing == pointer && site.len.load(Ordering::Acquire) as usize == name.len() {
+                return Some(index);
+            }
         }
-        if existing == pointer && site.len.load(Ordering::Acquire) as usize == name.len() {
-            return Some(index);
+        if !claim {
+            if claiming_seen {
+                core::hint::spin_loop();
+                continue;
+            }
+            return None;
         }
-    }
-    if !claim {
-        return None;
-    }
-    // Claiming is registration, which runs on the attach thread; the compare keeps a racing caller
-    // from writing over another site's name.
-    for index in free.into_iter() {
-        if SITE_TABLE[index].name.compare_exchange(0, pointer, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        let Some(index) = free else {
+            if claiming_seen {
+                core::hint::spin_loop();
+                continue;
+            }
+            return None;
+        };
+        if SITE_TABLE[index]
+            .name
+            .compare_exchange(0, SITE_CLAIMING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
             SITE_TABLE[index].len.store(name.len() as u32, Ordering::Release);
+            SITE_TABLE[index].name.store(pointer, Ordering::Release);
             return Some(index);
         }
     }
-    None
 }
 
 /// Creates (first call) and returns the process's `Core`.
@@ -422,10 +443,10 @@ impl Core {
             && self.drain_frame.load(Ordering::Acquire) != 0
             && frame >= self.drain_frame.load(Ordering::Acquire)
             && self.release_drain("a drain whose frame the game unwound (an exception it caught above the handler)");
-        if unwound || self.stale_drain(win::tick_ms()) {
-            // Released: this drain takes the place of the one that never returned.
-            self.draining.store(true, Ordering::Release);
-        } else if self.draining.swap(true, Ordering::AcqRel) {
+        if !unwound {
+            self.stale_drain(win::tick_ms());
+        }
+        if self.draining.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             // A handler may call game code that pumps the message loop again, which would run a drain
             // inside a drain: one at a time, every other entry is refused.
             return;
@@ -482,8 +503,10 @@ impl Core {
         let thread = win::current_thread_id();
         match self.client_thread.compare_exchange(0, thread, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => {
-                self.client_source.store(hook.as_ptr() as usize, Ordering::Release);
+                // Store length before publishing pointer so readers Acquire-loading `client_source`
+                // never observe a non-zero pointer with length 0.
                 self.client_source_len.store(hook.len() as u32, Ordering::Release);
+                self.client_source.store(hook.as_ptr() as usize, Ordering::Release);
                 log::fmt(format_args!("drain: {hook} ran on thread 0x{thread:x}, the game's own thread"));
             }
             Err(existing) if existing != thread => {

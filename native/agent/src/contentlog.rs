@@ -31,7 +31,7 @@ use alloc::vec::Vec;
 use core::mem::transmute;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use agent_core::sync::SpinLock;
+use agent_core::sync::{Once, SpinLock};
 use agent_core::{Anchor, Core, Image, RpcError};
 use serde_json::{json, Value};
 
@@ -65,6 +65,10 @@ static FLAG_AT: AtomicUsize = AtomicUsize::new(0);
 static LEVELS: AtomicUsize = AtomicUsize::new(0);
 static AREAS: AtomicUsize = AtomicUsize::new(0);
 static AREA_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Cached static level and area name tables resolved once in [`resolve_tables`] so `log.content`
+/// never calls `VirtualQuery` per returned log entry.
+static LEVEL_TABLE: Once<Vec<Option<String>>> = Once::new();
+static AREA_TABLE: Once<Vec<Option<String>>> = Once::new();
 static PRINTF: AtomicUsize = AtomicUsize::new(0);
 /// The writer hook's trampoline, 0 while not installed.
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
@@ -301,6 +305,7 @@ fn resolve_tables(image: &Image) {
         return;
     };
     LEVELS.store(levels, Ordering::Release);
+    let _ = LEVEL_TABLE.get_or_init(|| (0..4).map(|index| name_at(levels, index)).collect());
 
     // The area table: indexed after a bound check in the functions that format with the level table.
     let refs = pe::scan_refs(image, &[levels]);
@@ -338,6 +343,7 @@ fn resolve_tables(image: &Image) {
     if let Some((areas, count)) = found {
         AREAS.store(areas, Ordering::Release);
         AREA_COUNT.store(count, Ordering::Release);
+        let _ = AREA_TABLE.get_or_init(|| (0..count).map(|index| name_at(areas, index)).collect());
     }
 }
 
@@ -366,12 +372,21 @@ fn name_at(table: usize, index: usize) -> Option<String> {
 }
 
 fn level_name(level: u32) -> Value {
-    get(&LEVELS).filter(|_| level < 4).and_then(|table| name_at(table, level as usize)).map(Value::String).unwrap_or(Value::Null)
+    LEVEL_TABLE
+        .get()
+        .and_then(|table| table.get(level as usize))
+        .and_then(|name| name.as_ref())
+        .map(|name| Value::String(name.clone()))
+        .unwrap_or(Value::Null)
 }
 
 fn area_name(area: u32) -> Value {
-    let count = AREA_COUNT.load(Ordering::Acquire);
-    get(&AREAS).filter(|_| (area as usize) < count).and_then(|table| name_at(table, area as usize)).map(Value::String).unwrap_or(Value::Null)
+    AREA_TABLE
+        .get()
+        .and_then(|table| table.get(area as usize))
+        .and_then(|name| name.as_ref())
+        .map(|name| Value::String(name.clone()))
+        .unwrap_or(Value::Null)
 }
 
 /// The writer: `(ContentLog*, bool, LogArea, LogLevel, va_list*)`, the fifth on the stack. Every
@@ -420,21 +435,22 @@ fn capture(area: u32, level: u32, args: usize) {
             rest,
         )
     };
-    let mut buffer = alloc::vec![0u8; 512];
-    let mut length = print(&mut buffer);
+    let mut stack = [0u8; 512];
+    let length = print(&mut stack);
     if length < 0 {
         return;
     }
-    if length as usize >= buffer.len() {
-        buffer = alloc::vec![0u8; (length as usize + 1).min(MESSAGE_MAX + 1)];
-        length = print(&mut buffer);
+    let mut message = if (length as usize) < stack.len() {
+        String::from_utf8_lossy(&stack[..length as usize]).into_owned()
+    } else {
+        let mut heap = alloc::vec![0u8; (length as usize + 1).min(MESSAGE_MAX + 1)];
+        let length = print(&mut heap);
         if length < 0 {
             return;
         }
-    }
-    let length = (length as usize).min(buffer.len() - 1);
-    buffer.truncate(length);
-    let mut message = String::from_utf8_lossy(&buffer).into_owned();
+        let used = (length as usize).min(heap.len() - 1);
+        String::from_utf8_lossy(&heap[..used]).into_owned()
+    };
     while message.ends_with(['\n', '\r']) {
         message.pop();
     }

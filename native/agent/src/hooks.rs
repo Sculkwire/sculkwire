@@ -113,8 +113,20 @@ static WATCH: [(AtomicUsize, AtomicUsize); WATCHED] = [
     (AtomicUsize::new(0), AtomicUsize::new(0)),
 ];
 /// Hook names, parallel to `WATCH`.
-static WATCH_NAMES: [&str; WATCHED] =
-    [SITE_FRAME, SITE_PLAYER, SITE_SERVER, SITE_SIM, "", SITE_OPTIONS, SITE_EXECUTE, SITE_MESSAGE, SITE_PAD, "", "", ""];
+static WATCH_NAMES: [&str; WATCHED] = [
+    SITE_FRAME,
+    SITE_PLAYER,
+    SITE_SERVER,
+    SITE_SIM,
+    SITE_OPTIONS,
+    SITE_EXECUTE,
+    SITE_MESSAGE,
+    SITE_PAD,
+    SITE_DISPATCH,
+    SITE_GETTER,
+    SITE_ORIGIN,
+    SITE_RUN,
+];
 /// Entries already reported as taken over, so the check logs once per hook.
 static WATCH_REPORTED: AtomicUsize = AtomicUsize::new(0);
 /// The last watchdog run (`GetTickCount64`).

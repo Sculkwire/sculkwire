@@ -25,6 +25,9 @@ use crate::{error_message, lock, log, stream, win};
 
 /// Connections served at once.
 const MAX_CONN: usize = 8;
+/// Main-thread requests a single connection may keep in flight at once without head-of-line blocking
+/// fast socket-thread methods (`ping`, `input.focus`, `input.lock`, `engine.status`, …).
+const MAX_IN_FLIGHT: usize = 8;
 /// Longest request line; a longer line is dropped.
 const MAX_LINE: usize = 8192;
 /// Read chunk.
@@ -62,15 +65,17 @@ pub fn stop() {
         }
     }
     for conn in &CONNS {
+        let _guard = conn.send.lock();
         let socket = conn.socket.swap(NO_SOCKET, Ordering::AcqRel);
         if socket != NO_SOCKET {
-            // SAFETY: each socket is closed once, by the swap above.
+            // SAFETY: each socket is closed once, with no concurrent send in flight.
             unsafe {
                 win::shutdown(socket, 2);
                 win::closesocket(socket);
             }
         }
     }
+    stream::notify();
 }
 
 struct Conn {
@@ -107,7 +112,7 @@ const SEND_STALL_MS: u32 = 2_000;
 
 fn send_all(socket: usize, bytes: &[u8]) {
     let mut sent = 0usize;
-    let mut stalled = 0u32;
+    let mut stall_start: Option<u64> = None;
     while sent < bytes.len() {
         // SAFETY: `socket` is a connected socket owned by this process.
         let written = unsafe {
@@ -120,15 +125,20 @@ fn send_all(socket: usize, bytes: &[u8]) {
         };
         if written > 0 {
             sent += written as usize;
-            stalled = 0;
+            stall_start = None;
             continue;
         }
         // The socket is non-blocking (inherited from the listener): a full send buffer answers
         // `WSAEWOULDBLOCK`, and dropping the rest would cut the line in half for the client.
         // SAFETY: reading the socket error, no invariants.
-        if written < 0 && unsafe { win::WSAGetLastError() } == WSAEWOULDBLOCK && stalled < SEND_STALL_MS {
-            win::sleep_ms(1);
-            stalled += 1;
+        if written < 0 && unsafe { win::WSAGetLastError() } == WSAEWOULDBLOCK {
+            let start = *stall_start.get_or_insert_with(win::tick_ms);
+            if win::tick_ms().saturating_sub(start) >= SEND_STALL_MS as u64 {
+                break;
+            }
+            if win::select_write(socket, 10) < 0 {
+                break;
+            }
             continue;
         }
         break;
@@ -278,14 +288,23 @@ pub extern "system" fn serve(_arg: usize) -> u32 {
         if crate::hub::started().is_some_and(|core| core.stopping()) || LISTENER.load(Ordering::Acquire) != listener {
             break;
         }
+        let ready = win::select_read(listener, 100);
+        if ready == 0 {
+            continue;
+        }
+        if ready < 0 {
+            if crate::hub::started().is_some_and(|core| core.stopping()) || LISTENER.load(Ordering::Acquire) != listener {
+                break;
+            }
+            win::sleep_ms(20);
+            continue;
+        }
         // SAFETY: accepting on the listening socket; no address buffer.
         let socket = unsafe { win::accept(listener, core::ptr::null_mut(), core::ptr::null_mut()) };
         if socket == NO_SOCKET {
             // SAFETY: reading the socket error, no invariants.
             let error = unsafe { win::WSAGetLastError() };
             if error == WSAEWOULDBLOCK {
-                // Nothing pending: give the CPU back and look at the stop flag again.
-                win::sleep_ms(20);
                 continue;
             }
             if crate::hub::started().is_some_and(|core| core.stopping()) {
@@ -337,24 +356,102 @@ pub extern "system" fn serve(_arg: usize) -> u32 {
     0
 }
 
+/// One main-thread request waiting for completion on a connection, kept off the socket read loop so
+/// fast socket-thread methods (`ping`, `input.focus`, `input.lock`, `engine.status`, …) are never
+/// head-of-line blocked behind a long `tick.step` or `command`.
+struct InFlight {
+    id: Value,
+    pending: queue::Pending,
+    started_ms: u64,
+    timeout_ms: u32,
+}
+
+/// Sends responses for every completed or timed-out in-flight main-thread request on `conn`.
+fn flush_in_flight(conn: &Conn, in_flight: &mut Vec<InFlight>) {
+    if in_flight.is_empty() {
+        return;
+    }
+    let now = win::tick_ms();
+    let mut index = 0usize;
+    while index < in_flight.len() {
+        if let Some(result) = in_flight[index].pending.try_take() {
+            let item = in_flight.remove(index);
+            let response = match result {
+                Ok(value) => success_response(&item.id, value),
+                Err(error) => error_response(&item.id, error),
+            };
+            conn_send(conn, &response);
+            continue;
+        }
+        if now.saturating_sub(in_flight[index].started_ms) >= in_flight[index].timeout_ms as u64 {
+            let item = in_flight.remove(index);
+            let error = item.pending.cancel(item.timeout_ms);
+            let response = error_response(&item.id, error);
+            conn_send(conn, &response);
+            continue;
+        }
+        index += 1;
+    }
+}
+
 /// One connection: reads lines, answers them, and releases its lock bit when it goes away.
 pub extern "system" fn connection_thread(slot: usize) -> u32 {
     let conn = &CONNS[slot];
     let mut line: Vec<u8> = Vec::with_capacity(MAX_LINE);
+    let mut dropping = false;
     let mut chunk = [0u8; CHUNK];
+    let mut in_flight: Vec<InFlight> = Vec::with_capacity(MAX_IN_FLIGHT);
     loop {
         if crate::hub::started().is_some_and(|core| core.stopping()) {
             break;
         }
+        flush_in_flight(conn, &mut in_flight);
+        let socket = conn.socket.load(Ordering::Acquire);
+        if socket == NO_SOCKET {
+            break;
+        }
+        if in_flight.is_empty() {
+            let ready = win::select_read(socket, 100);
+            if ready == 0 {
+                continue;
+            }
+            if ready < 0 {
+                break;
+            }
+        } else {
+            // Check immediately for a newly arrived request (e.g. `ping` or `input.focus`) without
+            // delaying a pending main-thread reply; if the socket is quiet, wake as soon as any
+            // in-flight slot completes (up to 10 ms before re-checking the socket).
+            let ready = win::select_read(socket, 0);
+            if ready < 0 {
+                break;
+            }
+            if ready == 0 {
+                let mut handles = [0 as win::Handle; MAX_IN_FLIGHT];
+                let mut count = 0usize;
+                let mut all_have_events = true;
+                for item in &in_flight {
+                    let h = item.pending.event_handle();
+                    if h == 0 || count >= MAX_IN_FLIGHT {
+                        all_have_events = false;
+                        break;
+                    }
+                    handles[count] = h;
+                    count += 1;
+                }
+                if all_have_events && count > 0 {
+                    let _ = win::wait_any_event(&handles[..count], 10);
+                } else {
+                    let _ = win::select_read(socket, 5);
+                }
+                continue;
+            }
+        }
         // SAFETY: reading from a connected socket this thread owns; the buffer and length agree.
-        let got = unsafe { win::recv(conn.socket.load(Ordering::Acquire), chunk.as_mut_ptr(), CHUNK as i32, 0) };
+        let got = unsafe { win::recv(socket, chunk.as_mut_ptr(), CHUNK as i32, 0) };
         if got < 0 {
-            // An accepted socket inherits the listener's non-blocking mode, so an idle connection answers
-            // `WSAEWOULDBLOCK` between requests: wait for the next line (and keep seeing the stop flag)
-            // instead of treating it as a closed connection.
             // SAFETY: reading the socket error, no invariants.
             if unsafe { win::WSAGetLastError() } == WSAEWOULDBLOCK {
-                win::sleep_ms(2);
                 continue;
             }
             break;
@@ -365,16 +462,29 @@ pub extern "system" fn connection_thread(slot: usize) -> u32 {
         for byte in &chunk[..got as usize] {
             match *byte {
                 b'\n' => {
-                    if !line.is_empty() {
-                        serve_line(slot, conn, &line);
+                    if dropping {
+                        dropping = false;
+                        line.clear();
+                        let response = error_response(&Value::Null, RpcError::standard(crate::engine::INVALID_REQUEST));
+                        conn_send(conn, &response);
+                    } else if !line.is_empty() {
+                        serve_line(slot, conn, &line, &mut in_flight);
                         line.clear();
                     }
                 }
                 b'\r' => {}
+                _ if dropping => {}
                 byte if line.len() < MAX_LINE - 1 => line.push(byte),
-                _ => line.clear(),
+                _ => {
+                    line.clear();
+                    dropping = true;
+                }
             }
         }
+        flush_in_flight(conn, &mut in_flight);
+    }
+    for item in in_flight.drain(..) {
+        item.pending.cancel_silent();
     }
     lock::connection_closed(slot);
     {
@@ -396,10 +506,10 @@ pub extern "system" fn connection_thread(slot: usize) -> u32 {
 
 /// The stream thread: `lock` notifications on every state change and `tick` lines from the ring.
 pub extern "system" fn stream_thread(_arg: usize) -> u32 {
+    stream::init_event();
     let mut last_lock = lock::sequence();
     let mut buffer = [0u8; stream::LINE + 1];
     loop {
-        win::sleep_ms(1);
         if crate::hub::started().is_some_and(|core| core.stopping()) {
             break;
         }
@@ -418,33 +528,41 @@ pub extern "system" fn stream_thread(_arg: usize) -> u32 {
             }
         }
 
-        if stream::subscribers() == 0 {
-            continue;
-        }
-        let head = stream::head();
-        for conn in &CONNS {
-            if !conn.used.load(Ordering::Acquire) || !conn.subscribed.load(Ordering::Acquire) {
-                continue;
-            }
-            let mut cursor = conn.cursor.load(Ordering::Relaxed);
-            if head.wrapping_sub(cursor) > stream::RING - 8 {
-                // The client is too slow: drop the oldest lines instead of stalling the game.
-                cursor = head.wrapping_sub(stream::RING - 8);
-            }
-            let every = conn.every.load(Ordering::Relaxed).max(1);
-            while cursor != head {
-                let Some((tick, len)) = stream::read(cursor, &mut buffer) else {
-                    cursor = cursor.wrapping_add(1);
-                    continue;
-                };
-                cursor = cursor.wrapping_add(1);
-                if every > 1 && tick % every != 0 {
+        let subscribers = stream::subscribers();
+        if subscribers > 0 {
+            let head = stream::head();
+            for conn in &CONNS {
+                if !conn.used.load(Ordering::Acquire) || !conn.subscribed.load(Ordering::Acquire) {
                     continue;
                 }
-                conn_send(conn, &buffer[..len]);
+                let mut cursor = conn.cursor.load(Ordering::Relaxed);
+                if head.wrapping_sub(cursor) > stream::RING - 8 {
+                    // The client is too slow: drop the oldest lines instead of stalling the game.
+                    cursor = head.wrapping_sub(stream::RING - 8);
+                }
+                let every = conn.every.load(Ordering::Relaxed).max(1);
+                while cursor != head {
+                    let Some((tick, len)) = stream::read(cursor, &mut buffer) else {
+                        cursor = cursor.wrapping_add(1);
+                        continue;
+                    };
+                    cursor = cursor.wrapping_add(1);
+                    if every > 1 && tick % every != 0 {
+                        continue;
+                    }
+                    conn_send(conn, &buffer[..len]);
+                }
+                conn.cursor.store(cursor, Ordering::Relaxed);
             }
-            conn.cursor.store(cursor, Ordering::Relaxed);
         }
+
+        if crate::hub::started().is_some_and(|core| core.stopping()) {
+            break;
+        }
+        if lock::sequence() != last_lock {
+            continue;
+        }
+        stream::wait(if subscribers == 0 { 100 } else { 50 });
     }
     log::line("stream: stopped");
     0
@@ -454,8 +572,13 @@ pub extern "system" fn stream_thread(_arg: usize) -> u32 {
  * Dispatch
  * ---------------------------------------------------------------------------------------------- */
 
-/// Answers one request line.
-fn serve_line(slot: usize, conn: &Conn, line: &[u8]) {
+enum Dispatch {
+    Immediate(Result<Value, RpcError>),
+    Queued(queue::Pending, u32),
+}
+
+/// Answers one request line (or queues it into `in_flight` when it must run on the main thread).
+fn serve_line(slot: usize, conn: &Conn, line: &[u8], in_flight: &mut Vec<InFlight>) {
     let request: Value = match serde_json::from_slice(line) {
         Ok(value) => value,
         Err(_) => {
@@ -473,43 +596,55 @@ fn serve_line(slot: usize, conn: &Conn, line: &[u8]) {
     let empty = Value::Object(serde_json::Map::new());
     let params = request.get("params").unwrap_or(&empty);
 
-    let result = dispatch(slot, conn, method, params);
-    let response = match result {
-        Ok(value) => success_response(&id, value),
-        Err(error) => error_response(&id, error),
-    };
-    conn_send(conn, &response);
+    match dispatch(slot, conn, method, params, in_flight) {
+        Dispatch::Immediate(result) => {
+            let response = match result {
+                Ok(value) => success_response(&id, value),
+                Err(error) => error_response(&id, error),
+            };
+            conn_send(conn, &response);
+        }
+        Dispatch::Queued(pending, timeout_ms) => {
+            in_flight.push(InFlight { id, pending, started_ms: win::tick_ms(), timeout_ms });
+        }
+    }
 }
 
-fn dispatch(slot: usize, conn: &Conn, method: &str, params: &Value) -> Result<Value, RpcError> {
+fn dispatch(slot: usize, conn: &Conn, method: &str, params: &Value, in_flight: &mut Vec<InFlight>) -> Dispatch {
     if method != "agent.unload" && crate::hub::started().is_some_and(|core| core.stopping()) {
-        return Err(RpcError::new(UNKNOWN_METHOD, "the agent is unloading"));
+        return Dispatch::Immediate(Err(RpcError::new(UNKNOWN_METHOD, "the agent is unloading")));
     }
     match method {
-        "ping" => return Ok(Value::String(String::from("pong"))),
-        "info" => return Ok(info()),
-        "modules" => return Ok(modules()),
-        "engine.status" | "engine.resolve" => return Ok(crate::hub::instance().status()),
-        "input.lock" => return lock::request(slot, params),
-        "input.focus" => return lock::focus(params).and_then(|_| Ok(crate::hub::instance().lock_state())),
-        "debug.focus" => return debug_focus(),
-        "agent.unload" => return crate::unload::request(),
-        "stream.subscribe" => return subscribe(conn, params),
-        "stream.unsubscribe" => return unsubscribe(conn),
+        "ping" => return Dispatch::Immediate(Ok(Value::String(String::from("pong")))),
+        "info" => return Dispatch::Immediate(Ok(info())),
+        "modules" => return Dispatch::Immediate(Ok(modules())),
+        "engine.status" | "engine.resolve" => return Dispatch::Immediate(Ok(crate::hub::instance().status())),
+        "input.lock" => return Dispatch::Immediate(lock::request(slot, params)),
+        "input.focus" => return Dispatch::Immediate(lock::focus(params).and_then(|_| Ok(crate::hub::instance().lock_state()))),
+        "debug.focus" => return Dispatch::Immediate(debug_focus()),
+        "agent.unload" => return Dispatch::Immediate(crate::unload::request()),
+        "stream.subscribe" => return Dispatch::Immediate(subscribe(conn, params)),
+        "stream.unsubscribe" => return Dispatch::Immediate(unsubscribe(conn)),
         _ => {}
     }
 
     let core = crate::hub::instance();
     let Some(entry) = core.engine().methods().iter().find(|entry| entry.name == method) else {
-        return Err(RpcError::standard(UNKNOWN_METHOD));
+        return Dispatch::Immediate(Err(RpcError::standard(UNKNOWN_METHOD)));
     };
     match entry.thread {
-        Thread::Socket => (entry.handler)(core, params),
+        Thread::Socket => Dispatch::Immediate((entry.handler)(core, params)),
         Thread::Main => {
+            if in_flight.len() >= MAX_IN_FLIGHT {
+                flush_in_flight(conn, in_flight);
+                if in_flight.len() >= MAX_IN_FLIGHT {
+                    return Dispatch::Immediate(Err(RpcError::timeout()));
+                }
+            }
             let Some(pending) = queue::submit(entry.name, params.clone()) else {
-                return Err(RpcError::timeout());
+                return Dispatch::Immediate(Err(RpcError::timeout()));
             };
-            pending.wait(queue::timeout_for(entry.name))
+            Dispatch::Queued(pending, queue::timeout_for(entry.name))
         }
     }
 }

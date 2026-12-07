@@ -1048,10 +1048,20 @@ fn resolve_requests(core: &'static Core) {
             }
         }
     }
+    // Batch the two `.text` caller sweeps for `_endRequest` and `_beginRequest` into one pass.
+    let (end_callers, begin_callers) = match (end, begin) {
+        (Some(e), Some(b)) => {
+            let mut both = pe::callers_multi(image, &[e, b]);
+            (Some(both.remove(0)), Some(both.remove(0)))
+        }
+        (Some(e), None) => (Some(pe::callers(image, e)), None),
+        (None, Some(b)) => (None, Some(pe::callers(image, b))),
+        (None, None) => (None, None),
+    };
     // The submit step: the small `_endRequest` caller that pushes into the manager's queue (`[x+0x70]`).
-    let submit = end.and_then(|end| {
+    let submit = end_callers.and_then(|sites| {
         let mut found: Option<usize> = None;
-        for site in pe::callers(image, end) {
+        for site in sites {
             let Some((start, body)) = body_of(image, site, 0x200) else {
                 continue;
             };
@@ -1068,9 +1078,9 @@ fn resolve_requests(core: &'static Core) {
         found
     });
     // The manager's offset in the player: every request scope reads it the same way.
-    let offset = begin.and_then(|begin| {
+    let offset = begin_callers.and_then(|sites| {
         let mut found: Option<u32> = None;
-        for site in pe::callers(image, begin) {
+        for site in sites {
             let Some((_, body)) = body_of(image, site, 0x4000) else {
                 continue;
             };

@@ -48,7 +48,7 @@ const OPTIONS_COUNT: usize = 825;
 
 /// `mov [rsi + rdi*8 + 0x10], rbx` inside the registry's `add(std::unique_ptr<Option>&&)`: the store
 /// that puts a record into `mOptions[id]`. Unique in the image (verified against 1.26.63).
-const REGISTRY_STORE: &[u8] = &[0x48, 0x89, 0x5C, 0xFE, 0x10];
+pub(crate) const REGISTRY_STORE: &[u8] = &[0x48, 0x89, 0x5C, 0xFE, 0x10];
 /// `cmp rdi, 825` in the same body: the capacity check that proves the store's function is the
 /// registry append and not some other indexed store.
 const REGISTRY_CAPACITY: &[u8] = &[0x48, 0x81, 0xFF, 0x39, 0x03, 0x00, 0x00];
@@ -117,13 +117,10 @@ const KIND_STRING_LIST: u32 = 8;
 
 /// How much of one region is read at a time; a single unreadable page costs that page, not the region.
 const SCAN_CHUNK: usize = 1 << 20;
-/// The scan's deadline when it runs on the game's own thread: short enough to answer inside the
-/// client's request timeout, long enough to walk a real heap.
-const FAST_MS: u64 = 3_000;
-/// The deadline when it runs off the game's thread (the recovery thread), where nothing waits.
+/// The deadline on the background worker thread, where the game's main thread never stalls.
 const SLOW_MS: u64 = 12_000;
-/// The soonest a main-thread retry is allowed after a failed scan, so a client that asks repeatedly
-/// cannot turn into a repeated stall.
+/// The soonest a retry is allowed after a failed scan, so a client that asks repeatedly
+/// cannot re-trigger background walks in a tight loop.
 const RETRY_MS: u64 = 20_000;
 /// How much of the record regions the registry search may read, after the records are found.
 const NEAR_BUDGET: usize = 256 * 1024 * 1024;
@@ -185,6 +182,21 @@ static SCAN: AtomicU32 = AtomicU32::new(SCAN_IDLE);
 /// The last scan failure's tick, for [`RETRY_MS`].
 static SCAN_REFUSED_AT: AtomicUsize = AtomicUsize::new(0);
 
+/// A deferred `settings.*` request waiting for the off-thread scan to finish.
+pub(crate) enum Op {
+    List(Option<String>),
+    Get(String),
+    Set(String, Value),
+}
+
+struct PendingOp {
+    deferred: agent_core::queue::Deferred,
+    op: Op,
+}
+
+static PENDING: SpinLock<Vec<PendingOp>> = SpinLock::new(Vec::new());
+static PENDING_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 /* ------------------------------------------------------------------------------------------------
  * Attach-time resolution
  * ---------------------------------------------------------------------------------------------- */
@@ -192,17 +204,18 @@ static SCAN_REFUSED_AT: AtomicUsize = AtomicUsize::new(0);
 /// Resolves the registry vtables and the nine record class tables from the loaded image, and returns
 /// the first registry vtable (`None` when it did not resolve).
 ///
-/// The registry recipe is its own append: `mov [rsi + rdi*8 + 0x10], rbx` (unique in the image) in a
-/// body that also checks the 825-entry capacity, then every `.rdata` word holding that function gives
-/// the table it is slot `0x88` of. The record classes are derived from the registration function's
-/// constructors (see [`resolve_classes`]).
-pub(crate) fn resolve(image: &Image) -> Option<usize> {
+/// The registry recipe is its own append: `mov [rsi + rdi*8 + 0x10], rbx` (unique in the image,
+/// supplied by `anchors.rs`'s batched `.text` sweep as `store_site`) in a body that also checks the
+/// 825-entry capacity, then every `.rdata` word holding that function gives the table it is slot
+/// `0x88` of. The record classes are derived from the registration function's constructors (see
+/// [`resolve_classes`]).
+pub(crate) fn resolve(image: &Image, store_site: Option<usize>) -> Option<usize> {
     let registry = match registry_vtable() {
         Some(vtable) => Some(vtable),
-        None => resolve_registry(image),
+        None => resolve_registry(image, store_site),
     };
     if class_count() == 0 {
-        let found = resolve_classes(image);
+        let found = resolve_classes(image, store_site);
         let tables: Vec<alloc::string::String> = CLASS_TABLE
             .iter()
             .filter_map(|slot| match slot.load(Ordering::Acquire) {
@@ -229,25 +242,14 @@ fn class_count() -> usize {
 }
 
 /// The registry's `add(std::unique_ptr<Option>&&)`: the one function in the image containing the
-/// `mOptions[id]` store, in a body that also checks the 825-entry capacity. Resolved once.
-fn add_function(image: &Image) -> Option<usize> {
+/// `mOptions[id]` store (`store_site` from the batched `.text` pass), in a body that also checks the
+/// 825-entry capacity. Resolved once.
+fn add_function(image: &Image, store_site: Option<usize>) -> Option<usize> {
     match ADD.load(Ordering::Acquire) {
         0 => {}
         address => return Some(address),
     }
-    let code = pe::code(image)?;
-    let mut store = None;
-    let mut at = 0usize;
-    while at + REGISTRY_STORE.len() <= code.bytes.len() {
-        if &code.bytes[at..at + REGISTRY_STORE.len()] == REGISTRY_STORE {
-            if store.is_some() {
-                return None; // not unique: refuse rather than pick one
-            }
-            store = Some(code.va + at);
-        }
-        at += 1;
-    }
-    let (start, end) = pe::function_of(image, store?)?;
+    let (start, end) = pe::function_of(image, store_site?)?;
     if !pe::has_pattern(start, end.saturating_sub(start), REGISTRY_CAPACITY) {
         return None;
     }
@@ -257,8 +259,8 @@ fn add_function(image: &Image) -> Option<usize> {
 
 /// Resolves the registry's `add` from its own store instruction, then the `.rdata` table it is a slot
 /// of. A recipe that does not resolve uniquely stores nothing.
-fn resolve_registry(image: &Image) -> Option<usize> {
-    let start = add_function(image)?;
+fn resolve_registry(image: &Image, store_site: Option<usize>) -> Option<usize> {
+    let start = add_function(image, store_site)?;
     let text = image.text()?;
     let text_end = text.va + text.len;
     let mut found = 0usize;
@@ -312,7 +314,7 @@ fn resolve_registry(image: &Image) -> Option<usize> {
 /// the `options.txt` tags it references. Each callee's body is then read for a RIP-relative address in
 /// image data that proves itself as a class table ([`is_class_table`]). Fewer than four tables means
 /// the recipe did not agree with the build, and nothing is stored.
-fn resolve_classes(image: &Image) -> usize {
+fn resolve_classes(image: &Image, store_site: Option<usize>) -> usize {
     if class_count() != 0 {
         return class_count();
     }
@@ -325,7 +327,7 @@ fn resolve_classes(image: &Image) -> usize {
     // The append's callers only when the save-tag route failed: in this build every call to it goes
     // through the guard-dispatch slot, so this path normally finds nothing and is not paid for.
     if registrations.is_empty() {
-        if let Some(add) = add_function(image) {
+        if let Some(add) = add_function(image, store_site) {
             for site in pe::callers(image, add) {
                 if let Some(start) = image.function_start(site) {
                     if !registrations.contains(&start) {
@@ -414,23 +416,94 @@ fn is_class_table(image: &Image, address: usize) -> bool {
  * Discovery
  * ---------------------------------------------------------------------------------------------- */
 
-/// Makes sure `settings.*` has a source: the registry object when it is reachable, otherwise the
-/// records. `-32001 options.object` when neither is available.
-pub(crate) fn ready(image: &Image) -> Result<(), RpcError> {
+/// Runs a `settings.*` operation immediately when the options source is ready, or kicks off the
+/// off-thread discovery worker and defers the RPC so the game's main thread never stalls on a
+/// multi-second heap scan.
+pub(crate) fn dispatch(core: &'static agent_core::Core, op: Op) -> Result<Value, RpcError> {
     if READY.load(Ordering::Acquire) {
-        return Ok(());
+        return run_op(&op);
     }
     if CONTAINER.load(Ordering::Acquire) == 0 {
-        if let Some(found) = container(image) {
+        if let Some(found) = container_fast() {
             adopt(found);
         }
     }
-    let known = CONTAINER.load(Ordering::Acquire) != 0 || !RECORDS.lock().is_empty();
-    if known || ensure_records(image) {
+    if CONTAINER.load(Ordering::Acquire) != 0 || !RECORDS.lock().is_empty() {
         READY.store(true, Ordering::Release);
-        return Ok(());
+        return run_op(&op);
+    }
+    start_background_scan();
+    if READY.load(Ordering::Acquire) {
+        return run_op(&op);
+    }
+    if SCAN.load(Ordering::Acquire) == SCAN_RUNNING {
+        let Some(deferred) = core.defer() else {
+            return Err(RpcError::anchor("options.object"));
+        };
+        let mut pending = PENDING.lock();
+        pending.push(PendingOp { deferred, op });
+        PENDING_COUNT.store(pending.len(), Ordering::Release);
+        return Err(RpcError::deferred());
     }
     Err(RpcError::anchor("options.object"))
+}
+
+fn run_op(op: &Op) -> Result<Value, RpcError> {
+    match op {
+        Op::List(filter) => list(filter.as_deref()),
+        Op::Get(id) => get(id),
+        Op::Set(id, value) => set(id, value),
+    }
+}
+
+/// Resolves any deferred `settings.*` requests on the main thread once the background scan finishes.
+/// Called every frame from `Retail::lock_frame`; costs one atomic load when idle.
+pub(crate) fn frame() {
+    if PENDING_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let ready = READY.load(Ordering::Acquire);
+    let scanning = SCAN.load(Ordering::Acquire) == SCAN_RUNNING;
+    if !ready && scanning {
+        let mut pending = PENDING.lock();
+        pending.retain(|item| !item.deferred.cancelled());
+        PENDING_COUNT.store(pending.len(), Ordering::Release);
+        return;
+    }
+    let queued: Vec<PendingOp> = {
+        let mut pending = PENDING.lock();
+        PENDING_COUNT.store(0, Ordering::Release);
+        core::mem::take(&mut *pending)
+    };
+    for item in queued {
+        if item.deferred.cancelled() {
+            continue;
+        }
+        if ready {
+            match run_op(&item.op) {
+                Ok(value) => {
+                    let _ = item.deferred.resolve(value);
+                }
+                Err(error) => {
+                    let _ = item.deferred.fail(error);
+                }
+            }
+        } else {
+            let _ = item.deferred.fail(RpcError::anchor("options.object"));
+        }
+    }
+}
+
+/// Fails any deferred `settings.*` requests on unload.
+pub(crate) fn detach() {
+    let queued: Vec<PendingOp> = {
+        let mut pending = PENDING.lock();
+        PENDING_COUNT.store(0, Ordering::Release);
+        core::mem::take(&mut *pending)
+    };
+    for item in queued {
+        let _ = item.deferred.fail(RpcError::timeout());
+    }
 }
 
 /// Takes `object` as the registry: it is validated once more, its records replace anything the heap
@@ -448,14 +521,9 @@ fn adopt(object: usize) {
     ));
 }
 
-/// The registry object, from every cheap place a pointer to it can be: the registration hook (an
-/// early attach), a field of an object the engine already steps, or the module's writable data.
-///
-/// The objects this crate steps are the ones the simulation hands over (`live::known_objects`), so
-/// this is the server-side pair of an integrated server; a client-side `Options` has no accessor here.
-/// A pointer found this way is still preferable to none, because it owns the writer — and the records
-/// it holds are its own array, which is what every read then uses.
-fn container(image: &Image) -> Option<usize> {
+/// Cheap main-thread registry check: the registration hook (early attach) and fields of objects the
+/// engine already steps. Never walks `VirtualQuery` regions or the heap.
+fn container_fast() -> Option<usize> {
     if let Some(object) = crate::anchors::options_object() {
         if validate(object) {
             agent_core::log::fmt(format_args!("options: registry 0x{object:x} from the registration hook"));
@@ -470,6 +538,12 @@ fn container(image: &Image) -> Option<usize> {
             return Some(found);
         }
     }
+    None
+}
+
+/// Searches the module's writable `.data` / `.tls` sections once (on the background worker thread)
+/// for a global pointer to the options registry.
+fn container_from_data(image: &Image) -> Option<usize> {
     let base = image.base();
     let end = base + image.size();
     // The module's writable data is a boot-time fact: a pointer found there never appears later, and
@@ -598,15 +672,57 @@ fn report(record: usize) -> Option<Report> {
     Some(Report { id, kind, tag })
 }
 
-/// Finds the option records in the heap, once, and keeps them in id order.
-///
-/// The scan is bounded by [`FAST_MS`] on the game's own thread and [`SLOW_MS`] anywhere else, and the
-/// regions holding the objects the engine already steps are read first — the records were allocated
-/// at boot next to them. A failed scan is not retried from the game's thread for [`RETRY_MS`], so a
-/// client that asks in a loop cannot stall the game in a loop.
-fn ensure_records(image: &Image) -> bool {
-    if !RECORDS.lock().is_empty() {
-        return true;
+/// Spawns the off-thread discovery worker once (never blocks the game's main thread).
+fn start_background_scan() {
+    if READY.load(Ordering::Acquire) {
+        return;
+    }
+    if agent_core::hub::started().is_some_and(|core| core.stopping()) {
+        return;
+    }
+    let state = SCAN.load(Ordering::Acquire);
+    if state == SCAN_RUNNING || state == SCAN_DONE || state == SCAN_FAILED {
+        return;
+    }
+    let now = agent_core::win::tick_ms();
+    let refused = SCAN_REFUSED_AT.load(Ordering::Acquire) as u64;
+    if refused != 0 && now.saturating_sub(refused) < RETRY_MS {
+        return;
+    }
+    if class_count() < 4 && SCANNED_DATA.load(Ordering::Acquire) {
+        agent_core::log::fmt(format_args!("options: {} record class tables, not scanning the heap", class_count()));
+        SCAN.store(SCAN_FAILED, Ordering::Release);
+        return;
+    }
+    if SCAN.compare_exchange(SCAN_IDLE, SCAN_RUNNING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    if !agent_core::thread::spawn("options-scan", scan_thread, 0) {
+        SCAN.store(SCAN_IDLE, Ordering::Release);
+    }
+}
+
+/// Off-thread worker: checks `.data`/`.tls` first, then walks the writable heap for option records
+/// and the registry object without ever stalling the game's main thread.
+extern "system" fn scan_thread(_arg: usize) -> u32 {
+    let Some(core) = agent_core::hub::started() else {
+        SCAN.store(SCAN_IDLE, Ordering::Release);
+        return 0;
+    };
+    let image = core.image();
+    if CONTAINER.load(Ordering::Acquire) == 0 {
+        if let Some(found) = container_from_data(image) {
+            adopt(found);
+            if CONTAINER.load(Ordering::Acquire) != 0 {
+                READY.store(true, Ordering::Release);
+                SCAN.store(SCAN_DONE, Ordering::Release);
+                return 0;
+            }
+        }
+    }
+    if core.stopping() {
+        SCAN.store(SCAN_IDLE, Ordering::Release);
+        return 0;
     }
     let needles: Vec<usize> = CLASS_TABLE
         .iter()
@@ -617,38 +733,28 @@ fn ensure_records(image: &Image) -> bool {
         .collect();
     if needles.len() < 4 {
         agent_core::log::fmt(format_args!("options: {} record class tables, not scanning the heap", needles.len()));
-        return false;
+        SCAN.store(SCAN_FAILED, Ordering::Release);
+        return 0;
     }
-    let main = on_main_thread();
-    let now = agent_core::win::tick_ms();
-    let refused = SCAN_REFUSED_AT.load(Ordering::Acquire) as u64;
-    if main && refused != 0 && now.saturating_sub(refused) < RETRY_MS {
-        return false;
-    }
-    if SCAN.load(Ordering::Acquire) == SCAN_DONE || SCAN.load(Ordering::Acquire) == SCAN_FAILED {
-        return false;
-    }
-    if SCAN.compare_exchange(SCAN_IDLE, SCAN_RUNNING, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        // Another thread is walking the heap right now.
-        agent_core::log::line("options: the heap scan is already running on another thread");
-        return false;
-    }
-    let found = scan_records(image, &needles, now + if main { FAST_MS } else { SLOW_MS });
-    if found.is_empty() && CONTAINER.load(Ordering::Acquire) == 0 {
+    let deadline = agent_core::win::tick_ms() + SLOW_MS;
+    let found = scan_records(image, &needles, deadline);
+    if core.stopping() {
         SCAN.store(SCAN_IDLE, Ordering::Release);
+        return 0;
+    }
+    if found.is_empty() && CONTAINER.load(Ordering::Acquire) == 0 {
         SCAN_REFUSED_AT.store(agent_core::win::tick_ms() as usize, Ordering::Release);
-        if !main {
-            SCAN.store(SCAN_FAILED, Ordering::Release);
-        }
-        return false;
+        SCAN.store(SCAN_IDLE, Ordering::Release);
+        return 0;
     }
     if CONTAINER.load(Ordering::Acquire) == 0 {
         let mut records = RECORDS.lock();
         records.clear();
         records.extend(found);
     }
+    READY.store(true, Ordering::Release);
     SCAN.store(SCAN_DONE, Ordering::Release);
-    true
+    0
 }
 
 /// The heap walk itself: every object whose first word is a record class table and whose definition
@@ -783,11 +889,14 @@ fn container_near(regions: &[(usize, usize)], lo: usize, hi: usize) -> Option<us
     }
     // Off the game's thread, where nothing waits for the answer, the rest of the address space is
     // tried too: the registry is worth finding for its writer alone, and the walk is bounded.
-    if on_main_thread() {
+    if agent_core::hub::started().is_some_and(|core| core.stopping()) {
         return None;
     }
     let preferred = crate::live::known_objects();
     for needle in &needles {
+        if agent_core::hub::started().is_some_and(|core| core.stopping()) {
+            return None;
+        }
         let (found, scanned, covered) = pe::find_qword(*needle, CONTAINER_BUDGET, &preferred);
         agent_core::log::fmt(format_args!(
             "options: registry vtable 0x{needle:x} searched in {scanned} bytes ({covered} regions)"
@@ -811,7 +920,10 @@ fn scan_regions(regions: &[(usize, usize)], needles: &[usize], lo: usize, hi: us
     for (start, end) in regions {
         let mut at = *start;
         while at < *end {
-            if agent_core::win::tick_ms() >= deadline || hits.len() >= HITS {
+            if agent_core::win::tick_ms() >= deadline
+                || hits.len() >= HITS
+                || agent_core::hub::started().is_some_and(|core| core.stopping())
+            {
                 return (scanned, hits);
             }
             let want = (*end - at).min(SCAN_CHUNK) & !7;
@@ -856,11 +968,6 @@ fn scan_chunk(chunk: &[u8], base: usize, needles: &[usize], lo: usize, hi: usize
         }
         offset += 8;
     }
-}
-
-/// True when the calling thread is the game's own (the window thread).
-fn on_main_thread() -> bool {
-    agent_core::hub::started().is_some_and(|core| core.is_main_thread())
 }
 
 /* ------------------------------------------------------------------------------------------------

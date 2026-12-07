@@ -112,19 +112,31 @@ pub fn error_message(code: i32) -> &'static str {
 /* ------------------------------------------------------------------------------------------------
  * Freestanding runtime: memory primitives, the floating-point marker and the stack probe.
  *
- * The compiler may synthesise calls to these with no CRT linked. They are plain byte loops (volatile
- * so the compiler cannot turn them back into a call to themselves); they run rarely.
+ * The compiler may synthesise calls to these with no CRT linked. Word-sized (`usize`) loops with
+ * byte tails keep copies/fills/compares fast while `black_box` prevents the optimiser from turning
+ * them back into self-calls.
  * ---------------------------------------------------------------------------------------------- */
+
+const WORD: usize = core::mem::size_of::<usize>();
 
 /// `memcpy` replacement. Not overlap-safe; see [`memmove`].
 #[no_mangle]
 pub unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
-    let d = dst as *mut u8;
-    let s = src as *const u8;
-    let mut i = 0;
-    while i < n {
-        core::ptr::write_volatile(d.add(i), core::ptr::read_volatile(s.add(i)));
-        i += 1;
+    let mut d = dst as *mut u8;
+    let mut s = src as *const u8;
+    let mut left = n;
+    while left >= WORD {
+        let word = core::hint::black_box(core::ptr::read_unaligned(s as *const usize));
+        core::ptr::write_unaligned(d as *mut usize, word);
+        d = d.add(WORD);
+        s = s.add(WORD);
+        left -= WORD;
+    }
+    while left > 0 {
+        *d = core::hint::black_box(*s);
+        d = d.add(1);
+        s = s.add(1);
+        left -= 1;
     }
     dst
 }
@@ -132,19 +144,42 @@ pub unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) 
 /// `memmove` replacement: copies backwards when the regions overlap forwards.
 #[no_mangle]
 pub unsafe extern "C" fn memmove(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
-    let d = dst as *mut u8;
-    let s = src as *const u8;
-    if (d as usize) < (s as usize) {
-        let mut i = 0;
-        while i < n {
-            core::ptr::write_volatile(d.add(i), core::ptr::read_volatile(s.add(i)));
-            i += 1;
+    if dst as usize == src as usize || n == 0 {
+        return dst;
+    }
+    if (dst as usize) < (src as usize) {
+        let mut d = dst as *mut u8;
+        let mut s = src as *const u8;
+        let mut left = n;
+        while left >= WORD {
+            let word = core::hint::black_box(core::ptr::read_unaligned(s as *const usize));
+            core::ptr::write_unaligned(d as *mut usize, word);
+            d = d.add(WORD);
+            s = s.add(WORD);
+            left -= WORD;
+        }
+        while left > 0 {
+            *d = core::hint::black_box(*s);
+            d = d.add(1);
+            s = s.add(1);
+            left -= 1;
         }
     } else {
-        let mut i = n;
-        while i > 0 {
-            i -= 1;
-            core::ptr::write_volatile(d.add(i), core::ptr::read_volatile(s.add(i)));
+        let mut d = (dst as *mut u8).add(n);
+        let mut s = (src as *const u8).add(n);
+        let mut left = n;
+        while left >= WORD {
+            d = d.sub(WORD);
+            s = s.sub(WORD);
+            let word = core::hint::black_box(core::ptr::read_unaligned(s as *const usize));
+            core::ptr::write_unaligned(d as *mut usize, word);
+            left -= WORD;
+        }
+        while left > 0 {
+            d = d.sub(1);
+            s = s.sub(1);
+            *d = core::hint::black_box(*s);
+            left -= 1;
         }
     }
     dst
@@ -153,11 +188,19 @@ pub unsafe extern "C" fn memmove(dst: *mut c_void, src: *const c_void, n: usize)
 /// `memset` replacement.
 #[no_mangle]
 pub unsafe extern "C" fn memset(dst: *mut c_void, c: i32, n: usize) -> *mut c_void {
-    let d = dst as *mut u8;
-    let mut i = 0;
-    while i < n {
-        core::ptr::write_volatile(d.add(i), c as u8);
-        i += 1;
+    let byte = c as u8;
+    let word = usize::from_ne_bytes([byte; WORD]);
+    let mut d = dst as *mut u8;
+    let mut left = n;
+    while left >= WORD {
+        core::ptr::write_unaligned(d as *mut usize, core::hint::black_box(word));
+        d = d.add(WORD);
+        left -= WORD;
+    }
+    while left > 0 {
+        *d = core::hint::black_box(byte);
+        d = d.add(1);
+        left -= 1;
     }
     dst
 }
@@ -165,16 +208,28 @@ pub unsafe extern "C" fn memset(dst: *mut c_void, c: i32, n: usize) -> *mut c_vo
 /// `memcmp` replacement: byte order, like the CRT.
 #[no_mangle]
 pub unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
-    let x = a as *const u8;
-    let y = b as *const u8;
-    let mut i = 0;
-    while i < n {
-        let p = core::ptr::read_volatile(x.add(i));
-        let q = core::ptr::read_volatile(y.add(i));
+    let mut x = a as *const u8;
+    let mut y = b as *const u8;
+    let mut left = n;
+    while left >= WORD {
+        let wx = core::hint::black_box(core::ptr::read_unaligned(x as *const usize));
+        let wy = core::hint::black_box(core::ptr::read_unaligned(y as *const usize));
+        if wx != wy {
+            break;
+        }
+        x = x.add(WORD);
+        y = y.add(WORD);
+        left -= WORD;
+    }
+    while left > 0 {
+        let p = core::hint::black_box(*x);
+        let q = core::hint::black_box(*y);
         if p != q {
             return p as i32 - q as i32;
         }
-        i += 1;
+        x = x.add(1);
+        y = y.add(1);
+        left -= 1;
     }
     0
 }

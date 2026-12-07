@@ -120,8 +120,8 @@ pub fn install_published(target: usize, replacement: usize, slot: &AtomicUsize) 
         let back = (trampoline + stolen) as *mut u8;
         *back = 0xFF;
         *back.add(1) = 0x25;
-        *(back.add(2) as *mut u32) = 0;
-        *(back.add(6) as *mut usize) = target + stolen;
+        core::ptr::write_unaligned(back.add(2) as *mut u32, 0);
+        core::ptr::write_unaligned(back.add(6) as *mut usize, target + stolen);
     }
 
     let relay = relay_for(target, replacement)?;
@@ -565,8 +565,8 @@ fn relay_for(target: usize, replacement: usize) -> Option<usize> {
         let p = relay as *mut u8;
         *p = 0xFF;
         *p.add(1) = 0x25;
-        *(p.add(2) as *mut u32) = 0;
-        *(p.add(6) as *mut usize) = replacement;
+        core::ptr::write_unaligned(p.add(2) as *mut u32, 0);
+        core::ptr::write_unaligned(p.add(6) as *mut usize, replacement);
     }
     Some(relay)
 }
@@ -577,8 +577,9 @@ fn allocate(arena: &SpinLock<Arena>, size: usize, near: usize) -> Option<usize> 
     let mut arena = arena.lock();
     let mut page = arena.page;
     if page != 0 {
-        let delta = page as isize - (near as isize + 5);
-        if delta < i32::MIN as isize || delta > i32::MAX as isize || arena.used + size > TRAMPOLINE_ARENA {
+        let at = page.saturating_add(arena.used);
+        let delta = at as i64 - (near as i64 + 5);
+        if delta < i32::MIN as i64 || delta > i32::MAX as i64 || arena.used + size > TRAMPOLINE_ARENA {
             page = 0;
             arena.used = 0;
         }
@@ -658,14 +659,15 @@ fn patch_memory(target: usize, bytes: &[u8]) -> bool {
     }
     let mut suspended = [0usize; 256];
     let count = suspend_other_threads(&mut suspended);
-    // SAFETY: the range is written under the protection above, and no other thread runs.
+    // SAFETY: the range is written under the protection above, and no other thread runs;
+    // flush the instruction cache before resuming threads so none executes stale icache bytes.
     unsafe {
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), target as *mut u8, bytes.len());
+        win::FlushInstructionCache(usize::MAX, target as *const c_void, bytes.len());
     }
     resume_threads(&suspended[..count]);
-    // SAFETY: same range; restores the original protection and flushes the instruction cache.
+    // SAFETY: same range; restores the original protection.
     unsafe {
-        win::FlushInstructionCache(usize::MAX, target as *const c_void, bytes.len());
         let mut ignored = 0u32;
         win::VirtualProtect(target as *mut c_void, bytes.len(), old, &mut ignored);
     }

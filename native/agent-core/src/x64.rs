@@ -73,7 +73,7 @@ pub unsafe fn decode(bytes: *const u8, max: usize) -> Option<Insn> {
         }
         match op2 {
             0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0B | 0x0E | 0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x35
-            | 0x37 | 0x77 | 0xA2 | 0xAA | 0xC8..=0xCF => {}
+            | 0x37 | 0x77 | 0xA0 | 0xA1 | 0xA2 | 0xA8 | 0xA9 | 0xAA | 0xC8..=0xCF => {}
             0x80..=0x8F => rel = 4,
             _ => {
                 modrm = true;
@@ -102,7 +102,7 @@ pub unsafe fn decode(bytes: *const u8, max: usize) -> Option<Insn> {
     } else if op == 0x63 {
         modrm = true;
     } else if op == 0x68 {
-        imm = 4;
+        imm = if opsz { 2 } else { 4 };
     } else if op == 0x69 {
         modrm = true;
         imm = if opsz { 2 } else { 4 };
@@ -159,9 +159,11 @@ pub unsafe fn decode(bytes: *const u8, max: usize) -> Option<Insn> {
         modrm = true;
         imm = if opsz { 2 } else { 4 };
     } else if op == 0xC8 {
-        imm = 2;
-    } else if op == 0xC9 || (0xCB..=0xCF).contains(&op) {
-        // leave / retf / int3 / int / into / iret
+        imm = 3;
+    } else if op == 0xCD {
+        imm = 1;
+    } else if op == 0xC9 || op == 0xCB || op == 0xCC || op == 0xCE || op == 0xCF {
+        // leave / retf / int3 / into / iret
     } else if op == 0xCA {
         imm = 2;
     } else if (0xD0..=0xD3).contains(&op) {

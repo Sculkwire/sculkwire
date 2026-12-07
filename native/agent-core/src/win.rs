@@ -124,6 +124,11 @@ pub const VK_LSHIFT: usize = 0xA0;
 pub const VK_RSHIFT: usize = 0xA1;
 pub const VK_F9: usize = 0x78;
 
+/* Events and waits. */
+pub const WAIT_OBJECT_0: u32 = 0;
+pub const WAIT_TIMEOUT: u32 = 0x0000_0102;
+pub const INFINITE: u32 = 0xFFFF_FFFF;
+
 /* Sockets. */
 pub const AF_INET: i32 = 2;
 pub const SOCK_STREAM: i32 = 1;
@@ -212,6 +217,21 @@ pub struct SockAddrIn {
     pub zero: [u8; 8],
 }
 
+/// Winsock `FD_SET` (`FD_SETSIZE = 64`). On x64 Windows `u_int fd_count` (4 bytes) is followed by
+/// 4 bytes of alignment padding before `SOCKET fd_array[64]` (`usize`).
+#[repr(C)]
+pub struct FdSet {
+    pub fd_count: u32,
+    pub fd_array: [usize; 64],
+}
+
+/// Winsock `TIMEVAL`: `long` is 32 bits on Windows x64 (LLP64).
+#[repr(C)]
+pub struct TimeVal {
+    pub tv_sec: i32,
+    pub tv_usec: i32,
+}
+
 #[repr(C)]
 pub struct Rect {
     pub left: i32,
@@ -242,6 +262,11 @@ extern "system" {
         id: *mut Dword,
     ) -> Handle;
     pub fn CloseHandle(handle: Handle) -> Bool;
+    pub fn CreateEventW(security: *mut c_void, manual_reset: Bool, initial_state: Bool, name: *const u16) -> Handle;
+    pub fn SetEvent(event: Handle) -> Bool;
+    pub fn ResetEvent(event: Handle) -> Bool;
+    pub fn WaitForSingleObject(handle: Handle, ms: Dword) -> Dword;
+    pub fn WaitForMultipleObjects(count: Dword, handles: *const Handle, wait_all: Bool, ms: Dword) -> Dword;
     pub fn Sleep(ms: Dword);
     pub fn GetTickCount64() -> u64;
     pub fn QueryPerformanceCounter(counter: *mut i64) -> Bool;
@@ -362,6 +387,13 @@ extern "system" {
     /// stop instead of sitting in a call another thread cannot reliably interrupt.
     pub fn ioctlsocket(socket: usize, command: i32, value: *mut u32) -> i32;
     pub fn setsockopt(socket: usize, level: i32, name: i32, value: *const u8, len: i32) -> i32;
+    pub fn select(
+        nfds: i32,
+        readfds: *mut FdSet,
+        writefds: *mut FdSet,
+        exceptfds: *mut FdSet,
+        timeout: *const TimeVal,
+    ) -> i32;
 }
 
 /// `FIONBIO`, the "non-blocking" `ioctlsocket` command.
@@ -520,7 +552,10 @@ pub fn readable(address: usize, len: usize) -> bool {
         let Some(info) = memory_info(cursor) else {
             return false;
         };
-        let protect = info.protect & !PAGE_GUARD;
+        if (info.protect & PAGE_GUARD) != 0 {
+            return false;
+        }
+        let protect = info.protect & 0xFF;
         if protect != PAGE_READONLY
             && protect != PAGE_READWRITE
             && protect != PAGE_WRITECOPY
@@ -598,6 +633,92 @@ pub fn qpc_micros() -> u64 {
 pub fn sleep_ms(ms: u32) {
     // SAFETY: no arguments, no invariants.
     unsafe { Sleep(ms) }
+}
+
+/// Creates an unnamed Win32 event, or returns 0 on failure.
+pub fn create_event(manual_reset: bool, initial_state: bool) -> Handle {
+    // SAFETY: null security attributes and null name create a private anonymous event.
+    unsafe { CreateEventW(core::ptr::null_mut(), manual_reset as Bool, initial_state as Bool, core::ptr::null()) }
+}
+
+/// Signals `event` when non-zero.
+pub fn set_event(event: Handle) {
+    if event != 0 {
+        // SAFETY: `event` is a valid event handle created by this process.
+        unsafe {
+            SetEvent(event);
+        }
+    }
+}
+
+/// Resets `event` to nonsignaled when non-zero.
+pub fn reset_event(event: Handle) {
+    if event != 0 {
+        // SAFETY: `event` is a valid event handle created by this process.
+        unsafe {
+            ResetEvent(event);
+        }
+    }
+}
+
+/// Waits up to `ms` milliseconds for `event`; returns true when signaled (`WAIT_OBJECT_0`).
+pub fn wait_event(event: Handle, ms: u32) -> bool {
+    if event == 0 {
+        return false;
+    }
+    // SAFETY: `event` is a valid waitable handle.
+    unsafe { WaitForSingleObject(event, ms) == WAIT_OBJECT_0 }
+}
+
+/// Waits up to `ms` milliseconds for any handle in `handles` to become signaled.
+/// Returns `Some(index)` on wakeup, or `None` on timeout/error.
+pub fn wait_any_event(handles: &[Handle], ms: u32) -> Option<usize> {
+    if handles.is_empty() || handles.len() > 64 {
+        return None;
+    }
+    // SAFETY: `handles` points to `handles.len()` valid waitable handles.
+    let result = unsafe { WaitForMultipleObjects(handles.len() as Dword, handles.as_ptr(), 0, ms) };
+    if result >= WAIT_OBJECT_0 && (result - WAIT_OBJECT_0) < handles.len() as u32 {
+        Some((result - WAIT_OBJECT_0) as usize)
+    } else {
+        None
+    }
+}
+
+/// Closes a Win32 handle when valid and non-zero.
+pub fn close_handle(handle: Handle) {
+    if handle != 0 && handle != INVALID_HANDLE_VALUE {
+        // SAFETY: the caller owns `handle` and closes it once.
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+}
+
+/// Waits up to `timeout_ms` for `socket` to become readable (`select`).
+/// Returns `> 0` when readable, `0` on timeout, `< 0` on error.
+pub fn select_read(socket: usize, timeout_ms: u32) -> i32 {
+    let mut fds = FdSet { fd_count: 1, fd_array: [0; 64] };
+    fds.fd_array[0] = socket;
+    let tv = TimeVal {
+        tv_sec: (timeout_ms / 1000) as i32,
+        tv_usec: ((timeout_ms % 1000) * 1000) as i32,
+    };
+    // SAFETY: valid `FdSet` and `TimeVal` pointers for the duration of the call.
+    unsafe { select(0, &mut fds, core::ptr::null_mut(), core::ptr::null_mut(), &tv) }
+}
+
+/// Waits up to `timeout_ms` for `socket` to become writable (`select`).
+/// Returns `> 0` when writable, `0` on timeout, `< 0` on error.
+pub fn select_write(socket: usize, timeout_ms: u32) -> i32 {
+    let mut fds = FdSet { fd_count: 1, fd_array: [0; 64] };
+    fds.fd_array[0] = socket;
+    let tv = TimeVal {
+        tv_sec: (timeout_ms / 1000) as i32,
+        tv_usec: ((timeout_ms % 1000) * 1000) as i32,
+    };
+    // SAFETY: valid `FdSet` and `TimeVal` pointers for the duration of the call.
+    unsafe { select(0, core::ptr::null_mut(), &mut fds, core::ptr::null_mut(), &tv) }
 }
 
 /// Drops one loader reference of `module`. The caller must hold more than one, so the image stays mapped.

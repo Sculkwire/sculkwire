@@ -653,27 +653,31 @@ pub(crate) fn h_scroll(_core: &'static Core, params: &Value) -> Result<Value, Rp
 /// The child is chosen by class name first (`DesktopChildSiteBridge` for a WinAppSDK island,
 /// `Chrome_WidgetWin_*` for CEF/WebView2, the browser's own hosts), then by the largest client area: a
 /// screen-sized child *is* the render host whatever its class is called.
-fn host_window(window: usize) -> Option<usize> {
-    HOST.store(0, Ordering::Release);
-    HOST_SCORE.store(-1, Ordering::Release);
-    HOST_AREA.store(0, Ordering::Release);
-    // SAFETY: the callback has `EnumWindowsProc`'s signature and only reads window state.
-    unsafe {
-        EnumChildWindows(window as win::Hwnd, collect_host, 0);
-    }
-    let found = HOST.load(Ordering::Acquire);
-    (found != 0).then_some(found)
+struct HostSearch {
+    host: usize,
+    score: i64,
+    area: i64,
 }
 
-static HOST: AtomicUsize = AtomicUsize::new(0);
-static HOST_SCORE: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(-1);
-static HOST_AREA: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+fn host_window(window: usize) -> Option<usize> {
+    let mut state = HostSearch { host: 0, score: -1, area: 0 };
+    // SAFETY: `state` lives on this stack frame for the whole synchronous `EnumChildWindows` call.
+    unsafe {
+        EnumChildWindows(window as win::Hwnd, collect_host, &mut state as *mut HostSearch as win::Lparam);
+    }
+    (state.host != 0).then_some(state.host)
+}
 
 /// Classes a hosted view has been seen under, in the GDK client and in WinAppSDK applications.
 const HOST_CLASSES: [&str; 6] =
     ["desktopchildsitebridge", "chrome_widgetwin", "webview", "cohtml", "gameface", "contentisland"];
 
-unsafe extern "system" fn collect_host(child: win::Hwnd, _arg: win::Lparam) -> win::Bool {
+unsafe extern "system" fn collect_host(child: win::Hwnd, arg: win::Lparam) -> win::Bool {
+    if arg == 0 {
+        return 0;
+    }
+    // SAFETY: `arg` points to the caller's stack-allocated `HostSearch`.
+    let state = unsafe { &mut *(arg as *mut HostSearch) };
     let mut name = [0u16; 96];
     // SAFETY: the class-name out buffer and its length agree.
     let len = unsafe { win::GetClassNameW(child, name.as_mut_ptr(), name.len() as i32) };
@@ -692,12 +696,11 @@ unsafe extern "system" fn collect_host(child: win::Hwnd, _arg: win::Lparam) -> w
     }
     let named = HOST_CLASSES.iter().any(|known| class.contains(known));
     let score = if named { 2 } else { 1 };
-    let better = score > HOST_SCORE.load(Ordering::Relaxed)
-        || (score == HOST_SCORE.load(Ordering::Relaxed) && area > HOST_AREA.load(Ordering::Relaxed));
+    let better = score > state.score || (score == state.score && area > state.area);
     if better {
-        HOST_SCORE.store(score, Ordering::Relaxed);
-        HOST_AREA.store(area, Ordering::Relaxed);
-        HOST.store(child as usize, Ordering::Release);
+        state.score = score;
+        state.area = area;
+        state.host = child as usize;
     }
     1
 }
@@ -828,13 +831,13 @@ pub(crate) fn windows() -> Value {
     let Ok((window, _)) = window() else {
         return Value::Null;
     };
-    COLLECT.lock().clear();
-    // SAFETY: the callback has `EnumWindowsProc`'s signature and only reads window state.
+    let mut collected: Vec<(String, i32, i32)> = Vec::new();
+    // SAFETY: `collected` lives on this stack frame for the whole synchronous `EnumChildWindows` call.
     unsafe {
-        EnumChildWindows(window as win::Hwnd, collect_all, 0);
+        EnumChildWindows(window as win::Hwnd, collect_all, &mut collected as *mut Vec<(String, i32, i32)> as win::Lparam);
     }
     let mut children = Vec::new();
-    for (class, width, height) in COLLECT.lock().iter() {
+    for (class, width, height) in &collected {
         children.push(json!({ "class": class, "width": width, "height": height }));
     }
     let mut name = [0u16; 96];
@@ -856,10 +859,15 @@ pub(crate) fn windows() -> Value {
     })
 }
 
-/// The children [`windows`] lists, with their client sizes.
-static COLLECT: SpinLock<Vec<(String, i32, i32)>> = SpinLock::new(Vec::new());
-
-unsafe extern "system" fn collect_all(child: win::Hwnd, _arg: win::Lparam) -> win::Bool {
+unsafe extern "system" fn collect_all(child: win::Hwnd, arg: win::Lparam) -> win::Bool {
+    if arg == 0 {
+        return 0;
+    }
+    // SAFETY: `arg` points to the caller's stack-allocated `Vec<(String, i32, i32)>`.
+    let list = unsafe { &mut *(arg as *mut Vec<(String, i32, i32)>) };
+    if list.len() >= 8 {
+        return 1;
+    }
     let mut name = [0u16; 96];
     // SAFETY: the out buffer and its length agree.
     let len = unsafe { win::GetClassNameW(child, name.as_mut_ptr(), name.len() as i32) };
@@ -872,10 +880,7 @@ unsafe extern "system" fn collect_all(child: win::Hwnd, _arg: win::Lparam) -> wi
         return 1;
     }
     let class = win::narrow(&name[..len as usize]);
-    let mut list = COLLECT.lock();
-    if list.len() < 8 {
-        list.push((class, rect.right - rect.left, rect.bottom - rect.top));
-    }
+    list.push((class, rect.right - rect.left, rect.bottom - rect.top));
     1
 }
 

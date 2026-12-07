@@ -187,11 +187,44 @@ pub(crate) fn bytes(addr: usize, len: usize) -> Option<&'static [u8]> {
     Some(unsafe { slice::from_raw_parts(addr as *const u8, len) })
 }
 
-/// A NUL-terminated string of at most `max` bytes.
+/// A NUL-terminated string of at most `max` bytes, walking committed readable regions up to the NUL
+/// instead of requiring the whole `max` window to stay inside readable memory.
 pub(crate) fn cstr(addr: usize, max: usize) -> Option<&'static [u8]> {
-    let text = bytes(addr, max)?;
-    let len = text.iter().position(|c| *c == 0)?;
-    Some(&text[..len])
+    if addr < 0x1_0000 || max == 0 {
+        return None;
+    }
+    let mut checked = 0usize;
+    while checked < max {
+        let cursor = addr.checked_add(checked)?;
+        let info = agent_core::win::memory_info(cursor)?;
+        if (info.protect & agent_core::win::PAGE_GUARD) != 0 {
+            return None;
+        }
+        let protect = info.protect & 0xFF;
+        if protect != agent_core::win::PAGE_READONLY
+            && protect != agent_core::win::PAGE_READWRITE
+            && protect != agent_core::win::PAGE_WRITECOPY
+            && protect != agent_core::win::PAGE_EXECUTE_READ
+            && protect != agent_core::win::PAGE_EXECUTE_READWRITE
+            && protect != agent_core::win::PAGE_EXECUTE_WRITECOPY
+        {
+            return None;
+        }
+        let region_end = (info.base_address as usize).checked_add(info.region_size)?;
+        if region_end <= cursor {
+            return None;
+        }
+        let chunk_len = (region_end - cursor).min(max - checked);
+        // SAFETY: `[cursor, cursor + chunk_len)` is committed and readable.
+        let chunk = unsafe { slice::from_raw_parts(cursor as *const u8, chunk_len) };
+        if let Some(pos) = chunk.iter().position(|c| *c == 0) {
+            let total = checked + pos;
+            // SAFETY: `[addr, addr + total)` was verified readable across every region up to NUL.
+            return Some(unsafe { slice::from_raw_parts(addr as *const u8, total) });
+        }
+        checked += chunk_len;
+    }
+    None
 }
 
 /// The executable section: its address and bytes.
@@ -200,10 +233,10 @@ pub(crate) struct Code {
     pub bytes: &'static [u8],
 }
 
-/// The image's `.text`, for a scan that walks every byte.
+/// The image's `.text`, for a scan that walks every byte. Cached once inside [`Image`].
 pub(crate) fn code(image: &Image) -> Option<Code> {
-    let text = image.text()?;
-    Some(Code { va: text.va, bytes: bytes(text.va, text.len)? })
+    let (va, bytes) = image.text_bytes()?;
+    Some(Code { va, bytes })
 }
 
 /// True when `needle` occurs in `haystack`.
@@ -216,28 +249,108 @@ pub(crate) fn function_of(image: &Image, va: usize) -> Option<(usize, usize)> {
     Some((image.function_start(va)?, image.function_end(va)?))
 }
 
-/// Every 4-byte little-endian occurrence of each target in `.text`, one list per target.
+/// Result of [`scan_text_batch`]: every match found in one sequential pass over `.text`.
+pub(crate) struct TextBatch {
+    pub u32_hits: Vec<Vec<usize>>,
+    pub ref_hits: Vec<Vec<usize>>,
+    pub pattern_hits: Vec<Vec<usize>>,
+}
+
+/// Scans `.text` once for 4-byte immediates (`u32_targets`), validated RIP-relative references
+/// (`ref_targets`), and exact byte patterns (`exact_patterns`: `(bytes, max_hits)` with `bytes.len() >= 4`,
+/// at most 32 patterns).
 ///
-/// Component hashes and other immediates are found this way; callers keep only the hits they can
-/// tie to an instruction, a function or an accessor call.
-pub(crate) fn scan_u32(image: &Image, targets: &[u32]) -> Vec<Vec<usize>> {
-    let mut out: Vec<Vec<usize>> = targets.iter().map(|_| Vec::new()).collect();
+/// Combining these into a single sequential sweep turns many ~200 MB `.text` passes at attach time
+/// into one memory-bandwidth-bound pass while preserving identical match semantics.
+pub(crate) fn scan_text_batch(
+    image: &Image,
+    u32_targets: &[u32],
+    ref_targets: &[usize],
+    exact_patterns: &[(&[u8], usize)],
+) -> TextBatch {
+    let mut u32_hits: Vec<Vec<usize>> = u32_targets.iter().map(|_| Vec::new()).collect();
+    let mut ref_hits: Vec<Vec<usize>> = ref_targets.iter().map(|_| Vec::new()).collect();
+    let mut pattern_hits: Vec<Vec<usize>> = exact_patterns.iter().map(|_| Vec::new()).collect();
     let Some(code) = code(image) else {
-        return out;
+        return TextBatch { u32_hits, ref_hits, pattern_hits };
     };
+    let mut sorted_refs: Vec<(usize, usize)> =
+        ref_targets.iter().copied().enumerate().map(|(index, target)| (target, index)).collect();
+    sorted_refs.sort_unstable();
+    let (min_target, max_target) = if sorted_refs.is_empty() {
+        (usize::MAX, 0usize)
+    } else {
+        (sorted_refs[0].0, sorted_refs[sorted_refs.len() - 1].0)
+    };
+    let has_patterns = !exact_patterns.is_empty();
+    let mut prefixes = if has_patterns { alloc::vec![0u32; 0x1_0000] } else { Vec::new() };
+    if has_patterns {
+        for (index, (pattern, _)) in exact_patterns.iter().enumerate() {
+            if index < 32 && pattern.len() >= 2 {
+                let key = pattern[0] as usize | ((pattern[1] as usize) << 8);
+                prefixes[key] |= 1u32 << index;
+            }
+        }
+    }
     let haystack = code.bytes;
     let mut offset = 0usize;
     while offset + 4 <= haystack.len() {
         // SAFETY: four readable bytes remain in the section.
-        let value = unsafe { ptr::read_unaligned(haystack.as_ptr().add(offset) as *const u32) };
-        for (index, target) in targets.iter().enumerate() {
-            if value == *target {
-                out[index].push(code.va + offset);
+        let raw = unsafe { ptr::read_unaligned(haystack.as_ptr().add(offset) as *const u32) };
+        if !u32_targets.is_empty() {
+            for (index, target) in u32_targets.iter().enumerate() {
+                if raw == *target {
+                    u32_hits[index].push(code.va + offset);
+                }
+            }
+        }
+        if !sorted_refs.is_empty() {
+            let wide = raw as i32 as i64;
+            let after = (code.va + offset + 4) as i64;
+            let target = after + wide;
+            if target > 0 {
+                let target = target as usize;
+                if target >= min_target && target <= max_target {
+                    if let Ok(found) = sorted_refs.binary_search_by_key(&target, |(value, _)| *value) {
+                        let index = sorted_refs[found].1;
+                        // The displacement belongs to an instruction that starts at most 15 bytes earlier.
+                        for back in 1..=15usize {
+                            if back > offset {
+                                break;
+                            }
+                            // SAFETY: `back + 4` bytes from `offset - back` are inside the section.
+                            let Some(insn) = (unsafe { x64::decode(haystack.as_ptr().add(offset - back), back + 4) }) else {
+                                continue;
+                            };
+                            if insn.len != back + 4 || !insn.rip || insn.disp_off != back || insn.rel != 0 {
+                                continue;
+                            }
+                            if ref_hits[index].len() < 256 {
+                                ref_hits[index].push(code.va + offset - back);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if has_patterns {
+            let mut mask = prefixes[(raw & 0xFFFF) as usize];
+            while mask != 0 {
+                let index = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let (pattern, cap) = exact_patterns[index];
+                if pattern_hits[index].len() < cap
+                    && offset + pattern.len() <= haystack.len()
+                    && &haystack[offset..offset + pattern.len()] == pattern
+                {
+                    pattern_hits[index].push(code.va + offset);
+                }
             }
         }
         offset += 1;
     }
-    out
+    TextBatch { u32_hits, ref_hits, pattern_hits }
 }
 
 /// Every validated RIP-relative reference to each target, one list per target.
@@ -246,52 +359,10 @@ pub(crate) fn scan_u32(image: &Image, targets: &[u32]) -> Vec<Vec<usize>> {
 /// RIP-relative `lea`/`mov` form, which is the same rule [`Image::rip_refs`] applies one target at a
 /// time; doing every target in one pass is what keeps attach time reasonable on a 200 MB `.text`.
 pub(crate) fn scan_refs(image: &Image, targets: &[usize]) -> Vec<Vec<usize>> {
-    let mut out: Vec<Vec<usize>> = targets.iter().map(|_| Vec::new()).collect();
     if targets.is_empty() {
-        return out;
+        return Vec::new();
     }
-    let Some(code) = code(image) else {
-        return out;
-    };
-    let mut sorted: Vec<(usize, usize)> = targets.iter().copied().enumerate().map(|(index, target)| (target, index)).collect();
-    sorted.sort_unstable();
-    let haystack = code.bytes;
-    let mut offset = 0usize;
-    while offset + 4 <= haystack.len() {
-        // SAFETY: four readable bytes remain in the section.
-        let wide = unsafe { ptr::read_unaligned(haystack.as_ptr().add(offset) as *const i32) } as i64;
-        let after = (code.va + offset + 4) as i64;
-        let target = after + wide;
-        if target <= 0 {
-            offset += 1;
-            continue;
-        }
-        let target = target as usize;
-        let Ok(found) = sorted.binary_search_by_key(&target, |(value, _)| *value) else {
-            offset += 1;
-            continue;
-        };
-        let index = sorted[found].1;
-        // The displacement belongs to an instruction that starts at most 15 bytes earlier.
-        for back in 1..=15usize {
-            if back > offset {
-                break;
-            }
-            // SAFETY: `back + 4` bytes from `offset - back` are inside the section.
-            let Some(insn) = (unsafe { x64::decode(haystack.as_ptr().add(offset - back), back + 4) }) else {
-                continue;
-            };
-            if insn.len != back + 4 || !insn.rip || insn.disp_off != back || insn.rel != 0 {
-                continue;
-            }
-            if out[index].len() < 256 {
-                out[index].push(code.va + offset - back);
-            }
-            break;
-        }
-        offset += 1;
-    }
-    out
+    scan_text_batch(image, &[], targets, &[]).ref_hits
 }
 
 /// The targets of every direct `call rel32` inside `[start, end)`.
@@ -319,28 +390,6 @@ pub(crate) fn callees(start: usize, end: usize) -> Vec<usize> {
         }
     }
     out
-}
-
-/// `pattern` in `.text` exactly once, at an instruction the image's unwind table names as a function
-/// entry; `None` when it occurs zero or several times (a recipe that is not unique is refused).
-pub(crate) fn signature_function(image: &Image, pattern: &[u8]) -> Option<usize> {
-    if pattern.is_empty() {
-        return None;
-    }
-    let code = code(image)?;
-    let mut found: Option<usize> = None;
-    let mut at = 0usize;
-    while at + pattern.len() <= code.bytes.len() {
-        if &code.bytes[at..at + pattern.len()] == pattern {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(code.va + at);
-        }
-        at += 1;
-    }
-    let found = found?;
-    image.function_start(found).filter(|start| *start == found)
 }
 
 /// The targets of every `lea r8,[rip+disp32]` (`4C 8D 05`) and `lea rdx,[rip+disp32]` (`48 8D 15`)
@@ -431,9 +480,12 @@ pub(crate) fn in_image_code(address: usize) -> bool {
     }
 }
 
-/// The sites of every direct `call rel32` to `target`.
-pub(crate) fn callers(image: &Image, target: usize) -> Vec<usize> {
-    let mut out = Vec::new();
+/// The sites of every direct `call rel32` to each address in `targets`, in one `.text` pass.
+pub(crate) fn callers_multi(image: &Image, targets: &[usize]) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = targets.iter().map(|_| Vec::new()).collect();
+    if targets.is_empty() {
+        return out;
+    }
     let Some(code) = code(image) else {
         return out;
     };
@@ -443,13 +495,24 @@ pub(crate) fn callers(image: &Image, target: usize) -> Vec<usize> {
         if haystack[offset] == 0xE8 {
             // SAFETY: the four displacement bytes are inside the section.
             let rel = unsafe { ptr::read_unaligned(haystack.as_ptr().add(offset + 1) as *const i32) } as i64;
-            if (code.va + offset + 5) as i64 + rel == target as i64 {
-                out.push(code.va + offset);
+            let dest = (code.va + offset + 5) as i64 + rel;
+            if dest > 0 {
+                let dest = dest as usize;
+                for (index, target) in targets.iter().enumerate() {
+                    if dest == *target {
+                        out[index].push(code.va + offset);
+                    }
+                }
             }
         }
         offset += 1;
     }
     out
+}
+
+/// The sites of every direct `call rel32` to `target`.
+pub(crate) fn callers(image: &Image, target: usize) -> Vec<usize> {
+    callers_multi(image, &[target]).remove(0)
 }
 
 /// A MSVC `std::string` at `address`: buffer at `+0x00` (inline when the capacity is under 16, a heap
@@ -644,16 +707,10 @@ fn resource_entry(root: usize, directory: usize, id: u32) -> Option<(usize, bool
     None
 }
 
-/// The distinct functions that hold any of `sites`, in the order they first appear.
+/// The distinct functions that hold any of `sites`.
 pub(crate) fn functions_of(image: &Image, sites: &[usize]) -> Vec<usize> {
-    let mut out: Vec<usize> = Vec::new();
-    for site in sites {
-        let Some(start) = image.function_start(*site) else {
-            continue;
-        };
-        if !out.contains(&start) {
-            out.push(start);
-        }
-    }
+    let mut out: Vec<usize> = sites.iter().filter_map(|site| image.function_start(*site)).collect();
+    out.sort_unstable();
+    out.dedup();
     out
 }

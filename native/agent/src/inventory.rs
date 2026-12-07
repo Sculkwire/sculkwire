@@ -200,7 +200,6 @@ pub(crate) fn resolve(core: &'static Core) -> Vec<Anchor> {
     } else {
         agent_core::log::line("inventory: no entity-system group runner matched, the player's data stays unavailable");
     }
-    resolve_armor(core.image());
     resolve_links(core.image());
     report()
 }
@@ -216,9 +215,8 @@ static ARMOR_SLOT: AtomicUsize = AtomicUsize::new(0);
 static TOUGHNESS_SLOT: AtomicUsize = AtomicUsize::new(0);
 static ARMOR_SITE: AtomicUsize = AtomicUsize::new(0);
 
-/// Finds the two sites of [`ARMOR_PATTERN`] and reads the two slots out of them.
-fn resolve_armor(image: &Image) {
-    let sites = all_sites(image, &[pe::parse_pattern(ARMOR_PATTERN)]).remove(0);
+/// Reads the two slots out of the two [`ARMOR_PATTERN`] sites collected by [`resolve_links`].
+fn resolve_armor_sites(image: &Image, sites: &[usize]) {
     let [armor_site, toughness_site] = sites[..] else {
         return;
     };
@@ -481,8 +479,8 @@ pub(crate) fn h_attributes(_core: &'static Core, _params: &Value) -> Result<Valu
 /// `(current, max)` of the instance named `name`, the same fields `player.attributes` reports, and only
 /// when `min <= current <= max` holds. `None` when the entity has no such attribute or the map does not
 /// read as one.
-pub(crate) fn attribute_in(registry: usize, entity: u32, name: &str) -> Option<(f32, f32)> {
-    let storage = crate::workstation::storage_in(registry, anchors::component_hash("AttributesComponent"))?;
+/// Reads an attribute from a pre-resolved `AttributesComponent` storage.
+pub(crate) fn attribute_in_storage(storage: usize, entity: u32, name: &str) -> Option<(f32, f32)> {
     let element = ecs::element(storage, entity, ATTRIBUTE_STRIDE)?;
     let ids = pe::read::<usize>(element + ATTRIBUTE_IDS)?;
     let ids_end = pe::read::<usize>(element + ATTRIBUTE_IDS_END)?;
@@ -1225,13 +1223,39 @@ pub(crate) fn all_sites(image: &Image, patterns: &[Vec<Option<u8>>]) -> Vec<Vec<
     let Some(code) = pe::code(image) else {
         return found;
     };
+    let bytes = code.bytes;
+    if patterns.len() <= 32 {
+        let mut prefixes = alloc::vec![0u32; 0x1_0000];
+        let mut unindexed = 0u32;
+        for (index, pattern) in patterns.iter().enumerate() {
+            if let (Some(Some(a)), Some(Some(b))) = (pattern.first(), pattern.get(1)) {
+                prefixes[*a as usize | (*b as usize) << 8] |= 1u32 << index;
+            } else {
+                unindexed |= 1u32 << index;
+            }
+        }
+        for at in 0..bytes.len().saturating_sub(1) {
+            let mut mask = prefixes[bytes[at] as usize | (bytes[at + 1] as usize) << 8] | unindexed;
+            while mask != 0 {
+                let index = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let pattern = &patterns[index];
+                if at + pattern.len() > bytes.len() || found[index].len() >= 64 {
+                    continue;
+                }
+                if bytes[at..at + pattern.len()].iter().zip(pattern).all(|(byte, want)| want.is_none_or(|want| want == *byte)) {
+                    found[index].push(code.va + at);
+                }
+            }
+        }
+        return found;
+    }
     let mut prefixes = alloc::vec![false; 0x1_0000];
     for pattern in patterns {
         if let (Some(Some(a)), Some(Some(b))) = (pattern.first(), pattern.get(1)) {
             prefixes[*a as usize | (*b as usize) << 8] = true;
         }
     }
-    let bytes = code.bytes;
     for at in 0..bytes.len().saturating_sub(1) {
         if !prefixes[bytes[at] as usize | (bytes[at + 1] as usize) << 8] {
             continue;
@@ -1279,9 +1303,11 @@ fn resolve_links(image: &Image) {
         RECIPES_PATTERN,
         CONTAINER_PATTERN,
         DURABILITY_PATTERN,
+        ARMOR_PATTERN,
     ];
     let patterns: Vec<Vec<Option<u8>>> = texts.iter().map(|text| pe::parse_pattern(text)).collect();
     let sites = all_sites(image, &patterns);
+    resolve_armor_sites(image, &sites[8]);
     let unique = |index: usize| (sites[index].len() == 1).then(|| sites[index][0]);
     let store = |index: usize, value: Option<usize>| {
         if let Some(value) = value {

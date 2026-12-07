@@ -48,6 +48,8 @@ pub struct Image {
     base: usize,
     size: usize,
     sections: Vec<Section>,
+    text: Option<Section>,
+    text_readable: bool,
 }
 
 /// The process's main module, built once. Static storage, so `&'static Image` needs no leak.
@@ -66,7 +68,7 @@ impl Image {
 
     /// An image with no sections, for a process whose headers cannot be read.
     pub fn empty() -> Image {
-        Image { base: 0, size: 0, sections: Vec::new() }
+        Image { base: 0, size: 0, sections: Vec::new(), text: None, text_readable: false }
     }
 
     /// Builds the image of the module loaded at `base`, or `None` when it is not a PE32+ image.
@@ -98,7 +100,9 @@ impl Image {
                 });
             }
         }
-        Some(Image { base, size, sections })
+        let text = sections.iter().copied().find(|s| s.name().starts_with(".text"));
+        let text_readable = text.is_some_and(|t| t.len > 0 && Image::range_readable(t.va, t.len));
+        Some(Image { base, size, sections, text, text_readable })
     }
 
     /// `OptionalHeader.SizeOfImage` of the module at `base`, or 0 when it is not a PE image.
@@ -138,7 +142,15 @@ impl Image {
 
     /// The `.text` section (the executable code).
     pub fn text(&self) -> Option<Section> {
-        self.sections.iter().copied().find(|s| s.name().starts_with(".text"))
+        self.text
+    }
+
+    /// The immutable `.text` section `(va, bytes)`, verified readable once when the image was built.
+    pub fn text_bytes(&self) -> Option<(usize, &'static [u8])> {
+        let text = self.text.filter(|_| self.text_readable)?;
+        // SAFETY: readability of `[text.va, text.va + text.len)` was verified once at `Image::at`,
+        // and the executable image stays mapped for the lifetime of the process.
+        Some((text.va, unsafe { core::slice::from_raw_parts(text.va as *const u8, text.len) }))
     }
 
     /// A data directory's RVA and size, for callers that walk the image themselves (the lock's

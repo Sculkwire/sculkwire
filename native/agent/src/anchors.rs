@@ -260,6 +260,11 @@ pub(crate) fn component_hash(name: &str) -> u32 {
     hash
 }
 
+/// `mov rdi|rax|rcx, [rcx + 0xe8]`: the simulation timer load inside `pause_setter`.
+const PAUSE_MOV_RDI: &[u8] = &[0x48, 0x8B, 0xB9, 0xE8, 0x00, 0x00, 0x00];
+const PAUSE_MOV_RAX: &[u8] = &[0x48, 0x8B, 0x81, 0xE8, 0x00, 0x00, 0x00];
+const PAUSE_MOV_RCX: &[u8] = &[0x48, 0x8B, 0x89, 0xE8, 0x00, 0x00, 0x00];
+
 /// The image-wide resolution pass. Logs each recipe's outcome and leaves unresolved anchors at 0.
 pub(crate) fn resolve(image: &Image) -> Vec<Anchor> {
     let log = |text: alloc::string::String| agent_core::log::line(&text);
@@ -272,10 +277,33 @@ pub(crate) fn resolve(image: &Image) -> Vec<Anchor> {
     set(&FRAME, frame);
     log(alloc::format!("resolve frame: {}", describe(image, FRAME.load(Ordering::Acquire))));
 
-    /* ---- component hashes: one pass for every hash the engine uses ---- */
+    /* ---- single batched `.text` sweep: component hashes, string references and exact byte patterns ---- */
     let names = ["LocalPlayerComponent", "StateVectorComponent", "LocalMoveVelocityComponent", "ActorRotationComponent", "OnGroundFlagComponent"];
     let hashes = names.map(component_hash);
-    let hits = pe::scan_u32(image, &hashes);
+    let strings = [
+        b"Starting local server".as_slice(),
+        b"onStartLocalServer".as_slice(),
+        b"commands.generic.unknown".as_slice(),
+        b"gfx_viewdistance".as_slice(),
+        b"audio_sound".as_slice(),
+        b"game_thirdperson".as_slice(),
+        b"Minecraft update".as_slice(),
+        b"Failed to Create TaskQueue for GameInput callbacks".as_slice(),
+    ];
+    let addresses: Vec<Option<usize>> = strings.iter().map(|text| image.find_string(text)).collect();
+    let targets: Vec<usize> = addresses.iter().flatten().copied().collect();
+    let exact_patterns: &[(&[u8], usize)] = &[
+        (REQUEST_CTOR, 2),
+        (ORIGIN_FROM_DATA, 2),
+        (GAME_TYPE_NAME, 2),
+        (PAUSE_MOV_RDI, usize::MAX),
+        (PAUSE_MOV_RAX, usize::MAX),
+        (PAUSE_MOV_RCX, usize::MAX),
+        (crate::options::REGISTRY_STORE, 2),
+    ];
+    let batch = pe::scan_text_batch(image, &hashes, &targets, exact_patterns);
+    let hits = &batch.u32_hits;
+    let refs = &batch.ref_hits;
     let functions: Vec<Vec<usize>> = hits.iter().map(|sites| pe::functions_of(image, sites)).collect();
 
     /* ---- the local player system: the smallest function holding all three hashes ---- */
@@ -307,20 +335,7 @@ pub(crate) fn resolve(image: &Image) -> Vec<Anchor> {
     set(&GETTER, getter);
     log(alloc::format!("resolve component.getter: {}", describe(image, GETTER.load(Ordering::Acquire))));
 
-    /* ---- string anchors, all in one reference pass ---- */
-    let strings = [
-        b"Starting local server".as_slice(),
-        b"onStartLocalServer".as_slice(),
-        b"commands.generic.unknown".as_slice(),
-        b"gfx_viewdistance".as_slice(),
-        b"audio_sound".as_slice(),
-        b"game_thirdperson".as_slice(),
-        b"Minecraft update".as_slice(),
-        b"Failed to Create TaskQueue for GameInput callbacks".as_slice(),
-    ];
-    let addresses: Vec<Option<usize>> = strings.iter().map(|text| image.find_string(text)).collect();
-    let targets: Vec<usize> = addresses.iter().flatten().copied().collect();
-    let refs = pe::scan_refs(image, &targets);
+    /* ---- string anchors, from the batched reference pass ---- */
     let referenced = |index: usize| -> Option<Vec<usize>> {
         let address = addresses.get(index).copied().flatten()?;
         let position = targets.iter().position(|target| *target == address)?;
@@ -389,11 +404,11 @@ pub(crate) fn resolve(image: &Image) -> Vec<Anchor> {
     set(&COMMAND_EXECUTE, execute);
     log(alloc::format!("resolve command.execute: {}", describe(image, COMMAND_EXECUTE.load(Ordering::Acquire))));
 
-    /* ---- the request constructor and the origin builder: masked signatures, each at a function
-       entry exactly once ---- */
-    let request = pe::signature_function(image, REQUEST_CTOR);
+    /* ---- the request constructor and the origin builder: exact signatures, each at a function
+       entry exactly once (from the batched pass) ---- */
+    let request = unique_signature_function(image, &batch.pattern_hits[0]);
     set(&COMMAND_REQUEST, request);
-    let origin = pe::signature_function(image, ORIGIN_FROM_DATA);
+    let origin = unique_signature_function(image, &batch.pattern_hits[1]);
     set(&COMMAND_ORIGIN, origin);
     log(alloc::format!(
         "resolve command.request: {}, command.origin: {}",
@@ -440,7 +455,10 @@ pub(crate) fn resolve(image: &Image) -> Vec<Anchor> {
 
     /* ---- the pause switch: a small function that loads the simulation timer from [this+0xe8],
        stores a float to [timer+0x3c], touches [this+0xf0] and calls the Level through a vtable ---- */
-    let sim_pause = pause_setter(image);
+    let sim_pause = pause_setter_from_hits(
+        image,
+        &[&batch.pattern_hits[3], &batch.pattern_hits[4], &batch.pattern_hits[5]],
+    );
     set(&SIM_PAUSE, sim_pause);
     log(alloc::format!("resolve sim.pause: {}", describe(image, SIM_PAUSE.load(Ordering::Acquire))));
 
@@ -490,13 +508,14 @@ pub(crate) fn resolve(image: &Image) -> Vec<Anchor> {
 
     /* ---- the Options vtable: the registry append resolved from its own store instruction, then the
        .rdata table that holds it as slot 0x88 (see `crate::options`) ---- */
-    let vtable = crate::options::resolve(image);
+    let store_site = (batch.pattern_hits[6].len() == 1).then(|| batch.pattern_hits[6][0]);
+    let vtable = crate::options::resolve(image, store_site);
     set(&OPTIONS_VTABLE, vtable);
     log(alloc::format!("resolve options.vtable: {}", describe(image, OPTIONS_VTABLE.load(Ordering::Acquire))));
 
     /* ---- the level's game type: `LevelData::getTagData` writes the "GameType" tag from
        `lookup(levelData, &KEY)` right before its `movabs rbx, "GameType"` (see `game_type_site`) ---- */
-    let (lookup, key) = game_type_site(image).unzip();
+    let (lookup, key) = game_type_site_from_hits(image, &batch.pattern_hits[2]).unzip();
     set(&GAME_TYPE_LOOKUP, lookup);
     set(&GAME_TYPE_KEY, key);
     log(alloc::format!(
@@ -527,22 +546,25 @@ const GAME_TYPE_NAME: &[u8] = &[0x48, 0xBB, b'G', b'a', b'm', b'e', b'T', b'y', 
 /// The three `mov qword [rbp+…], imm32` (24 bytes) between the read and the name.
 const GAME_TYPE_GAP: usize = 24;
 
+/// A pattern that occurred in `.text` exactly once, at a `.pdata` function entry.
+fn unique_signature_function(image: &Image, hits: &[usize]) -> Option<usize> {
+    if hits.len() != 1 {
+        return None;
+    }
+    let found = hits[0];
+    image.function_start(found).filter(|start| *start == found)
+}
+
 /// The lookup function and the key from the one `getTagData` site: the name must occur exactly once in
 /// code, the read must sit right before it, the lookup must be a function entry and the key must be in
 /// the image's data.
-fn game_type_site(image: &Image) -> Option<(usize, usize)> {
+fn game_type_site_from_hits(image: &Image, hits: &[usize]) -> Option<(usize, usize)> {
+    if hits.len() != 1 {
+        return None;
+    }
     let code = pe::code(image)?;
     let bytes = code.bytes;
-    let mut found: Option<usize> = None;
-    for (offset, window) in bytes.windows(GAME_TYPE_NAME.len()).enumerate() {
-        if window == GAME_TYPE_NAME {
-            if found.is_some() {
-                return None; // ambiguous: refuse rather than pick one
-            }
-            found = Some(offset);
-        }
-    }
-    let name = found?;
+    let name = hits[0].checked_sub(code.va)?;
     let read = name.checked_sub(GAME_TYPE_GAP + GAME_TYPE_READ.len())?;
     let shape = &bytes[read..read + GAME_TYPE_READ.len()];
     let masked = |index: usize| (3..7).contains(&index) || (11..15).contains(&index);
@@ -623,21 +645,16 @@ pub(crate) fn attached() -> bool {
 /// The engine's pause switch, from its code shape: the only small function that reads the
 /// simulation timer as `[this+0xe8]`, writes a float to `[timer+0x3c]`, touches `[this+0xf0]` (the
 /// auxiliary timer) and makes an indirect call (the `Level::setPaused` vtable slot).
-fn pause_setter(image: &Image) -> Option<usize> {
-    let code = pe::code(image)?;
-    let bytes = code.bytes;
+fn pause_setter_from_hits(image: &Image, groups: &[&[usize]]) -> Option<usize> {
     let mut candidates: Vec<usize> = Vec::new();
-    let mut offset = 0usize;
-    while offset + 7 <= bytes.len() {
-        // `mov rdi|rax|rcx, [rcx + 0xe8]`
-        if bytes[offset] == 0x48 && bytes[offset + 1] == 0x8B && matches!(bytes[offset + 2], 0xB9 | 0x81 | 0x89) && bytes[offset + 3..offset + 7] == [0xE8, 0x00, 0x00, 0x00] {
-            if let Some(start) = image.function_start(code.va + offset) {
+    for sites in groups {
+        for &site in *sites {
+            if let Some(start) = image.function_start(site) {
                 if !candidates.contains(&start) {
                     candidates.push(start);
                 }
             }
         }
-        offset += 1;
     }
     let mut found = None;
     for candidate in candidates {

@@ -18,14 +18,17 @@
 //! In the hook ([`grab`]): the back buffer is `GetBuffer(GetCurrentBackBufferIndex())`, the queue is the
 //! swap chain's device object when `GetDevice` answers a command queue, else the direct queue the
 //! presenting thread last submitted to (DXVK's DXGI over vkd3d-proton answers no queue;
-//! [`hook_execute`] remembers it). The copy is a transition `PRESENT -> COPY_SOURCE`, a
-//! `CopyTextureRegion` into a row-major readback buffer, the transition back, and a fence the frame
-//! thread waits on. The rows are converted to RGB on
-//! that thread; the PNG (stored deflate) is built and written on the caller's thread.
+//! [`hook_execute`] remembers it). Persistent D3D12 readback resources (readback buffer, command
+//! allocator, command list, fence, and Win32 fence event) are reused across screenshots and recreated
+//! only when the device, dimensions, or format change. The copy is a transition `PRESENT -> COPY_SOURCE`,
+//! a `CopyTextureRegion` into the row-major readback buffer, the transition back, and a fence wait via
+//! `SetEventOnCompletion` + `WaitForSingleObject`. The render thread copies raw RGBA rows into a staging
+//! buffer and hands off to the requesting socket thread for RGBA→RGB conversion and single-buffer PNG
+//! encoding.
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use agent_core::sync::SpinLock;
 use agent_core::{log, win, Anchor, Core, RpcError};
@@ -54,22 +57,93 @@ const FRAME_WAIT_MS: u64 = 3_000;
 /// How long the frame thread waits for the GPU to finish the copy.
 const COPY_WAIT_MS: u64 = 2_000;
 
+/// How long the caller waits once the frame thread has taken the request.
+const TAKEN_WAIT_MS: u64 = COPY_WAIT_MS + 2_000;
+
 /// The request between the caller and the frame thread.
 const IDLE: u32 = 0;
 const WANTED: u32 = 1;
 const TAKEN: u32 = 2;
 const DONE: u32 = 3;
 static REQUEST: AtomicU32 = AtomicU32::new(IDLE);
+/// Monotonic capture generation so a late frame completion after timeout is ignored.
+static CAPTURE_GEN: AtomicU64 = AtomicU64::new(0);
 /// What the frame thread copied for the request, or why it could not.
-static RESULT: SpinLock<Option<Result<Frame, &'static str>>> = SpinLock::new(None);
+static RESULT: SpinLock<Option<(u64, Result<RawFrame, &'static str>)>> = SpinLock::new(None);
 /// One screenshot at a time, across connections.
 static BUSY: AtomicBool = AtomicBool::new(false);
+/// Set during unload so `Present` stops touching cached D3D12 resources before they are released.
+static DETACHING: AtomicBool = AtomicBool::new(false);
+/// Auto-reset Win32 event waking `next_frame()` when `Present` finishes a copy or on detach.
+static DONE_EVENT: AtomicUsize = AtomicUsize::new(0);
 
-/// One copied frame: `height` rows of a filter byte (0) and `width` RGB pixels — the PNG scanlines.
-struct Frame {
+/// Persistent D3D12 copy resources reused across screenshots for the same `(device, width, height, format)`.
+struct Cache {
+    device: usize,
     width: u32,
     height: u32,
-    rows: Vec<u8>,
+    format: u32,
+    pitch: u32,
+    size: u64,
+    readback: usize,
+    allocator: usize,
+    list: usize,
+    fence: usize,
+    fence_value: u64,
+    event: win::Handle,
+    list_closed: bool,
+}
+
+impl Cache {
+    fn matches(&self, device: usize, width: u32, height: u32, format: u32) -> bool {
+        self.device == device && self.width == width && self.height == height && self.format == format
+    }
+
+    /// Releases every owned COM object and closes the fence event. Call only when the GPU is idle on
+    /// these resources.
+    fn release_all(self) {
+        release(self.fence);
+        release(self.list);
+        release(self.allocator);
+        release(self.readback);
+        win::close_handle(self.event);
+    }
+}
+
+static CACHE: SpinLock<Option<Cache>> = SpinLock::new(None);
+
+fn ensure_done_event() -> win::Handle {
+    let existing = DONE_EVENT.load(Ordering::Acquire);
+    if existing != 0 {
+        return existing;
+    }
+    let created = win::create_event(false, false);
+    if created == 0 {
+        return 0;
+    }
+    match DONE_EVENT.compare_exchange(0, created, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => created,
+        Err(winner) => {
+            win::close_handle(created);
+            winner
+        }
+    }
+}
+
+fn signal_done_event() {
+    let handle = DONE_EVENT.load(Ordering::Acquire);
+    if handle != 0 {
+        win::set_event(handle);
+    }
+}
+
+/// Raw 4-byte-per-pixel rows copied out of the readback buffer on the render thread.
+/// Pixel format conversion and PNG encoding happen off-thread on the requesting socket thread.
+struct RawFrame {
+    width: u32,
+    height: u32,
+    pixel: PixelFormat,
+    raw: Vec<u8>,
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -111,8 +185,11 @@ mod slot {
     // ID3D12CommandQueue
     pub const EXECUTE_COMMAND_LISTS: usize = 10;
     pub const SIGNAL: usize = 14;
+    // ID3D12CommandAllocator
+    pub const ALLOCATOR_RESET: usize = 8;
     // ID3D12GraphicsCommandList
     pub const CLOSE: usize = 9;
+    pub const LIST_RESET: usize = 10;
     pub const COPY_TEXTURE_REGION: usize = 16;
     pub const RESOURCE_BARRIER: usize = 26;
     // ID3D12CommandList
@@ -122,6 +199,7 @@ mod slot {
     pub const UNMAP: usize = 9;
     // ID3D12Fence
     pub const GET_COMPLETED_VALUE: usize = 8;
+    pub const SET_EVENT_ON_COMPLETION: usize = 9;
 }
 
 /// Entry `index` of the vtable of the COM object `this`.
@@ -178,10 +256,6 @@ impl Held {
             self.1 += 1;
         }
         object
-    }
-    /// Gives up the references without releasing them (the GPU may still use them).
-    fn leak(&mut self) {
-        self.1 = 0;
     }
 }
 
@@ -470,12 +544,14 @@ unsafe extern "system" fn hook_present1(chain: usize, interval: u32, flags: u32,
 unsafe extern "system" fn hook_execute(queue: usize, count: u32, lists: *const usize) {
     if count > 0 && !lists.is_null() {
         let list = *lists;
-        // ID3D12CommandList::GetType
-        let kind: extern "system" fn(usize) -> u32 = core::mem::transmute(method(list, slot::GET_TYPE));
-        if list != 0 && kind(list) == D3D12_COMMAND_LIST_TYPE_DIRECT {
-            QUEUE_ANY.store(queue, Ordering::Release);
-            if win::current_thread_id() == PRESENT_THREAD.load(Ordering::Acquire) {
-                QUEUE_PRESENTING.store(queue, Ordering::Release);
+        if list != 0 {
+            // ID3D12CommandList::GetType
+            let kind: extern "system" fn(usize) -> u32 = core::mem::transmute(method(list, slot::GET_TYPE));
+            if kind(list) == D3D12_COMMAND_LIST_TYPE_DIRECT {
+                QUEUE_ANY.store(queue, Ordering::Release);
+                if win::current_thread_id() == PRESENT_THREAD.load(Ordering::Acquire) {
+                    QUEUE_PRESENTING.store(queue, Ordering::Release);
+                }
             }
         }
     }
@@ -506,26 +582,121 @@ fn presenting_queue(chain: usize) -> usize {
     queue
 }
 
+/// Cancels any waiting screenshot and releases cached D3D12 resources cleanly during unload.
+pub(crate) fn detach() {
+    DETACHING.store(true, Ordering::Release);
+    CAPTURE_GEN.fetch_add(1, Ordering::AcqRel);
+    REQUEST.store(IDLE, Ordering::Release);
+    *RESULT.lock() = None;
+    signal_done_event();
+    if let Some(cache) = CACHE.lock().take() {
+        cache.release_all();
+    }
+    let deadline = win::tick_ms() + 100;
+    while BUSY.load(Ordering::Acquire) && win::tick_ms() < deadline {
+        win::sleep_ms(1);
+    }
+    if !BUSY.load(Ordering::Acquire) {
+        let handle = DONE_EVENT.swap(0, Ordering::AcqRel);
+        if handle != 0 {
+            win::close_handle(handle);
+        }
+    }
+}
+
 /// Copies this frame when a request waits for one.
 fn take(chain: usize, flags: u32) {
     PRESENT_THREAD.store(win::current_thread_id(), Ordering::Release);
-    if flags & DXGI_PRESENT_TEST != 0 {
+    if flags & DXGI_PRESENT_TEST != 0 || DETACHING.load(Ordering::Acquire) {
         return;
     }
+    let gen = CAPTURE_GEN.load(Ordering::Acquire);
     if REQUEST.compare_exchange(WANTED, TAKEN, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return;
     }
+    if CAPTURE_GEN.load(Ordering::Acquire) != gen || DETACHING.load(Ordering::Acquire) {
+        let _ = REQUEST.compare_exchange(TAKEN, IDLE, Ordering::AcqRel, Ordering::Acquire);
+        signal_done_event();
+        return;
+    }
     let result = grab(chain);
-    *RESULT.lock() = Some(result);
-    REQUEST.store(DONE, Ordering::Release);
+    if CAPTURE_GEN.load(Ordering::Acquire) == gen {
+        *RESULT.lock() = Some((gen, result));
+        if REQUEST.compare_exchange(TAKEN, DONE, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            *RESULT.lock() = None;
+        }
+        signal_done_event();
+    }
 }
 
-/// The back buffer about to be presented, as RGB scanlines.
-fn grab(chain: usize) -> Result<Frame, &'static str> {
+/// Creates a fresh set of persistent D3D12 readback resources for `(device, width, height, format)`.
+unsafe fn create_cache(device: usize, width: u32, height: u32, format: u32, pitch: u32, size: u64) -> Result<Cache, &'static str> {
+    let heap = HeapProperties { kind: D3D12_HEAP_TYPE_READBACK, cpu_page: 0, pool: 0, creation_mask: 0, visible_mask: 0 };
+    let rdesc = ResourceDesc {
+        dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        alignment: 0,
+        width: size,
+        height: 1,
+        depth: 1,
+        mips: 1,
+        format: 0,
+        sample: SampleDesc { count: 1, quality: 0 },
+        layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        flags: 0,
+    };
+    let mut readback = 0usize;
+    let f: extern "system" fn(usize, *const HeapProperties, u32, *const ResourceDesc, u32, usize, *const Guid, *mut usize) -> i32 =
+        core::mem::transmute(method(device, slot::CREATE_COMMITTED_RESOURCE));
+    if f(device, &heap, 0, &rdesc, D3D12_RESOURCE_STATE_COPY_DEST, 0, &IID_D3D12_RESOURCE, &mut readback) < 0 || readback == 0 {
+        return Err("CreateCommittedResource (readback) failed");
+    }
+    let mut allocator = 0usize;
+    let f: extern "system" fn(usize, u32, *const Guid, *mut usize) -> i32 =
+        core::mem::transmute(method(device, slot::CREATE_COMMAND_ALLOCATOR));
+    if f(device, 0, &IID_D3D12_COMMAND_ALLOCATOR, &mut allocator) < 0 || allocator == 0 {
+        release(readback);
+        return Err("CreateCommandAllocator failed");
+    }
+    let mut list = 0usize;
+    let f: extern "system" fn(usize, u32, u32, usize, usize, *const Guid, *mut usize) -> i32 =
+        core::mem::transmute(method(device, slot::CREATE_COMMAND_LIST));
+    if f(device, 0, 0, allocator, 0, &IID_D3D12_GRAPHICS_COMMAND_LIST, &mut list) < 0 || list == 0 {
+        release(allocator);
+        release(readback);
+        return Err("CreateCommandList failed");
+    }
+    let mut fence = 0usize;
+    let f: extern "system" fn(usize, u64, u32, *const Guid, *mut usize) -> i32 = core::mem::transmute(method(device, slot::CREATE_FENCE));
+    if f(device, 0, 0, &IID_D3D12_FENCE, &mut fence) < 0 || fence == 0 {
+        release(list);
+        release(allocator);
+        release(readback);
+        return Err("CreateFence failed");
+    }
+    let event = win::create_event(false, false);
+    Ok(Cache {
+        device,
+        width,
+        height,
+        format,
+        pitch,
+        size,
+        readback,
+        allocator,
+        list,
+        fence,
+        fence_value: 0,
+        event,
+        list_closed: false,
+    })
+}
+
+/// Copies the back buffer about to be presented into a raw staging buffer on the render thread.
+fn grab(chain: usize) -> Result<RawFrame, &'static str> {
     let mut held = Held::new();
     // SAFETY: `chain` is the swap chain the game presents; every call is a documented vtable entry
-    // with its documented arguments, every out pointer a local, every object released once by `held`
-    // (or deliberately leaked when the GPU did not finish with it).
+    // with its documented arguments, every out pointer a local, every per-frame object released once
+    // by `held`, and persistent copy resources managed by `CACHE` (or left alive on GPU timeout).
     unsafe {
         let chain3 = held.keep(query(chain, &IID_DXGI_SWAP_CHAIN3));
         if chain3 == 0 {
@@ -557,46 +728,36 @@ fn grab(chain: usize) -> Result<Frame, &'static str> {
 
         let pitch = (desc.width * 4).div_ceil(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
         let size = pitch as u64 * desc.height as u64;
-        let heap = HeapProperties { kind: D3D12_HEAP_TYPE_READBACK, cpu_page: 0, pool: 0, creation_mask: 0, visible_mask: 0 };
-        let rdesc = ResourceDesc {
-            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            alignment: 0,
-            width: size,
-            height: 1,
-            depth: 1,
-            mips: 1,
-            format: 0,
-            sample: SampleDesc { count: 1, quality: 0 },
-            layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            flags: 0,
-        };
-        let mut readback = 0usize;
-        let f: extern "system" fn(usize, *const HeapProperties, u32, *const ResourceDesc, u32, usize, *const Guid, *mut usize) -> i32 =
-            core::mem::transmute(method(device, slot::CREATE_COMMITTED_RESOURCE));
-        if f(device, &heap, 0, &rdesc, D3D12_RESOURCE_STATE_COPY_DEST, 0, &IID_D3D12_RESOURCE, &mut readback) < 0
-            || held.keep(readback) == 0
-        {
-            return Err("CreateCommittedResource (readback) failed");
+
+        let mut cache_guard = CACHE.lock();
+        if DETACHING.load(Ordering::Acquire) {
+            return Err("the agent is unloading");
         }
-        let mut allocator = 0usize;
-        let f: extern "system" fn(usize, u32, *const Guid, *mut usize) -> i32 =
-            core::mem::transmute(method(device, slot::CREATE_COMMAND_ALLOCATOR));
-        if f(device, 0, &IID_D3D12_COMMAND_ALLOCATOR, &mut allocator) < 0 || held.keep(allocator) == 0 {
-            return Err("CreateCommandAllocator failed");
-        }
-        let mut list = 0usize;
-        let f: extern "system" fn(usize, u32, u32, usize, usize, *const Guid, *mut usize) -> i32 =
-            core::mem::transmute(method(device, slot::CREATE_COMMAND_LIST));
-        if f(device, 0, 0, allocator, 0, &IID_D3D12_GRAPHICS_COMMAND_LIST, &mut list) < 0 || held.keep(list) == 0 {
-            return Err("CreateCommandList failed");
-        }
-        let mut fence = 0usize;
-        let f: extern "system" fn(usize, u64, u32, *const Guid, *mut usize) -> i32 = core::mem::transmute(method(device, slot::CREATE_FENCE));
-        if f(device, 0, 0, &IID_D3D12_FENCE, &mut fence) < 0 || held.keep(fence) == 0 {
-            return Err("CreateFence failed");
+        let reuse = cache_guard
+            .as_ref()
+            .is_some_and(|c| c.matches(device, desc.width, desc.height, desc.format) && c.list_closed);
+        if !reuse {
+            if let Some(old) = cache_guard.take() {
+                old.release_all();
+            }
+            *cache_guard = Some(create_cache(device, desc.width, desc.height, desc.format, pitch, size)?);
+        } else if let Some(cache) = cache_guard.as_mut() {
+            let reset_alloc: extern "system" fn(usize) -> i32 = core::mem::transmute(method(cache.allocator, slot::ALLOCATOR_RESET));
+            let reset_list: extern "system" fn(usize, usize, usize) -> i32 =
+                core::mem::transmute(method(cache.list, slot::LIST_RESET));
+            if reset_alloc(cache.allocator) < 0 || reset_list(cache.list, cache.allocator, 0) < 0 {
+                if let Some(old) = cache_guard.take() {
+                    old.release_all();
+                }
+                *cache_guard = Some(create_cache(device, desc.width, desc.height, desc.format, pitch, size)?);
+            } else {
+                cache.list_closed = false;
+            }
         }
 
-        let barrier: extern "system" fn(usize, u32, *const TransitionBarrier) = core::mem::transmute(method(list, slot::RESOURCE_BARRIER));
+        let cache = cache_guard.as_mut().ok_or("no capture resources")?;
+        let barrier: extern "system" fn(usize, u32, *const TransitionBarrier) =
+            core::mem::transmute(method(cache.list, slot::RESOURCE_BARRIER));
         let to_copy = TransitionBarrier {
             kind: 0,
             flags: 0,
@@ -605,11 +766,18 @@ fn grab(chain: usize) -> Result<Frame, &'static str> {
             before: D3D12_RESOURCE_STATE_PRESENT,
             after: D3D12_RESOURCE_STATE_COPY_SOURCE,
         };
-        barrier(list, 1, &to_copy);
+        barrier(cache.list, 1, &to_copy);
         let destination = CopyLocation {
-            resource: readback,
+            resource: cache.readback,
             kind: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            footprint: Footprint { offset: 0, format: desc.format, width: desc.width, height: desc.height, depth: 1, row_pitch: pitch },
+            footprint: Footprint {
+                offset: 0,
+                format: desc.format,
+                width: desc.width,
+                height: desc.height,
+                depth: 1,
+                row_pitch: cache.pitch,
+            },
         };
         let source = CopyLocation {
             resource: buffer,
@@ -617,56 +785,83 @@ fn grab(chain: usize) -> Result<Frame, &'static str> {
             footprint: Footprint { offset: 0, format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 },
         };
         let copy: extern "system" fn(usize, *const CopyLocation, u32, u32, u32, *const CopyLocation, usize) =
-            core::mem::transmute(method(list, slot::COPY_TEXTURE_REGION));
-        copy(list, &destination, 0, 0, 0, &source, 0);
+            core::mem::transmute(method(cache.list, slot::COPY_TEXTURE_REGION));
+        copy(cache.list, &destination, 0, 0, 0, &source, 0);
         let back = TransitionBarrier { before: D3D12_RESOURCE_STATE_COPY_SOURCE, after: D3D12_RESOURCE_STATE_PRESENT, ..to_copy };
-        barrier(list, 1, &back);
-        let close: extern "system" fn(usize) -> i32 = core::mem::transmute(method(list, slot::CLOSE));
-        if close(list) < 0 {
+        barrier(cache.list, 1, &back);
+        let close: extern "system" fn(usize) -> i32 = core::mem::transmute(method(cache.list, slot::CLOSE));
+        if close(cache.list) < 0 {
+            if let Some(old) = cache_guard.take() {
+                old.release_all();
+            }
             return Err("the copy command list did not close");
         }
-        let execute: extern "system" fn(usize, u32, *const usize) = core::mem::transmute(method(queue, slot::EXECUTE_COMMAND_LISTS));
-        execute(queue, 1, &list);
+        cache.list_closed = true;
+
+        let execute: extern "system" fn(usize, u32, *const usize) =
+            core::mem::transmute(method(queue, slot::EXECUTE_COMMAND_LISTS));
+        execute(queue, 1, &cache.list);
+        cache.fence_value = cache.fence_value.wrapping_add(1);
+        let target = cache.fence_value;
         let signal: extern "system" fn(usize, usize, u64) -> i32 = core::mem::transmute(method(queue, slot::SIGNAL));
-        if signal(queue, fence, 1) < 0 {
-            held.leak();
+        if signal(queue, cache.fence, target) < 0 {
+            // The GPU may still use the submitted command list and readback buffer: leak without releasing.
+            let _ = cache_guard.take();
             return Err("the queue refused the fence signal");
         }
-        let completed: extern "system" fn(usize) -> u64 = core::mem::transmute(method(fence, slot::GET_COMPLETED_VALUE));
-        let deadline = win::tick_ms() + COPY_WAIT_MS;
-        while completed(fence) < 1 {
-            if win::tick_ms() > deadline {
-                // The GPU may still write the readback buffer: keep every object alive.
-                held.leak();
+        let completed: extern "system" fn(usize) -> u64 = core::mem::transmute(method(cache.fence, slot::GET_COMPLETED_VALUE));
+        if completed(cache.fence) < target {
+            let mut waited_event = false;
+            if cache.event != 0 {
+                win::reset_event(cache.event);
+                let set_event: extern "system" fn(usize, u64, win::Handle) -> i32 =
+                    core::mem::transmute(method(cache.fence, slot::SET_EVENT_ON_COMPLETION));
+                if set_event(cache.fence, target, cache.event) >= 0 {
+                    waited_event = true;
+                    win::wait_event(cache.event, COPY_WAIT_MS as u32);
+                }
+            }
+            if !waited_event {
+                let deadline = win::tick_ms() + COPY_WAIT_MS;
+                while completed(cache.fence) < target {
+                    if win::tick_ms() > deadline {
+                        break;
+                    }
+                    win::sleep_ms(1);
+                }
+            }
+            if completed(cache.fence) < target {
+                // The GPU may still write the readback buffer: keep cached objects alive without releasing.
+                let _ = cache_guard.take();
                 return Err("the GPU did not finish the copy in time");
             }
-            win::sleep_ms(0);
         }
 
         let mut data: *mut u8 = core::ptr::null_mut();
-        let range = Range { begin: 0, end: size as usize };
-        let map: extern "system" fn(usize, u32, *const Range, *mut *mut u8) -> i32 = core::mem::transmute(method(readback, slot::MAP));
-        if map(readback, 0, &range, &mut data) < 0 || data.is_null() {
+        let range = Range { begin: 0, end: cache.size as usize };
+        let map: extern "system" fn(usize, u32, *const Range, *mut *mut u8) -> i32 =
+            core::mem::transmute(method(cache.readback, slot::MAP));
+        if map(cache.readback, 0, &range, &mut data) < 0 || data.is_null() {
             return Err("the readback buffer did not map");
         }
-        let width = desc.width as usize;
-        let mut rows = Vec::new();
-        let total = (width * 3 + 1) * desc.height as usize;
-        if rows.try_reserve_exact(total).is_err() {
-            let unmap: extern "system" fn(usize, u32, *const Range) = core::mem::transmute(method(readback, slot::UNMAP));
-            unmap(readback, 0, &Range { begin: 0, end: 0 });
+        let row_bytes = desc.width as usize * 4;
+        let raw_len = row_bytes * desc.height as usize;
+        let mut raw = Vec::new();
+        if raw.try_reserve_exact(raw_len).is_err() {
+            let unmap: extern "system" fn(usize, u32, *const Range) = core::mem::transmute(method(cache.readback, slot::UNMAP));
+            unmap(cache.readback, 0, &Range { begin: 0, end: 0 });
             return Err("out of memory for the frame");
         }
-        for y in 0..desc.height as usize {
-            let line = core::slice::from_raw_parts(data.add(y * pitch as usize), width * 4);
-            rows.push(0u8);
-            for pixel_bytes in line.chunks_exact(4) {
-                rows.extend_from_slice(&pixel.rgb(pixel_bytes));
+        if cache.pitch as usize == row_bytes {
+            raw.extend_from_slice(core::slice::from_raw_parts(data, raw_len));
+        } else {
+            for y in 0..desc.height as usize {
+                raw.extend_from_slice(core::slice::from_raw_parts(data.add(y * cache.pitch as usize), row_bytes));
             }
         }
-        let unmap: extern "system" fn(usize, u32, *const Range) = core::mem::transmute(method(readback, slot::UNMAP));
-        unmap(readback, 0, &Range { begin: 0, end: 0 });
-        Ok(Frame { width: desc.width, height: desc.height, rows })
+        let unmap: extern "system" fn(usize, u32, *const Range) = core::mem::transmute(method(cache.readback, slot::UNMAP));
+        unmap(cache.readback, 0, &Range { begin: 0, end: 0 });
+        Ok(RawFrame { width: desc.width, height: desc.height, pixel, raw })
     }
 }
 
@@ -709,45 +904,89 @@ pub(crate) fn request(path: &str) -> Result<(u32, u32), RpcError> {
     if PRESENT.load(Ordering::Acquire) == 0 && PRESENT1.load(Ordering::Acquire) == 0 {
         return Err(RpcError::anchor(SITE_PRESENT));
     }
+    if DETACHING.load(Ordering::Acquire) {
+        return Err(RpcError::command_failed("the agent is unloading"));
+    }
     while BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        if DETACHING.load(Ordering::Acquire) {
+            return Err(RpcError::command_failed("the agent is unloading"));
+        }
         win::sleep_ms(5);
     }
     let frame = next_frame();
     BUSY.store(false, Ordering::Release);
     let frame = frame?;
-    let png = encode(&frame);
+    let png = encode(&frame)?;
     write(path, &png)?;
     Ok((frame.width, frame.height))
 }
 
 /// Asks the frame thread for the next frame and waits for it.
-fn next_frame() -> Result<Frame, RpcError> {
+fn next_frame() -> Result<RawFrame, RpcError> {
+    let event = ensure_done_event();
+    if event != 0 {
+        win::reset_event(event);
+    }
+    let gen = CAPTURE_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     *RESULT.lock() = None;
     REQUEST.store(WANTED, Ordering::Release);
-    let deadline = win::tick_ms() + FRAME_WAIT_MS;
+    let frame_deadline = win::tick_ms() + FRAME_WAIT_MS;
+    let mut taken_deadline: Option<u64> = None;
     loop {
-        if REQUEST.load(Ordering::Acquire) == DONE {
-            break;
+        if DETACHING.load(Ordering::Acquire) {
+            return Err(RpcError::command_failed("the agent is unloading"));
         }
-        if win::tick_ms() > deadline
-            && REQUEST.compare_exchange(WANTED, IDLE, Ordering::AcqRel, Ordering::Acquire).is_ok()
-        {
-            return Err(RpcError::timeout().with_data(serde_json::json!({
-                "message": "the game presented no frame within 3 s (minimized or not rendering)"
-            })));
+        match REQUEST.load(Ordering::Acquire) {
+            DONE => {
+                let result = RESULT.lock().take();
+                REQUEST.store(IDLE, Ordering::Release);
+                return match result {
+                    Some((res_gen, Ok(frame))) if res_gen == gen => Ok(frame),
+                    Some((res_gen, Err(reason))) if res_gen == gen => {
+                        log::fmt(format_args!("capture: {reason}"));
+                        Err(RpcError::command_failed(reason))
+                    }
+                    _ => Err(RpcError::command_failed("the frame thread answered nothing")),
+                };
+            }
+            WANTED => {
+                let now = win::tick_ms();
+                if now > frame_deadline
+                    && REQUEST.compare_exchange(WANTED, IDLE, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                {
+                    CAPTURE_GEN.fetch_add(1, Ordering::AcqRel);
+                    return Err(RpcError::timeout().with_data(serde_json::json!({
+                        "message": "the game presented no frame within 3 s (minimized or not rendering)"
+                    })));
+                }
+                if event != 0 {
+                    let wait = frame_deadline.saturating_sub(now).min(50).max(1) as u32;
+                    win::wait_event(event, wait);
+                } else {
+                    win::sleep_ms(1);
+                }
+            }
+            TAKEN => {
+                let now = win::tick_ms();
+                let limit = *taken_deadline.get_or_insert_with(|| now + TAKEN_WAIT_MS);
+                if now > limit {
+                    CAPTURE_GEN.fetch_add(1, Ordering::AcqRel);
+                    let _ = REQUEST.compare_exchange(TAKEN, IDLE, Ordering::AcqRel, Ordering::Acquire);
+                    return Err(RpcError::timeout().with_data(serde_json::json!({
+                        "message": "the frame copy did not finish within its deadline"
+                    })));
+                }
+                if event != 0 {
+                    let wait = limit.saturating_sub(now).min(50).max(1) as u32;
+                    win::wait_event(event, wait);
+                } else {
+                    win::sleep_ms(1);
+                }
+            }
+            _ => {
+                return Err(RpcError::command_failed("the frame request was cancelled"));
+            }
         }
-        // A taken request always finishes: the copy has its own bound.
-        win::sleep_ms(1);
-    }
-    let result = RESULT.lock().take();
-    REQUEST.store(IDLE, Ordering::Release);
-    match result {
-        Some(Ok(frame)) => Ok(frame),
-        Some(Err(reason)) => {
-            log::fmt(format_args!("capture: {reason}"));
-            Err(RpcError::command_failed(reason))
-        }
-        None => Err(RpcError::command_failed("the frame thread answered nothing")),
     }
 }
 
@@ -781,17 +1020,15 @@ fn crc32(parts: &[&[u8]]) -> u32 {
     c ^ 0xffff_ffff
 }
 
-fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
+fn adler32_update(a: &mut u32, b: &mut u32, data: &[u8]) {
     for chunk in data.chunks(5552) {
         for byte in chunk {
-            a += *byte as u32;
-            b += a;
+            *a += *byte as u32;
+            *b += *a;
         }
-        a %= 65521;
-        b %= 65521;
+        *a %= 65521;
+        *b %= 65521;
     }
-    (b << 16) | a
 }
 
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -801,27 +1038,27 @@ fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc32(&[kind, data]).to_be_bytes());
 }
 
-/// An 8-bit RGB PNG of `frame`, its scanlines in stored (uncompressed) deflate blocks.
-fn encode(frame: &Frame) -> Vec<u8> {
-    let raw = &frame.rows;
-    let blocks = raw.len().div_ceil(65_535).max(1);
-    let mut zlib = Vec::with_capacity(raw.len() + blocks * 5 + 6);
-    zlib.extend_from_slice(&[0x78, 0x01]);
-    let mut pieces = raw.chunks(65_535).peekable();
-    if pieces.peek().is_none() {
-        zlib.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
-    }
-    while let Some(piece) = pieces.next() {
-        let last = pieces.peek().is_none();
-        let len = piece.len() as u16;
-        zlib.push(last as u8);
-        zlib.extend_from_slice(&len.to_le_bytes());
-        zlib.extend_from_slice(&(!len).to_le_bytes());
-        zlib.extend_from_slice(piece);
-    }
-    zlib.extend_from_slice(&adler32(raw).to_be_bytes());
+/// Converts raw back-buffer pixels to 8-bit RGB scanlines and encodes them as a stored-deflate PNG
+/// directly into a single pre-sized buffer on the requesting socket thread.
+fn encode(frame: &RawFrame) -> Result<Vec<u8>, RpcError> {
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    let stride = width * 3 + 1;
+    let raw_len = stride * height;
+    let blocks = raw_len.div_ceil(65_535).max(1);
+    let zlib_len = 2 + blocks * 5 + raw_len + 4;
+    // 8 (PNG sig) + 25 (IHDR) + 12 (IDAT framing) + zlib_len + 12 (IEND).
+    let total_len = 8 + 25 + 12 + zlib_len + 12;
 
-    let mut out = Vec::with_capacity(zlib.len() + 64);
+    let mut out = Vec::new();
+    if out.try_reserve_exact(total_len).is_err() {
+        return Err(RpcError::command_failed("out of memory encoding PNG"));
+    }
+    let mut scanline = Vec::new();
+    if scanline.try_reserve_exact(stride).is_err() {
+        return Err(RpcError::command_failed("out of memory encoding PNG"));
+    }
+
     out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
     let mut header = [0u8; 13];
     header[..4].copy_from_slice(&frame.width.to_be_bytes());
@@ -829,9 +1066,54 @@ fn encode(frame: &Frame) -> Vec<u8> {
     header[8] = 8; // bit depth
     header[9] = 2; // RGB
     chunk(&mut out, b"IHDR", &header);
-    chunk(&mut out, b"IDAT", &zlib);
+
+    out.extend_from_slice(&(zlib_len as u32).to_be_bytes());
+    let idat_type_pos = out.len();
+    out.extend_from_slice(b"IDAT");
+    out.extend_from_slice(&[0x78, 0x01]);
+
+    let (mut adler_a, mut adler_b) = (1u32, 0u32);
+    let mut remaining = raw_len;
+    let mut block_left = 0usize;
+    let src_row = width * 4;
+
+    if raw_len == 0 {
+        out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    } else {
+        for y in 0..height {
+            scanline.clear();
+            scanline.push(0u8);
+            let row = &frame.raw[y * src_row..(y + 1) * src_row];
+            for pixel_bytes in row.chunks_exact(4) {
+                scanline.extend_from_slice(&frame.pixel.rgb(pixel_bytes));
+            }
+            adler32_update(&mut adler_a, &mut adler_b, &scanline);
+            let mut pos = 0usize;
+            while pos < scanline.len() {
+                if block_left == 0 {
+                    let len = remaining.min(65_535);
+                    let last = (len == remaining) as u8;
+                    let len16 = len as u16;
+                    out.push(last);
+                    out.extend_from_slice(&len16.to_le_bytes());
+                    out.extend_from_slice(&(!len16).to_le_bytes());
+                    block_left = len;
+                }
+                let take = (scanline.len() - pos).min(block_left);
+                out.extend_from_slice(&scanline[pos..pos + take]);
+                pos += take;
+                block_left -= take;
+                remaining -= take;
+            }
+        }
+    }
+
+    let adler = (adler_b << 16) | adler_a;
+    out.extend_from_slice(&adler.to_be_bytes());
+    let idat_crc = crc32(&[&out[idat_type_pos..]]);
+    out.extend_from_slice(&idat_crc.to_be_bytes());
     chunk(&mut out, b"IEND", &[]);
-    out
+    Ok(out)
 }
 
 const GENERIC_WRITE: u32 = 0x4000_0000;

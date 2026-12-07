@@ -171,6 +171,10 @@ fn unload() {
         ));
         return;
     }
+    // Every worker thread of this DLL has exited and every hook is removed: close our Win32 wakeup
+    // events cleanly so hot reloads never leak kernel handles.
+    queue::cleanup();
+    crate::stream::cleanup();
     // Restoring a hook's prologue stops *new* calls, but a thread may already be inside the replacement
     // it led to — or inside a game function that replacement called, with the way back through this
     // image still on its stack. Freeing now is a crash a frame later, so wait until no other thread is

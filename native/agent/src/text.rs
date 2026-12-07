@@ -9,6 +9,7 @@
 use agent_core::win;
 
 /// The bytes of a `std::string`, plus the block a long text needs.
+#[repr(C, align(16))]
 pub(crate) struct Text {
     bytes: [u8; 32],
     block: usize,

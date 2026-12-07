@@ -221,9 +221,18 @@ fn subclass(window: usize) -> bool {
         return true;
     }
     let procedure = window_proc as *const () as isize;
+    // Pre-seed PREVIOUS_PROC before SetWindowLongPtrW so any message dispatched before
+    // SetWindowLongPtrW returns still chains to the window's original procedure.
+    // SAFETY: reading the current window procedure of a window this process owns.
+    let current = unsafe { win::GetWindowLongPtrW(window as win::Hwnd, win::GWLP_WNDPROC) };
+    if current == 0 || current == procedure {
+        return false;
+    }
+    PREVIOUS_PROC.store(current as usize, Ordering::Release);
     // SAFETY: the window belongs to this process; the previous procedure is kept for chaining.
     let previous = unsafe { win::SetWindowLongPtrW(window as win::Hwnd, win::GWLP_WNDPROC, procedure) };
     if previous == 0 {
+        PREVIOUS_PROC.store(0, Ordering::Release);
         return false;
     }
     PREVIOUS_PROC.store(previous as usize, Ordering::Release);
