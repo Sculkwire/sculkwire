@@ -1,8 +1,26 @@
 /** File helpers every feature shares: atomic writes and tolerant reads. */
 import { access, chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 let tmpCounter = 0;
+
+/**
+ * Rename `from` onto `to`, retrying transient Windows locking errors (`EPERM`, `EACCES`, `EBUSY`) that occur when
+ * concurrent atomic writers target the same destination file.
+ */
+async function renameReplacing(from: string, to: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (attempt >= 10 || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) throw err;
+      await delay(5 * (attempt + 1));
+    }
+  }
+}
 
 /**
  * Write via a sibling temp file and rename, so concurrent readers never see a partial file. `mode` sets the file's
@@ -14,7 +32,7 @@ export async function writeFileAtomic(path: string, data: string | Uint8Array, o
   try {
     await writeFile(tmp, data, options.mode === undefined ? {} : { mode: options.mode });
     if (options.mode !== undefined) await chmod(tmp, options.mode);
-    await rename(tmp, path);
+    await renameReplacing(tmp, path);
   } catch (err) {
     await rm(tmp, { force: true }).catch(() => {});
     throw err;

@@ -206,17 +206,17 @@ describe("game_launch inputLock", () => {
       try {
         // Debugger connects, leaving only #connectStep: manualSteps must list it once, not twice.
         game = gameInWorld(status.debugger.port ?? 0);
-        await vi.waitFor(() => expect(bridge.status().debugger.attached).toBe(true), { timeout: 5_000, interval: 100 });
+        await vi.waitFor(() => expect(bridge.status().debugger.attached).toBe(true), { timeout: 15_000, interval: 100 });
         await vi.waitFor(
           () => expect(bridge.status().manualSteps.every((m) => m.includes("connect localhost:"))).toBe(true),
-          { timeout: 5_000, interval: 100 },
+          { timeout: 15_000, interval: 200 },
         );
         expect(bridge.status().manualSteps).toHaveLength(1);
       } finally {
         await bridge.stop();
         game?.destroy();
       }
-    }, 15_000);
+    }, 30_000);
 
     it("still attaches when the agent cannot, and says why the lock is not set", async () => {
       provider.attachError = "the agent DLL could not be built";

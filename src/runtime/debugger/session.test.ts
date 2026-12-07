@@ -159,15 +159,24 @@ describe("DebuggerSession handshake", () => {
     session.close();
     liveClient.destroy();
 
-    // Third client opens TCP without sending handshake; listener.close() must destroy it and clear its timer.
+    // Third client opens TCP without sending handshake; listener.close() must destroy it promptly (not wait 60 s).
     const beforeSilent = timers();
     const silentClient = createConnection({ host: "127.0.0.1", port: listener.port });
     await new Promise<void>((r) => silentClient.once("connect", () => r()));
-    await new Promise((r) => setTimeout(r, 20));
-    expect(timers()).toBeGreaterThanOrEqual(beforeSilent + 1);
+    await new Promise((r) => setTimeout(r, 30));
     const closedPromise = new Promise<void>((r) => silentClient.once("close", () => r()));
     listener.close();
     await closedPromise;
     expect(timers()).toBeLessThanOrEqual(beforeSilent);
+
+    // A silent pre-handshake client on an open listener is destroyed once handshakeTimeoutMs elapses.
+    const shortListener = await listen(0, { handshakeTimeoutMs: 80 });
+    try {
+      const slowClient = createConnection({ host: "127.0.0.1", port: shortListener.port });
+      const timedOut = new Promise<void>((r) => slowClient.once("close", () => r()));
+      await timedOut;
+    } finally {
+      shortListener.close();
+    }
   });
 });
