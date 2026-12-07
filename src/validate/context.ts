@@ -6,9 +6,26 @@ import { readdir, readFile } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import type { Diagnostic, DiagnosticSource, Range } from "../core/diagnostic.ts";
 import type { PackInfo, PackKind } from "../core/project.ts";
-import { type JsonDocument, LineIndex, parseJson, rangeAtPointer } from "./jsonc.ts";
+import { type JsonDocument, LineIndex, parseJson, parseJsonValue, rangeAtPointer } from "./jsonc.ts";
 
 const SKIP_DIRS: Record<string, true> = { ".git": true, node_modules: true, ".regolith": true, __pycache__: true };
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
+
+/** Run an async mapper over `items` with at most `limit` concurrent operations, preserving order. */
+export async function mapConcurrent<T, R>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const workers = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (next < items.length) {
+        const i = next++;
+        out[i] = await fn(items[i] as T, i);
+      }
+    }),
+  );
+  return out;
+}
 
 /** A diagnostic as a check reports it: `source` defaults to the one its code names (`sourceOf`). */
 export type Finding = Omit<Diagnostic, "source"> & { source?: DiagnosticSource };
@@ -46,24 +63,35 @@ export interface Pack {
 
 export async function listPackFiles(dir: string): Promise<string[]> {
   const out: string[] = [];
-  async function walk(abs: string, rel: string): Promise<void> {
-    let entries;
-    try {
-      entries = await readdir(abs, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of entries) {
-      if (e.name === ".DS_Store") continue;
-      const r = rel ? `${rel}/${e.name}` : e.name;
-      if (e.isDirectory()) {
-        if (!SKIP_DIRS[e.name]) await walk(join(abs, e.name), r);
-      } else if (e.isFile() || e.isSymbolicLink()) {
-        out.push(r);
+  const queue: [string, string][] = [[dir, ""]];
+  let active = 0;
+  await new Promise<void>((resolveAll) => {
+    const pump = (): void => {
+      while (active < 32 && queue.length > 0) {
+        const [abs, rel] = queue.pop() as [string, string];
+        active++;
+        readdir(abs, { withFileTypes: true })
+          .then((entries) => {
+            for (const e of entries) {
+              if (e.name === ".DS_Store") continue;
+              const r = rel ? `${rel}/${e.name}` : e.name;
+              if (e.isDirectory()) {
+                if (!SKIP_DIRS[e.name]) queue.push([join(abs, e.name), r]);
+              } else if (e.isFile() || e.isSymbolicLink()) {
+                out.push(r);
+              }
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            active--;
+            if (active === 0 && queue.length === 0) resolveAll();
+            else pump();
+          });
       }
-    }
-  }
-  await walk(dir, "");
+    };
+    pump();
+  });
   return out.sort();
 }
 
@@ -98,6 +126,7 @@ export class Context {
   readonly overlay: Map<string, string>;
   private readonly texts = new Map<string, string | null>();
   private readonly docs = new Map<string, JsonDocument | null>();
+  private readonly values = new Map<string, unknown>();
   private readonly seen = new Set<string>();
   /** Note appended to diagnostics in Regolith build output, keyed by display path ("" = same as source). */
   private readonly buildNotes = new Map<string, string>();
@@ -126,7 +155,7 @@ export class Context {
       let t: string | null = null;
       try {
         const buf = await readFile(abs);
-        t = new TextDecoder("utf-8", { fatal: false }).decode(buf);
+        t = UTF8_DECODER.decode(buf);
       } catch {
         t = null;
       }
@@ -145,9 +174,15 @@ export class Context {
     return this.docs.get(abs) ?? undefined;
   }
 
-  /** Parsed value of a JSON file the game can load, else undefined. */
+  /** Parsed value of a JSON file the game can load, else undefined (lightweight when full AST is not cached). */
   async value(pack: Pack, rel: string): Promise<unknown> {
-    return (await this.json(pack, rel))?.value;
+    const abs = this.abs(pack, rel);
+    if (this.docs.has(abs)) return this.docs.get(abs)?.value;
+    if (!this.values.has(abs)) {
+      const t = await this.text(pack, rel);
+      this.values.set(abs, t === undefined ? undefined : parseJsonValue(t));
+    }
+    return this.values.get(abs);
   }
 
   /** Range of a JSON pointer in a pack file (whole-document fallback). */
@@ -209,7 +244,7 @@ export class Context {
     if (note === undefined) {
       let src: string | undefined;
       try {
-        src = await readFile(join(pack.sourceDir as string, ...rel.split("/")), "utf8");
+        src = UTF8_DECODER.decode(await readFile(join(pack.sourceDir as string, ...rel.split("/"))));
       } catch {
         src = undefined;
       }

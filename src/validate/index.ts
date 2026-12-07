@@ -4,16 +4,16 @@
  *   validateText(path, text?, opts)    one file, optionally with unsaved content, in its project context
  */
 import { existsSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
-import { dirname, join, relative, resolve } from "node:path";
+import { readdir, readFile, stat } from "node:fs/promises";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { atLeast, compareDiagnostics, type Diagnostic, type DiagnosticSummary, type Severity, summarize } from "../core/diagnostic.ts";
 import { isPlainObject } from "../core/json.ts";
 import { discoverProject, type PackInfo } from "../core/project.ts";
 import { RGL_NOT_BUILT, regolithOutput, regolithPlan } from "../core/regolith.ts";
 import type { Channel } from "../core/version.ts";
 import { classifyFile, JSON_EXT, versionTuple } from "./classify.ts";
-import { Context, type Finding, loadPack, type Pack, toDiagnostic, toPosix } from "./context.ts";
-import { type JsonDocument, type JsonProblem, parseJson } from "./jsonc.ts";
+import { Context, type Finding, listPackFiles, loadPack, mapConcurrent, type Pack, toDiagnostic, toPosix } from "./context.ts";
+import { type JsonDocument, type JsonProblem, parseJson, parseJsonValue } from "./jsonc.ts";
 import { checkLang } from "./lang.ts";
 import { checkManifests, type ManifestOptions } from "./manifest.ts";
 import { checkMcfunctions } from "./mcfunction.ts";
@@ -168,12 +168,62 @@ function jsonFinding(p: JsonProblem): Omit<Finding, "file"> {
   return d;
 }
 
+function samePath(a: string, b: string): boolean {
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+const STALE_MTIME_TOLERANCE_MS = 1000;
+
+/** Newest file mtime across source pack directories (bounded stat concurrency). */
+async function newestSourceFile(sourceDirs: readonly string[], root: string): Promise<{ file: string; mtimeMs: number } | undefined> {
+  const uniqueDirs = [...new Set(sourceDirs)];
+  const perDir = await Promise.all(uniqueDirs.map(async (dir) => ({ dir, rels: await listPackFiles(dir) })));
+  const files: string[] = [];
+  for (const { dir, rels } of perDir) {
+    for (const rel of rels) files.push(join(dir, ...rel.split("/")));
+  }
+  if (!files.length) return undefined;
+  let newest: { file: string; mtimeMs: number } | undefined;
+  await mapConcurrent(files, 32, async (abs) => {
+    try {
+      const s = await stat(abs);
+      if (!newest || s.mtimeMs > newest.mtimeMs) newest = { file: toPosix(relative(root, abs)), mtimeMs: s.mtimeMs };
+    } catch {
+      // ignore files that vanished during the scan
+    }
+  });
+  return newest;
+}
+
+/** Whether `check` can produce any diagnostic for a single focused file. */
+function focusAllows(check: CheckName, focus: string): boolean {
+  const posix = toPosix(focus).toLowerCase();
+  const base = basename(focus).toLowerCase();
+  switch (check) {
+    case "json":
+    case "schema":
+      return JSON_EXT.test(focus);
+    case "manifest":
+      return base === "manifest.json";
+    case "reference":
+      return posix.endsWith(".json") || posix.endsWith(".mcfunction");
+    case "lang":
+      return posix.endsWith(".lang") || posix.endsWith("/texts/languages.json");
+    case "mcfunction":
+      return posix.endsWith(".mcfunction") || posix.endsWith("/functions/tick.json");
+    case "typescript":
+      return /\.(?:[cm]?[jt]s)$/i.test(focus);
+  }
+}
+
 /** Sets `pack.manifest` for every pack whose manifest.json is a JSON object. */
 async function readManifests(ctx: Context): Promise<void> {
-  for (const pack of ctx.packs) {
-    const m = await ctx.value(pack, "manifest.json");
-    if (isPlainObject(m)) pack.manifest = m;
-  }
+  await Promise.all(
+    ctx.packs.map(async (pack) => {
+      const m = await ctx.value(pack, "manifest.json");
+      if (isPlainObject(m)) pack.manifest = m;
+    }),
+  );
 }
 
 const CHECK_RUNS: Record<CheckName, Check> = {
@@ -207,6 +257,7 @@ const CHECK_RUNS: Record<CheckName, Check> = {
       const ro: ReferenceOptions = {};
       if (vanilla) ro.vanilla = vanilla.names;
       if (opts.assetsOptional) ro.assetsOptional = true;
+      if (opts.focus) ro.focus = opts.focus;
       await checkReferences(ctx, packs, ro);
     },
   },
@@ -230,8 +281,7 @@ const CHECK_RUNS: Record<CheckName, Check> = {
         return;
       }
       // Type-check sources, not Regolith build output (bundled JS); built packs map back to their source dirs.
-      const sourcePacks: Pack[] = [];
-      for (const p of packs) sourcePacks.push(p.sourceDir ? await loadPack(p.info, root) : p);
+      const sourcePacks = await Promise.all(packs.map((p) => (p.sourceDir ? loadPack(p.info, root) : Promise.resolve(p))));
       const tctx = new Context(root, sourcePacks, opts.overlay);
       await readManifests(tctx);
       await checkTypeScript(tctx, sourcePacks, to);
@@ -248,18 +298,34 @@ export async function validateProject(rootArg: string, callOpts: ValidateOptions
   const opts: ValidateOptions = { ...validateDefaults, ...callOpts };
   const root = resolve(rootArg);
   const channel: Channel = opts.channel ?? "stable";
-  const checks = (opts.checks?.length ? CHECKS.filter((c) => opts.checks?.includes(c)) : [...CHECKS]) as CheckName[];
+  const focus = opts.focus ? resolve(opts.focus) : undefined;
+  const requestedChecks = (opts.checks?.length ? CHECKS.filter((c) => opts.checks?.includes(c)) : [...CHECKS]) as CheckName[];
   const unknown = unknownChecks(opts.checks ?? []);
   if (unknown.length) throw new Error(`unknown check(s): ${unknown.join(", ")} (known: ${CHECKS.join(", ")})`);
-  const samplesRoot = opts.samplesRoot ?? process.env.SCULKWIRE_SAMPLES ?? (await opts.resolveSamples?.(channel));
-  const vanilla = samplesRoot ? await loadVanilla(samplesRoot) : undefined;
-  const version = opts.gameVersion ?? vanilla?.version;
-  const gameVersion = version ? versionTuple(version.replace(/[^\d.].*$/, "")) : undefined;
+  const checks = focus ? requestedChecks.filter((c) => focusAllows(c, focus)) : requestedChecks;
+  const needsVanilla =
+    checks.includes("manifest") ||
+    checks.includes("schema") ||
+    checks.includes("reference") ||
+    (checks.includes("mcfunction") && !opts.commands);
 
-  const layout = await discoverProject(root);
+  // Start independent project discovery and knowledge/schema resolvers concurrently.
+  const layoutPromise = discoverProject(root);
+  const vanillaPromise: Promise<{ samplesRoot: string | undefined; vanilla: VanillaData | undefined }> = needsVanilla
+    ? Promise.resolve(opts.samplesRoot ?? process.env.SCULKWIRE_SAMPLES)
+        .then((s) => s ?? opts.resolveSamples?.(channel))
+        .then(async (s) => ({ samplesRoot: s, vanilla: s ? await loadVanilla(s) : undefined }))
+    : Promise.resolve({ samplesRoot: undefined, vanilla: undefined });
+  const rockidePromise: Promise<RockideSource | undefined> = checks.includes("schema")
+    ? opts.rockideSchemasDir
+      ? Promise.resolve({ root: resolve(opts.rockideSchemasDir) })
+      : Promise.resolve(opts.resolveRockide?.())
+    : Promise.resolve(undefined);
+
+  const layout = await layoutPromise;
   let regolith: ValidationResult["regolith"];
   let notBuilt: { severity: Severity; message: string } | undefined;
-  const packs: Pack[] = [];
+  let stalePromise: Promise<{ file: string; mtimeMs: number; builtAt: Date } | undefined> | undefined;
   const builtSources = new Map<string, string>();
   if (layout.regolith) {
     const plan = await regolithPlan(root, opts.regolithProfile);
@@ -268,6 +334,13 @@ export async function validateProject(rootArg: string, callOpts: ValidateOptions
       const output = await regolithOutput(root);
       if (output) {
         for (const o of output.outputs) builtSources.set(resolve(o.source), o.built);
+        if (output.builtAt) {
+          const builtAt = output.builtAt;
+          const dirs = output.outputs.map((o) => o.source);
+          stalePromise = newestSourceFile(dirs, root).then((newest) =>
+            newest && newest.mtimeMs - builtAt.getTime() > STALE_MTIME_TOLERANCE_MS ? { ...newest, builtAt } : undefined,
+          );
+        }
         const when = output.builtAt ? ` from ${output.builtAt.toISOString()}` : "";
         regolith = {
           profile: plan.profile,
@@ -298,38 +371,64 @@ export async function validateProject(rootArg: string, callOpts: ValidateOptions
       regolith = { profile: plan.profile, built: false, message };
     }
   }
-  for (const info of layout.packs) {
-    const built = builtSources.get(resolve(info.dir));
-    packs.push(built ? await loadPack(info, root, { dir: built, displayDir: info.relDir, sourceDir: info.dir }) : await loadPack(info, root));
-  }
+  const [packs, staleBuild] = await Promise.all([
+    Promise.all(
+      layout.packs.map((info) => {
+        const built = builtSources.get(resolve(info.dir));
+        return built ? loadPack(info, root, { dir: built, displayDir: info.relDir, sourceDir: info.dir }) : loadPack(info, root);
+      }),
+    ),
+    stalePromise ?? Promise.resolve(undefined),
+  ]);
   const ctx = new Context(root, packs, opts.overlay);
   if (notBuilt && layout.regolith) {
     ctx.push({ severity: notBuilt.severity, code: "regolith.not-built", message: notBuilt.message, file: toPosix(relative(root, layout.regolith.configPath)) });
   }
-  await readManifests(ctx);
+  if (staleBuild && layout.regolith) {
+    ctx.push({
+      severity: "warning",
+      code: "regolith.stale-build",
+      message: `rgl's last build (${staleBuild.builtAt.toISOString()}) is older than source file '${staleBuild.file}' (${new Date(staleBuild.mtimeMs).toISOString()}); validated output may be stale`,
+      file: toPosix(relative(root, layout.regolith.configPath)),
+      hint: "run `rgl run` (or keep `rgl watch` running) to rebuild before validating",
+    });
+  }
+  const needsManifests = checks.includes("manifest") || checks.includes("typescript");
+  const [, { samplesRoot, vanilla }, rockide] = await Promise.all([
+    needsManifests ? readManifests(ctx) : Promise.resolve(),
+    vanillaPromise,
+    rockidePromise,
+  ]);
+  const version = opts.gameVersion ?? vanilla?.version;
+  const gameVersion = version ? versionTuple(version.replace(/[^\d.].*$/, "")) : undefined;
 
-  const env: CheckEnv = { root, ctx, packs, channel, opts, schemaOpts: {}, schemaSources: {} };
+  const env: CheckEnv = { root, ctx, packs, channel, opts: focus ? { ...opts, focus } : opts, schemaOpts: {}, schemaSources: {} };
   if (vanilla) env.vanilla = vanilla;
   if (gameVersion) env.gameVersion = gameVersion;
   const engineDir = opts.engineSchemasDir ?? samplesRoot;
   if (engineDir) env.schemaOpts.engineSchemasDir = engineDir;
-  let rockide: RockideSource | undefined;
   if (checks.includes("schema")) {
-    rockide = opts.rockideSchemasDir ? { root: resolve(opts.rockideSchemasDir) } : await opts.resolveRockide?.();
     if (rockide?.root) env.schemaOpts.rockideSchemasDir = rockide.root;
     if (vanilla) env.calibration = await calibration(vanilla.identity, env.schemaOpts, () => vanillaFiles(vanilla.root));
   }
 
   const run = checks.map((c) => CHECK_RUNS[c]);
+  const fileChecks = run.filter((c) => c.file !== undefined);
+  const jsonTargets: { pack: Pack; rel: string }[] = [];
   let filesChecked = 0;
   for (const pack of packs) {
     for (const rel of pack.files) {
       filesChecked++;
-      if (!JSON_EXT.test(rel) || (opts.focus !== undefined && resolve(pack.dir, rel) !== opts.focus)) continue;
-      const doc = await ctx.json(pack, rel);
-      if (!doc) continue;
-      for (const check of run) await check.file?.(env, pack, rel, doc);
+      if (!JSON_EXT.test(rel) || (focus !== undefined && !samePath(resolve(pack.dir, rel), focus))) continue;
+      jsonTargets.push({ pack, rel });
     }
+  }
+  if (fileChecks.length && jsonTargets.length) {
+    await mapConcurrent(jsonTargets, 32, async ({ pack, rel }) => {
+      const doc = await ctx.json(pack, rel);
+      if (!doc) return;
+      for (const check of fileChecks) await check.file?.(env, pack, rel, doc);
+    });
   }
   for (const check of run) await check.project?.(env);
 
@@ -366,6 +465,64 @@ function packDirOf(file: string): string | undefined {
 }
 
 /**
+ * Project root for a file inside `packDir`:
+ *   1. Nearest ancestor holding a Regolith `config.json` (with a `regolith` object);
+ *   2. Otherwise `dirname(packDir)` when it looks like a paired add-on root (2-4 direct sibling packs with
+ *      at most one behavior pack and one resource pack, spanning at least two pack kinds, e.g. BP + RP);
+ *   3. Otherwise `packDir` itself, so validating one file never crawls a generic packs/projects parent.
+ */
+async function projectRootOf(packDir: string): Promise<string> {
+  for (let d = dirname(packDir); ; d = dirname(d)) {
+    const cfg = join(d, "config.json");
+    if (existsSync(cfg)) {
+      try {
+        const parsed = parseJsonValue(await readFile(cfg, "utf8"));
+        if (isPlainObject(parsed) && isPlainObject(parsed.regolith)) return d;
+      } catch {
+        // ignore unreadable config.json
+      }
+    }
+    if (dirname(d) === d) break;
+  }
+  const parent = dirname(packDir);
+  if (parent === packDir) return packDir;
+  let entries;
+  try {
+    entries = await readdir(parent, { withFileTypes: true });
+  } catch {
+    return packDir;
+  }
+  const siblingPacks: string[] = [];
+  for (const e of entries) {
+    if (!e.isDirectory() || e.name.startsWith(".")) continue;
+    const dir = join(parent, e.name);
+    if (existsSync(join(dir, "manifest.json"))) siblingPacks.push(dir);
+  }
+  if (siblingPacks.length < 2 || siblingPacks.length > 4) return packDir;
+  let bp = 0;
+  let rp = 0;
+  const kinds = new Set<string>();
+  for (const dir of siblingPacks) {
+    let kind = "unknown";
+    try {
+      const m = parseJsonValue(await readFile(join(dir, "manifest.json"), "utf8"));
+      const mods = isPlainObject(m) && Array.isArray(m.modules) ? m.modules : [];
+      const types = new Set(mods.map((x) => (isPlainObject(x) ? x.type : undefined)));
+      if (types.has("data") || types.has("script") || types.has("javascript")) kind = "behavior";
+      else if (types.has("resources")) kind = "resource";
+      else if (types.has("skin_pack")) kind = "skin";
+      else if (types.has("world_template")) kind = "world_template";
+    } catch {
+      // broken manifest still counts as a pack dir
+    }
+    if (kind === "behavior") bp++;
+    else if (kind === "resource") rp++;
+    kinds.add(kind);
+  }
+  return bp <= 1 && rp <= 1 && kinds.size >= 2 ? parent : packDir;
+}
+
+/**
  * Validate one file (unsaved `text` overrides the disk) in the context of its pack and sibling packs, and
  * return only that file's diagnostics. Diagnostic paths are relative to the returned `root`.
  */
@@ -374,17 +531,16 @@ export async function validateText(path: string, text: string | undefined, opts:
   const packDir = packDirOf(abs);
   const overlay = new Map(opts.overlay ?? []);
   if (text !== undefined) overlay.set(abs, text);
-  // The project is the pack's parent (BP + RP side by side), or the pack itself when it stands alone.
-  const parent = packDir ? dirname(packDir) : dirname(abs);
-  const root = packDir && existsSync(parent) && (await stat(parent)).isDirectory() ? parent : packDir ?? dirname(abs);
   if (!packDir) {
     // Not inside a pack: syntax only.
+    const root = dirname(abs);
     const content = text ?? (await readFile(abs, "utf8"));
     const file = toPosix(relative(root, abs));
     const diagnostics: Diagnostic[] = JSON_EXT.test(abs) ? parseJson(content).problems.map((p) => toDiagnostic({ ...jsonFinding(p), file })) : [];
     const { ok, summary } = verdict(diagnostics, opts.failOn);
     return { root, target: { channel: opts.channel ?? "stable" }, ok, packs: [], filesChecked: 1, checks: ["json"], diagnostics, summary, schemaSources: {} };
   }
+  const root = await projectRootOf(packDir);
   const r = await validateProject(root, { ...opts, overlay, regolith: "source", focus: abs });
   const file = toPosix(relative(root, abs));
   const diagnostics = r.diagnostics.filter((d) => d.file === file);

@@ -10,7 +10,7 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setFlagsFromString } from "node:v8";
 import { Ajv, type ErrorObject, type SchemaValidateFunction, type ValidateFunction } from "ajv";
@@ -27,7 +27,7 @@ import { rockideLatestVersion, rockideRoutes } from "../knowledge/rockide.ts";
 import { type FileKind, formatVersionOf, versionTuple } from "./classify.ts";
 import { expandFormatVersions, inRanges, RANGE_KEYWORD, type VersionRange } from "./formatrange.ts";
 import { discriminatedUnions, widenContradictoryTypes } from "./schemapatch.ts";
-import type { Finding } from "./context.ts";
+import { type Finding, toPosix } from "./context.ts";
 import { type JsonDocument, parsePointer, pointerJoin, rangeAtPointer } from "./jsonc.ts";
 
 export type SchemaSourceName = "engine" | "rockide";
@@ -62,6 +62,7 @@ export function engineSchemasBase(opts: SchemaOptions): string | undefined {
 
 const MAX_ERRORS_PER_FILE = 20;
 const CALIBRATION_VERSION = 6;
+const DATA_KEYS: Record<string, true> = { enum: true, const: true, default: true, examples: true, defaultSnippets: true };
 
 interface EngineRoot {
   kind: FileKind;
@@ -152,12 +153,14 @@ export function globToRegExp(pattern: string): RegExp {
     else if (c === "?") out += "[^/]";
     else if (c === "{") {
       const j = pattern.indexOf("}", i);
-      out += `(?:${pattern
-        .slice(i + 1, j)
-        .split(",")
-        .map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-        .join("|")})`;
-      i = j;
+      if (j > i) {
+        out += `(?:${pattern
+          .slice(i + 1, j)
+          .split(",")
+          .map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+          .join("|")})`;
+        i = j;
+      } else out += "\\{";
     } else out += c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
   return new RegExp(`^${out}$`);
@@ -212,7 +215,7 @@ async function engineChoice(kind: FileKind, value: unknown, opts: SchemaOptions)
   if (!engineBase || !fv) return undefined;
   const c = pickEngineCandidate((await engineIndex(engineBase)).get(kind) ?? [], fv);
   if (!c || !subtreeExists(value, c.root.pointer)) return undefined;
-  const rel2 = c.file.slice(engineBase.length + 1).split("\\").join("/");
+  const rel2 = toPosix(relative(engineBase, c.file));
   return { source: "engine", file: c.file, pointer: c.root.pointer, version: c.versionText, label: `engine ${rel2}` };
 }
 
@@ -221,7 +224,7 @@ async function rockideChoice(packKind: PackKind, rel: string, opts: SchemaOption
   if (!dir) return undefined;
   const r = matchRule(await loadRockideRules(dir), packKind, rel);
   if (!r) return undefined;
-  return { source: "rockide", file: r.file, pointer: "", label: `rockide ${r.file.slice(dir.length + 1).split("\\").join("/")}` };
+  return { source: "rockide", file: r.file, pointer: "", label: `rockide ${toPosix(relative(dir, r.file))}` };
 }
 
 function subtreeExists(value: unknown, pointer: string): boolean {
@@ -275,7 +278,7 @@ async function resolveRefFile(ref: string, fromFile: string, sourceRoot: string 
 /** Rewrite every external `$ref` to an absolute file URL (and drop `$id`/`$schema` noise from subschemas). */
 async function absolutizeRefs(node: unknown, fromFile: string, sourceRoot: string | undefined): Promise<void> {
   if (Array.isArray(node)) {
-    for (const v of node) await absolutizeRefs(v, fromFile, sourceRoot);
+    for (const v of node) if (v && typeof v === "object") await absolutizeRefs(v, fromFile, sourceRoot);
     return;
   }
   if (!node || typeof node !== "object") return;
@@ -294,37 +297,60 @@ async function absolutizeRefs(node: unknown, fromFile: string, sourceRoot: strin
     }
   }
   for (const [k, v] of Object.entries(o)) {
-    if (k === "enum" || k === "const" || k === "default" || k === "examples" || k === "defaultSnippets") continue;
+    if (DATA_KEYS[k] || !v || typeof v !== "object") continue;
     await absolutizeRefs(v, fromFile, sourceRoot);
   }
 }
 
+async function resolveRefUri(ref: string, baseUri: string, sourceRoot: string | undefined): Promise<string | undefined> {
+  const baseDoc = baseUri.split("#")[0] as string;
+  if (ref.startsWith("#")) return `${baseDoc}${ref}`;
+  if (ref.startsWith("file:")) return ref;
+  const hash = ref.indexOf("#");
+  const filePart = hash >= 0 ? ref.slice(0, hash) : ref;
+  const frag = hash >= 0 ? ref.slice(hash) : "";
+  if (/^https?:/.test(filePart) || !baseDoc.startsWith("file:")) return undefined;
+  const target = await resolveRefFile(filePart, fileURLToPath(baseDoc), sourceRoot);
+  return target ? `${pathToFileURL(target).href}${frag}` : undefined;
+}
+
 /** VS Code merges a `$ref` target into its node, so `additionalProperties: false` beside a `$ref` admits the
  * target's properties. Rockide relies on it. */
-async function vscodeMerge(node: unknown): Promise<void> {
+async function vscodeMerge(
+  node: unknown,
+  fromUri: string,
+  sourceRoot: string | undefined,
+  current?: { uri: string; schema: JsonObject },
+): Promise<void> {
   if (Array.isArray(node)) {
-    for (const v of node) await vscodeMerge(v);
+    for (const v of node) if (v && typeof v === "object") await vscodeMerge(v, fromUri, sourceRoot, current);
     return;
   }
   if (!node || typeof node !== "object") return;
   const o = node as JsonObject;
   if (typeof o.$ref === "string" && (o.additionalProperties === false || o.unevaluatedProperties === false)) {
-    const { props, patterns } = await declared(o.$ref, 0, new Set());
-    const own = (o.properties ??= {}) as JsonObject;
-    for (const p of props) if (!(p in own)) own[p] = true;
-    if (patterns.size) {
-      const pp = (o.patternProperties ??= {}) as JsonObject;
-      for (const p of patterns) if (!(p in pp)) pp[p] = true;
+    const absRef = await resolveRefUri(o.$ref, fromUri, sourceRoot);
+    if (absRef) {
+      const { props, patterns } = await declared(absRef, sourceRoot, 0, new Set(), current);
+      const own = (o.properties ??= {}) as JsonObject;
+      for (const p of props) if (!(p in own)) own[p] = true;
+      if (patterns.size) {
+        const pp = (o.patternProperties ??= {}) as JsonObject;
+        for (const p of patterns) if (!(p in pp)) pp[p] = true;
+      }
     }
   }
-  for (const v of Object.values(o)) await vscodeMerge(v);
+  for (const [k, v] of Object.entries(o)) {
+    if (DATA_KEYS[k] || !v || typeof v !== "object") continue;
+    await vscodeMerge(v, fromUri, sourceRoot, current);
+  }
 }
 
-async function refTarget(ref: string): Promise<unknown> {
+async function refTarget(ref: string, current?: { uri: string; schema: JsonObject }): Promise<unknown> {
   const hash = ref.indexOf("#");
   const url = hash >= 0 ? ref.slice(0, hash) : ref;
   if (!url.startsWith("file:")) return undefined;
-  let node = await readSchemaJson(fileURLToPath(url)).catch(() => undefined);
+  let node: unknown = current && url === current.uri ? current.schema : await readSchemaJson(fileURLToPath(url)).catch(() => undefined);
   for (const seg of parsePointer(hash >= 0 ? decodeURIComponent(ref.slice(hash + 1)) : "")) {
     if (!node || typeof node !== "object") return undefined;
     node = (node as JsonObject)[seg];
@@ -332,7 +358,13 @@ async function refTarget(ref: string): Promise<unknown> {
   return node;
 }
 
-async function declared(ref: string, depth: number, seen: Set<string>): Promise<{ props: Set<string>; patterns: Set<string> }> {
+async function declared(
+  ref: string,
+  sourceRoot: string | undefined,
+  depth: number,
+  seen: Set<string>,
+  current?: { uri: string; schema: JsonObject },
+): Promise<{ props: Set<string>; patterns: Set<string> }> {
   const props = new Set<string>();
   const patterns = new Set<string>();
   if (depth > 12 || seen.has(ref)) return { props, patterns };
@@ -343,16 +375,18 @@ async function declared(ref: string, depth: number, seen: Set<string>): Promise<
     for (const k of Object.keys((o.properties as JsonObject) ?? {})) props.add(k);
     for (const k of Object.keys((o.patternProperties as JsonObject) ?? {})) patterns.add(k);
     if (typeof o.$ref === "string") {
-      const abs = o.$ref.startsWith("#") ? `${base.split("#")[0]}${o.$ref}` : o.$ref;
-      const r = await declared(abs, depth + 1, seen);
-      for (const p of r.props) props.add(p);
-      for (const p of r.patterns) patterns.add(p);
+      const abs = await resolveRefUri(o.$ref, base, sourceRoot);
+      if (abs) {
+        const r = await declared(abs, sourceRoot, depth + 1, seen, current);
+        for (const p of r.props) props.add(p);
+        for (const p of r.patterns) patterns.add(p);
+      }
     }
     for (const key of ["allOf", "anyOf", "oneOf"]) for (const s of (o[key] as unknown[]) ?? []) await visit(s, base);
-    await visit(o.then, base);
-    await visit(o.else, base);
+    if (o.then && typeof o.then === "object") await visit(o.then, base);
+    if (o.else && typeof o.else === "object") await visit(o.else, base);
   };
-  await visit(await refTarget(ref), ref);
+  await visit(await refTarget(ref, current), ref);
   return { props, patterns };
 }
 
@@ -372,12 +406,12 @@ function blockStateValues(schema: JsonObject): void {
 /** Every `$ref` string in a schema (data keywords skipped). */
 function* refsOf(node: unknown): Generator<string> {
   if (Array.isArray(node)) {
-    for (const v of node) yield* refsOf(v);
+    for (const v of node) if (v && typeof v === "object") yield* refsOf(v);
     return;
   }
   if (!isPlainObject(node)) return;
   if (typeof node.$ref === "string") yield node.$ref;
-  for (const [k, v] of Object.entries(node)) if (k !== "enum" && k !== "const" && k !== "default" && k !== "examples" && k !== "defaultSnippets") yield* refsOf(v);
+  for (const [k, v] of Object.entries(node)) if (!DATA_KEYS[k] && v && typeof v === "object") yield* refsOf(v);
 }
 
 /**
@@ -387,7 +421,7 @@ function* refsOf(node: unknown): Generator<string> {
  */
 function oneOfToAnyOf(node: unknown): void {
   if (Array.isArray(node)) {
-    for (const v of node) oneOfToAnyOf(v);
+    for (const v of node) if (v && typeof v === "object") oneOfToAnyOf(v);
     return;
   }
   if (!node || typeof node !== "object") return;
@@ -396,13 +430,13 @@ function oneOfToAnyOf(node: unknown): void {
     o.anyOf = o.oneOf;
     delete o.oneOf;
   }
-  for (const [k, v] of Object.entries(o)) if (k !== "enum" && k !== "const" && k !== "default" && k !== "examples") oneOfToAnyOf(v);
+  for (const [k, v] of Object.entries(o)) if (!DATA_KEYS[k] && v && typeof v === "object") oneOfToAnyOf(v);
 }
 
 /** Draft-07 tuple `items: [...]` inside 2020-12 schemas (VS Code accepts it) -> `prefixItems`. */
 function tupleItems(node: unknown): void {
   if (Array.isArray(node)) {
-    for (const v of node) tupleItems(v);
+    for (const v of node) if (v && typeof v === "object") tupleItems(v);
     return;
   }
   if (!node || typeof node !== "object") return;
@@ -415,7 +449,7 @@ function tupleItems(node: unknown): void {
       delete o.additionalItems;
     }
   }
-  for (const v of Object.values(o)) tupleItems(v);
+  for (const [k, v] of Object.entries(o)) if (!DATA_KEYS[k] && v && typeof v === "object") tupleItems(v);
 }
 
 /** Loot `match_tool` conditions take their fields directly on the condition (Mojang docs; BDS loads it);
@@ -468,6 +502,8 @@ interface SourceRuntime {
   roots: Map<string, Promise<{ schema: JsonObject; routes: VersionRoute[] }>>;
   /** Schema files added ahead of a compile, by URI. */
   preloaded: Map<string, Promise<JsonObject>>;
+  /** URIs whose full transitive `$ref` closure has already been loaded and added to Ajv. */
+  preloadedTrees: Set<string>;
 }
 
 function makeAjv(dialect: "draft-07" | "2020-12"): Ajv {
@@ -515,7 +551,7 @@ class SchemaRuntime {
     let r = this.runtimes.get(key);
     if (!r) {
       const ajv = makeAjv(dialect);
-      r = { ajv, sourceRoot, rockide, compiled: new Map(), roots: new Map(), preloaded: new Map() };
+      r = { ajv, sourceRoot, rockide, compiled: new Map(), roots: new Map(), preloaded: new Map(), preloadedTrees: new Set() };
       const rt = r;
       ajv.opts.loadSchema = (uri: string) => this.load(uri, rt);
       this.runtimes.set(key, r);
@@ -536,12 +572,13 @@ class SchemaRuntime {
       for (const s of frontier) {
         for (const ref of refsOf(s)) {
           const uri = ref.split("#")[0] as string;
-          if (uri.startsWith("file:") && !seen.has(uri)) {
+          if (uri.startsWith("file:") && !rt.preloadedTrees.has(uri) && !seen.has(uri)) {
             seen.add(uri);
             next.add(uri);
           }
         }
       }
+      if (!next.size) break;
       frontier = await Promise.all(
         [...next].map((uri) => {
           let p = rt.preloaded.get(uri);
@@ -556,6 +593,7 @@ class SchemaRuntime {
         }),
       );
     }
+    for (const uri of seen) rt.preloadedTrees.add(uri);
   }
 
   private async load(uri: string, rt: SourceRuntime): Promise<JsonObject> {
@@ -574,7 +612,7 @@ class SchemaRuntime {
       expandFormatVersions(schema, rt.sourceRoot ? await rockideLatestVersion(rt.sourceRoot) : undefined);
       if (posix.endsWith("/server/loot_table/condition.json")) flatMatchTool(schema);
       if (posix.endsWith("/vanilla/definition/identifier.json")) identifierPath(schema);
-      await vscodeMerge(schema);
+      await vscodeMerge(schema, uri, rt.sourceRoot, { uri, schema });
       tupleItems(schema);
     }
     return schema;
@@ -630,9 +668,10 @@ function versionRoutes(schema: JsonObject, ajv: Ajv): VersionRoute[] {
   const routes: VersionRoute[] = [];
   for (const [index, branch] of (Array.isArray(schema.allOf) ? schema.allOf : []).entries()) {
     const cond = isPlainObject(branch) ? branch.if : undefined;
-    if (!isPlainObject(cond) || !isPlainObject(cond.properties) || !("then" in branch)) continue;
+    if (!isPlainObject(cond) || !isPlainObject(cond.properties) || !("then" in branch) || "else" in branch) continue;
     if (Object.keys(cond.properties).join() !== "format_version" || Object.keys(cond).some((k) => k !== "properties" && k !== "required")) continue;
-    routes.push({ index, test: ajv.compile(cond) });
+    // Require `format_version` in the route probe so a document missing `format_version` does not match every version folder.
+    routes.push({ index, test: ajv.compile({ ...cond, required: ["format_version"] }) });
   }
   return routes;
 }
@@ -662,8 +701,15 @@ function short(v: unknown): string {
   return s.length > 60 ? `${s.slice(0, 57)}...` : s;
 }
 
-function under(parent: string, child: string): boolean {
-  return child === parent || child.startsWith(`${parent}/`);
+function addAncestors(set: Set<string>, path: string, includeSelf: boolean): void {
+  if (includeSelf) set.add(path);
+  let i = path.lastIndexOf("/");
+  while (i >= 0) {
+    const parent = path.slice(0, i);
+    if (set.has(parent)) break;
+    set.add(parent);
+    i = parent.lastIndexOf("/");
+  }
 }
 
 const WRAPPERS: Record<string, true> = { anyOf: true, oneOf: true, if: true, $ref: true };
@@ -672,29 +718,40 @@ const ALTERNATIVE: Record<string, true> = { type: true, enum: true, const: true 
 /** Keep the explanation: drop wrapper errors and wrong-alternative complaints, merge type alternatives. */
 export function reduceErrors(errors: readonly ErrorObject[]): ErrorObject[] {
   let es = errors.filter((e) => !(e.keyword === "if" || e.keyword === "$ref"));
-  es = es.filter(
-    (e) => !(WRAPPERS[e.keyword] && es.some((o) => o !== e && !WRAPPERS[o.keyword] && under(e.instancePath, o.instancePath))),
-  );
-  const deeper = (p: string): boolean => es.some((o) => o.instancePath.startsWith(`${p}/`) && !WRAPPERS[o.keyword]);
-  es = es.filter((e) => !(ALTERNATIVE[e.keyword] && deeper(e.instancePath)));
+  const nonWrapperUnder = new Set<string>();
+  for (const o of es) if (!WRAPPERS[o.keyword]) addAncestors(nonWrapperUnder, o.instancePath, true);
+  es = es.filter((e) => !(WRAPPERS[e.keyword] && nonWrapperUnder.has(e.instancePath)));
+
+  const nonWrapperDeeper = new Set<string>();
+  for (const o of es) if (!WRAPPERS[o.keyword]) addAncestors(nonWrapperDeeper, o.instancePath, false);
+  es = es.filter((e) => !(ALTERNATIVE[e.keyword] && nonWrapperDeeper.has(e.instancePath)));
+
   // additionalProperties / unevaluatedProperties cascades: a property flagged at one path while errors inside that
   // same property explain it (another anyOf branch checked it, or the subschema that evaluates it failed)
-  es = es.filter((e) => {
-    const prop = e.keyword === "additionalProperties" ? e.params.additionalProperty : e.keyword === "unevaluatedProperties" ? e.params.unevaluatedProperty : undefined;
-    if (prop === undefined) return true;
-    const inside = pointerJoin(e.instancePath, String(prop));
-    return !es.some((o) => o.keyword !== e.keyword && under(inside, o.instancePath));
-  });
+  if (es.some((e) => e.keyword === "additionalProperties" || e.keyword === "unevaluatedProperties")) {
+    const underNotAdd = new Set<string>();
+    const underNotUneval = new Set<string>();
+    for (const o of es) {
+      if (o.keyword !== "additionalProperties") addAncestors(underNotAdd, o.instancePath, true);
+      if (o.keyword !== "unevaluatedProperties") addAncestors(underNotUneval, o.instancePath, true);
+    }
+    es = es.filter((e) => {
+      if (e.keyword === "additionalProperties" && e.params.additionalProperty !== undefined) {
+        return !underNotAdd.has(pointerJoin(e.instancePath, String(e.params.additionalProperty)));
+      }
+      if (e.keyword === "unevaluatedProperties" && e.params.unevaluatedProperty !== undefined) {
+        return !underNotUneval.has(pointerJoin(e.instancePath, String(e.params.unevaluatedProperty)));
+      }
+      return true;
+    });
+  }
+
   // propertyNames failures that a `deprecated` error already explains
-  es = es.filter(
-    (e) =>
-      !(
-        e.keyword === "propertyNames" &&
-        es.some(
-          (o) => o.keyword === "deprecated" && o.instancePath === pointerJoin(e.instancePath, String(e.params.propertyName)),
-        )
-      ),
-  );
+  const deprecatedPaths = new Set<string>();
+  for (const o of es) if (o.keyword === "deprecated") deprecatedPaths.add(o.instancePath);
+  if (deprecatedPaths.size) {
+    es = es.filter((e) => !(e.keyword === "propertyNames" && deprecatedPaths.has(pointerJoin(e.instancePath, String(e.params.propertyName)))));
+  }
   // merge type/enum/const alternatives at the same path into one error, and `required` alternatives of one anyOf
   // (a document that names none of a discriminated union's branches) into one "needs one of"
   const out: ErrorObject[] = [];

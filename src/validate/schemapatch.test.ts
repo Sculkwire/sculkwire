@@ -84,11 +84,17 @@ put(`${S}/loot_table/condition.json`, {
     },
   },
 });
-// Spawn rule conditions: an anyOf told apart by the `type` const of each branch.
+// Spawn rule conditions: an anyOf told apart by a required `type` const on each branch, plus one where `type` is optional.
 put(`${S}/spawn_rule/_index.json`, {
   type: "object",
   properties: {
     rule: {
+      oneOf: [
+        { type: "object", required: ["type"], additionalProperties: false, properties: { type: { const: "herd" }, size: { type: "integer" } } },
+        { type: "object", required: ["type"], additionalProperties: false, properties: { type: { const: "weight" }, weight: { type: "integer" } } },
+      ],
+    },
+    optionalRule: {
       oneOf: [
         { type: "object", additionalProperties: false, properties: { type: { const: "herd" }, size: { type: "integer" } } },
         { type: "object", additionalProperties: false, properties: { type: { const: "weight" }, weight: { type: "integer" } } },
@@ -119,11 +125,18 @@ describe("discriminated oneOf branches", () => {
       ["schema.unevaluated-properties", "/minecraft:unknown_feature", 'document: unknown property "minecraft:unknown_feature"'],
     ]);
   });
-  it("tell branches apart by a shared const property", async () => {
+  it("tell branches apart by a shared required const property and reject non-objects", async () => {
     expect(await check("spawn_rules/a.json", "spawn_rule", { rule: { type: "weight", weight: 2 } })).toEqual([]);
     expect(await check("spawn_rules/a.json", "spawn_rule", { rule: { type: "weight", size: 2 } })).toEqual([
       ["schema.additional-properties", "/rule/size", 'rule: unknown property "size"'],
     ]);
+    expect(await check("spawn_rules/a.json", "spawn_rule", { rule: "weight" })).toEqual([
+      ["schema.type", "/rule", 'rule: must be object (got string "weight")'],
+    ]);
+  });
+  it("do not make an optional const property required", async () => {
+    expect(await check("spawn_rules/a.json", "spawn_rule", { optionalRule: { size: 2 } })).toEqual([]);
+    expect(await check("spawn_rules/a.json", "spawn_rule", { optionalRule: { weight: 3 } })).toEqual([]);
   });
 });
 

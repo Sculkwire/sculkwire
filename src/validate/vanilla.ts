@@ -12,7 +12,7 @@ import { cacheDir } from "../core/paths.ts";
 import type { PackKind } from "../core/project.ts";
 import { checkoutCommit, readCommandNames, readSamplesVersion, readScriptModuleVersions, readVanillaData } from "../knowledge/metadata.ts";
 import { classifyFile, type FileKind, JSON_EXT } from "./classify.ts";
-import { Context, loadPack, type Pack } from "./context.ts";
+import { Context, loadPack, mapConcurrent, type Pack } from "./context.ts";
 import { ReferenceChecker, type RefKind, type VanillaNames } from "./references.ts";
 
 const CACHE_VERSION = 1;
@@ -44,27 +44,34 @@ export interface VanillaData {
 
 /** The vanilla behavior and resource packs of a samples checkout, with one context that reads and parses their files. */
 async function loadVanillaPacks(root: string): Promise<{ ctx: Context; packs: Pack[] }> {
-  const packs: Pack[] = [];
-  for (const [sub, kind] of [
-    ["behavior_pack", "behavior"],
-    ["resource_pack", "resource"],
-  ] as [string, PackKind][]) {
-    const pack = await loadPack({ kind, dir: join(root, sub), relDir: sub }, root);
-    if (pack.files.length) packs.push(pack);
-  }
+  const loaded = await Promise.all(
+    (
+      [
+        ["behavior_pack", "behavior"],
+        ["resource_pack", "resource"],
+      ] as [string, PackKind][]
+    ).map(([sub, kind]) => loadPack({ kind, dir: join(root, sub), relDir: sub }, root)),
+  );
+  const packs = loaded.filter((p) => p.files.length > 0);
   return { ctx: new Context(root, packs), packs };
 }
 
 /** Every vanilla JSON file the game can load, classified, for schema calibration. */
 export async function vanillaFiles(root: string): Promise<{ packKind: PackKind; rel: string; kind: FileKind; value: unknown }[]> {
   const { ctx, packs } = await loadVanillaPacks(root);
-  const out: { packKind: PackKind; rel: string; kind: FileKind; value: unknown }[] = [];
+  const targets: { pack: Pack; rel: string }[] = [];
   for (const p of packs) {
     for (const rel of p.files) {
-      if (!JSON_EXT.test(rel)) continue;
-      const value = await ctx.value(p, rel);
-      if (value !== undefined) out.push({ packKind: p.kind, rel, kind: classifyFile(p.kind, rel), value });
+      if (JSON_EXT.test(rel)) targets.push({ pack: p, rel });
     }
+  }
+  const values = await mapConcurrent(targets, 32, ({ pack, rel }) => ctx.value(pack, rel));
+  const out: { packKind: PackKind; rel: string; kind: FileKind; value: unknown }[] = [];
+  for (let i = 0; i < targets.length; i++) {
+    const value = values[i];
+    if (value === undefined) continue;
+    const { pack, rel } = targets[i] as { pack: Pack; rel: string };
+    out.push({ packKind: pack.kind, rel, kind: classifyFile(pack.kind, rel), value });
   }
   return out;
 }
@@ -88,13 +95,12 @@ async function buildNames(root: string): Promise<VanillaNames> {
   const names: VanillaNames = {};
   const { ctx, packs } = await loadVanillaPacks(root);
   const collector = new Collector(ctx, packs, names);
-  await collector.init();
+  const [, data] = await Promise.all([collector.init(), readVanillaData(root)]);
   for (const [kind, defined] of collector.idx) {
     let set = names[kind];
     if (!set) names[kind] = set = new Set();
     for (const n of defined.keys()) set.add(n);
   }
-  const data = await readVanillaData(root);
   for (const [file, key] of Object.entries(VANILLADATA_KINDS)) {
     const found = data.find((d) => d.file === file);
     if (!found) continue;
@@ -102,7 +108,7 @@ async function buildNames(root: string): Promise<VanillaNames> {
     if (!set) names[key] = set = new Set();
     for (const item of found.items) if (typeof item.name === "string") set.add(item.name);
   }
-  // Second pass: collect what vanilla references (and is therefore shipped) given the full index.
+  // Second pass: collect what vanilla references (and is therefore shipped) given the full index (without re-indexing).
   await collector.run();
   return names;
 }
@@ -115,10 +121,15 @@ export function loadVanilla(root: string): Promise<VanillaData> {
 }
 
 async function loadVanillaUncached(root: string): Promise<VanillaData> {
-  const version = await readSamplesVersion(root);
-  const versionText = await readFile(join(root, "version.json"), "utf8").catch(() => "");
+  const [version, versionText, commit, scriptModules, commands] = await Promise.all([
+    readSamplesVersion(root),
+    readFile(join(root, "version.json"), "utf8").catch(() => ""),
+    checkoutCommit(root),
+    readScriptModuleVersions(root),
+    readCommandNames(root),
+  ]);
   const identity = createHash("sha1")
-    .update(`${root}\n${versionText}\n${await checkoutCommit(root)}`)
+    .update(`${root}\n${versionText}\n${commit}`)
     .digest("hex")
     .slice(0, 16);
   const cacheFile = cacheDir("validate", `vanilla-${identity}-v${CACHE_VERSION}.json`);
@@ -137,8 +148,8 @@ async function loadVanillaUncached(root: string): Promise<VanillaData> {
     root,
     identity,
     names,
-    scriptModules: await readScriptModuleVersions(root),
-    commands: await readCommandNames(root),
+    scriptModules,
+    commands,
   };
   if (version) data.version = version;
   return data;

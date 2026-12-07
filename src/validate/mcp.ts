@@ -1,22 +1,9 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { formatDiagnostic } from "../core/diagnostic.ts";
-import { channelSchema, fail, ok, summarySchema } from "../core/mcp.ts";
+import { channelSchema, diagnosticSchema, fail, ok, summarySchema } from "../core/mcp.ts";
 import { type FixOptions, fixSummary, fixVersions } from "./fixversions.ts";
 import { CHECKS, toOptions, type ValidationResult, validateProject, validateText } from "./index.ts";
-
-const position = z.object({ line: z.number().int(), column: z.number().int() });
-const diagnostic = z.object({
-  severity: z.enum(["error", "warning", "info"]),
-  code: z.string(),
-  message: z.string(),
-  source: z.string(),
-  file: z.string().optional(),
-  range: z.object({ start: position, end: position }).optional(),
-  pointer: z.string().optional(),
-  hint: z.string().optional(),
-  related: z.array(z.object({ file: z.string(), range: z.object({ start: position, end: position }).optional(), message: z.string() })).optional(),
-});
 
 const output = {
   root: z.string(),
@@ -26,7 +13,7 @@ const output = {
   filesChecked: z.number(),
   checks: z.array(z.string()),
   summary: summarySchema,
-  diagnostics: z.array(diagnostic),
+  diagnostics: z.array(diagnosticSchema),
   truncated: z.object({ total: z.number(), returned: z.number() }).optional().describe("present when max_diagnostics cut the list (errors first)"),
   schemaSources: z.record(z.string(), z.number()).describe("files validated per schema source"),
   vanilla: z.object({ root: z.string(), version: z.string().optional() }).optional(),
@@ -52,12 +39,15 @@ const output = {
 
 const common = {
   channel: channelSchema.optional().describe("target release channel (default stable)"),
+  game_version: z.string().optional().describe("exact target game version, e.g. 1.26.60"),
   fail_on: z.enum(["error", "warning"]).optional().describe("severity that makes ok=false (default error)"),
   max_diagnostics: z.number().int().positive().optional().describe("cap on returned diagnostics, errors first (default 200)"),
   samples_root: z.string().optional().describe("bedrock-samples checkout: vanilla names, script modules, commands, engine schemas"),
   typings_dir: z.string().optional().describe("node_modules dir with @minecraft/* typings for script checks"),
   engine_schemas_dir: z.string().optional().describe("engine schema dump (bedrock-samples root or <area>/<kind>/<version>/ layout)"),
   rockide_dir: z.string().optional().describe("rockide/schemas checkout to use instead of the cached copy"),
+  profile: z.string().optional().describe("Regolith profile whose filters decide auto (default: default)"),
+  assets_optional: z.boolean().optional().describe("missing texture/sound files are warnings (generated packs without binaries)"),
 };
 
 const RANK = { error: 0, warning: 1, info: 2 } as const;

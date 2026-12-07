@@ -3,11 +3,13 @@
  * sound events, entity/item/block ids, ...) must exist in the add-on or in vanilla. Every finding carries the
  * range of the referencing JSON value.
  */
+import { posix, resolve } from "node:path";
 import type { Severity } from "../core/diagnostic.ts";
 import { isPlainObject, type JsonObject } from "../core/json.ts";
-import { IMAGE_EXT, SOUND_EXT } from "./classify.ts";
-import type { Context, Pack } from "./context.ts";
+import { IMAGE_EXT, SOUND_EXT, unsubpack } from "./classify.ts";
+import { type Context, mapConcurrent, type Pack } from "./context.ts";
 import { pointerJoin } from "./jsonc.ts";
+import { parseMcfunctionLine } from "./mcfunction.ts";
 
 export type RefKind =
   | "entity"
@@ -42,8 +44,39 @@ export type VanillaNames = Partial<Record<RefKind | "biome" | "effect" | "enchan
 const BUILTIN_TEXTURES: Record<string, true> = { "atlas.terrain": true, "atlas.items": true, "textures/misc/missing_texture": true };
 const LOOT_PATH = /^loot_tables\/.+\.json$/;
 const TRADE_PATH = /^trading\/.+\.json$/;
-const FUNCTION_CMD = /^\s*\/?function\s+([^\s#]+)/;
-const RUN_FUNCTION = /\brun\s+function\s+([^\s#]+)/g;
+const TEXTURE_SET_EXT = /\.texture_set\.json$/i;
+const TEXTURE_SET_FIELDS = [
+  "color",
+  "metalness_emissive_roughness",
+  "normal",
+  "heightmap",
+  "metalness_emissive_roughness_subsurface",
+] as const;
+const BP_INDEX_DIRS: Record<string, true> = {
+  entities: true,
+  items: true,
+  blocks: true,
+  loot_tables: true,
+  trading: true,
+  animations: true,
+  animation_controllers: true,
+};
+const RP_INDEX_DIRS: Record<string, true> = {
+  entity: true,
+  attachables: true,
+  models: true,
+  render_controllers: true,
+  animations: true,
+  animation_controllers: true,
+  particles: true,
+  items: true,
+};
+const RP_INDEX_FILES: Record<string, true> = {
+  "textures/item_texture.json": true,
+  "textures/terrain_texture.json": true,
+  "sounds/sound_definitions.json": true,
+  "blocks.json": true,
+};
 const RECIPE_ITEM_KEYS = ["key", "ingredients", "result", "input", "output", "base", "addition", "template", "unlock", "reagent"];
 /** Kinds whose names are namespaced identifiers (`ns:name`). */
 const IDENTIFIER_KINDS: RefKind[] = ["entity", "client_entity", "item", "block", "particle", "attachable"];
@@ -120,6 +153,15 @@ function stripExt(rel: string, re: RegExp): string {
   return rel.replace(re, "");
 }
 
+function subpackOf(rel: string): string {
+  const m = /^subpacks\/([^/]+)\//.exec(rel);
+  return m ? (m[1] as string) : "";
+}
+
+function samePath(a: string, b: string): boolean {
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
 function* walkStrings(value: unknown, pointer = ""): Generator<[string, string]> {
   if (typeof value === "string") yield [pointer, value];
   else if (Array.isArray(value)) for (let i = 0; i < value.length; i++) yield* walkStrings(value[i], pointerJoin(pointer, i));
@@ -137,58 +179,74 @@ export async function indexPacks(ctx: Context, packs: readonly Pack[], idx: Inde
     if (!list) m.set(name, (list = []));
     list.push({ pack, rel });
   };
+  const jsonTargets: { pack: Pack; rel: string; norm: string; top: string; bp: boolean }[] = [];
+  const langTargets: { pack: Pack; rel: string }[] = [];
   for (const pack of packs) {
     const bp = pack.kind === "behavior";
     if (!bp && pack.kind !== "resource") continue;
     for (const rel of pack.files) {
-      const top = rel.split("/", 1)[0];
+      const norm = unsubpack(rel);
+      const top = norm.split("/", 1)[0] as string;
       if (!bp) {
-        if (top === "textures" && IMAGE_EXT.test(rel)) add("texture_file", stripExt(rel, IMAGE_EXT), pack, rel);
-        else if (top === "sounds" && SOUND_EXT.test(rel)) add("sound_file", stripExt(rel, SOUND_EXT), pack, rel);
-        else if (top === "texts" && rel.endsWith("/en_US.lang")) {
-          for (const line of ((await ctx.text(pack, rel)) ?? "").split(/\r?\n/)) {
-            const eq = line.indexOf("=");
-            if (eq > 0 && !line.startsWith("#")) add("lang", line.slice(0, eq).trim(), pack, rel);
-          }
-        }
-      } else if (top === "functions" && rel.toLowerCase().endsWith(".mcfunction")) {
-        add("function", rel.slice("functions/".length, -".mcfunction".length), pack, rel);
+        if (top === "textures" && IMAGE_EXT.test(norm)) add("texture_file", stripExt(norm, IMAGE_EXT), pack, rel);
+        else if (top === "textures" && TEXTURE_SET_EXT.test(norm)) add("texture_file", stripExt(norm, TEXTURE_SET_EXT), pack, rel);
+        else if (top === "sounds" && SOUND_EXT.test(norm)) add("sound_file", stripExt(norm, SOUND_EXT), pack, rel);
+        else if (top === "texts" && norm.endsWith("/en_US.lang")) langTargets.push({ pack, rel });
+      } else if (top === "functions" && norm.toLowerCase().endsWith(".mcfunction")) {
+        add("function", norm.slice("functions/".length, -".mcfunction".length), pack, rel);
       }
-      if (!rel.toLowerCase().endsWith(".json")) continue;
-      const data = await ctx.value(pack, rel);
-      const d = obj(data);
-      if (!d && !Array.isArray(data)) continue;
-      if (bp) {
-        if (top === "entities") add("entity", desc(data, "minecraft:entity")[1]?.identifier, pack, rel);
-        else if (top === "items") add("item", desc(data, "minecraft:item")[1]?.identifier, pack, rel);
-        else if (top === "blocks") add("block", desc(data, "minecraft:block")[1]?.identifier, pack, rel);
-        else if (top === "loot_tables") add("loot_table", rel, pack, rel);
-        else if (top === "trading") add("trade_table", rel, pack, rel);
-        else if (top === "animations") for (const k of Object.keys(obj(d?.animations) ?? {})) add("animation_bp", k, pack, rel);
-        else if (top === "animation_controllers")
-          for (const k of Object.keys(obj(d?.animation_controllers) ?? {})) add("animation_controller_bp", k, pack, rel);
-      } else {
-        if (top === "entity") add("client_entity", desc(data, "minecraft:client_entity")[1]?.identifier, pack, rel);
-        else if (top === "attachables") add("attachable", desc(data, "minecraft:attachable")[1]?.identifier, pack, rel);
-        else if (top === "models" && d) {
-          for (const g of arr(d["minecraft:geometry"])) add("geometry", obj(obj(g)?.description)?.identifier, pack, rel);
-          for (const k of Object.keys(d)) if (k.startsWith("geometry.")) add("geometry", k.split(":", 1)[0], pack, rel);
-        } else if (top === "render_controllers")
-          for (const k of Object.keys(obj(d?.render_controllers) ?? {})) add("render_controller", k, pack, rel);
-        else if (top === "animations") for (const k of Object.keys(obj(d?.animations) ?? {})) add("animation_rp", k, pack, rel);
-        else if (top === "animation_controllers")
-          for (const k of Object.keys(obj(d?.animation_controllers) ?? {})) add("animation_controller_rp", k, pack, rel);
-        else if (rel === "textures/item_texture.json")
-          for (const k of Object.keys(obj(d?.texture_data) ?? {})) add("item_texture", k, pack, rel);
-        else if (rel === "textures/terrain_texture.json")
-          for (const k of Object.keys(obj(d?.texture_data) ?? {})) add("terrain_texture", k, pack, rel);
-        else if (rel === "sounds/sound_definitions.json" && d) {
-          const defs = obj(d.sound_definitions) ?? d;
-          for (const k of Object.keys(defs)) if (k !== "format_version") add("sound_event", k, pack, rel);
-        } else if (top === "particles") add("particle", desc(data, "particle_effect")[1]?.identifier, pack, rel);
-        else if (top === "items") add("rp_item", desc(data, "minecraft:item")[1]?.identifier, pack, rel);
-        else if (rel === "blocks.json" && d) for (const k of Object.keys(d)) if (k !== "format_version") add("block_rp", k, pack, rel);
+      if (!norm.toLowerCase().endsWith(".json")) continue;
+      if (bp ? BP_INDEX_DIRS[top] : RP_INDEX_DIRS[top] || RP_INDEX_FILES[norm]) {
+        jsonTargets.push({ pack, rel, norm, top, bp });
       }
+    }
+  }
+  const [langTexts, jsonValues] = await Promise.all([
+    mapConcurrent(langTargets, 32, ({ pack, rel }) => ctx.text(pack, rel)),
+    mapConcurrent(jsonTargets, 32, ({ pack, rel }) => ctx.value(pack, rel)),
+  ]);
+  for (let i = 0; i < langTargets.length; i++) {
+    const { pack, rel } = langTargets[i] as { pack: Pack; rel: string };
+    for (const line of (langTexts[i] ?? "").split(/\r?\n/)) {
+      const eq = line.indexOf("=");
+      if (eq > 0 && !line.startsWith("#")) add("lang", line.slice(0, eq).trim(), pack, rel);
+    }
+  }
+  for (let i = 0; i < jsonTargets.length; i++) {
+    const data = jsonValues[i];
+    const d = obj(data);
+    if (!d && !Array.isArray(data)) continue;
+    const { pack, rel, norm, top, bp } = jsonTargets[i] as { pack: Pack; rel: string; norm: string; top: string; bp: boolean };
+    if (bp) {
+      if (top === "entities") add("entity", desc(data, "minecraft:entity")[1]?.identifier, pack, rel);
+      else if (top === "items") add("item", desc(data, "minecraft:item")[1]?.identifier, pack, rel);
+      else if (top === "blocks") add("block", desc(data, "minecraft:block")[1]?.identifier, pack, rel);
+      else if (top === "loot_tables") add("loot_table", norm, pack, rel);
+      else if (top === "trading") add("trade_table", norm, pack, rel);
+      else if (top === "animations") for (const k of Object.keys(obj(d?.animations) ?? {})) add("animation_bp", k, pack, rel);
+      else if (top === "animation_controllers")
+        for (const k of Object.keys(obj(d?.animation_controllers) ?? {})) add("animation_controller_bp", k, pack, rel);
+    } else {
+      if (top === "entity") add("client_entity", desc(data, "minecraft:client_entity")[1]?.identifier, pack, rel);
+      else if (top === "attachables") add("attachable", desc(data, "minecraft:attachable")[1]?.identifier, pack, rel);
+      else if (top === "models" && d) {
+        for (const g of arr(d["minecraft:geometry"])) add("geometry", obj(obj(g)?.description)?.identifier, pack, rel);
+        for (const k of Object.keys(d)) if (k.startsWith("geometry.")) add("geometry", k.split(":", 1)[0], pack, rel);
+      } else if (top === "render_controllers")
+        for (const k of Object.keys(obj(d?.render_controllers) ?? {})) add("render_controller", k, pack, rel);
+      else if (top === "animations") for (const k of Object.keys(obj(d?.animations) ?? {})) add("animation_rp", k, pack, rel);
+      else if (top === "animation_controllers")
+        for (const k of Object.keys(obj(d?.animation_controllers) ?? {})) add("animation_controller_rp", k, pack, rel);
+      else if (norm === "textures/item_texture.json")
+        for (const k of Object.keys(obj(d?.texture_data) ?? {})) add("item_texture", k, pack, rel);
+      else if (norm === "textures/terrain_texture.json")
+        for (const k of Object.keys(obj(d?.texture_data) ?? {})) add("terrain_texture", k, pack, rel);
+      else if (norm === "sounds/sound_definitions.json" && d) {
+        const defs = obj(d.sound_definitions) ?? d;
+        for (const k of Object.keys(defs)) if (k !== "format_version") add("sound_event", k, pack, rel);
+      } else if (top === "particles") add("particle", desc(data, "particle_effect")[1]?.identifier, pack, rel);
+      else if (top === "items") add("rp_item", desc(data, "minecraft:item")[1]?.identifier, pack, rel);
+      else if (norm === "blocks.json" && d) for (const k of Object.keys(d)) if (k !== "format_version") add("block_rp", k, pack, rel);
     }
   }
   return idx;
@@ -199,6 +257,8 @@ export interface ReferenceOptions {
   vanilla?: VanillaNames;
   /** Missing texture/sound files become warnings (generated packs that ship no binaries). */
   assetsOptional?: boolean;
+  /** Absolute file path: still index all packs, but validate references in this file alone. */
+  focus?: string;
 }
 
 export class ReferenceChecker {
@@ -211,6 +271,9 @@ export class ReferenceChecker {
   hasLang = false;
   /** Namespaces of identifiers the add-on defines (for judging names without a vanilla index). */
   namespaces = new Set<string>();
+  /** Populated directory prefixes in resource packs (normalized, trailing `/`), for O(1) `ownDir` checks. */
+  private rpDirs = new Set<string>();
+  private initialized = false;
 
   constructor(ctx: Context, packs: readonly Pack[], opts: ReferenceOptions) {
     this.ctx = ctx;
@@ -219,10 +282,25 @@ export class ReferenceChecker {
   }
 
   async init(): Promise<void> {
+    if (this.initialized) return;
+    this.initialized = true;
     this.idx = await indexPacks(this.ctx, this.packs);
     this.hasRp = this.packs.some((p) => p.kind === "resource");
     this.hasBp = this.packs.some((p) => p.kind === "behavior");
     this.hasLang = (this.idx.get("lang")?.size ?? 0) > 0;
+    for (const p of this.packs) {
+      if (p.kind !== "resource") continue;
+      for (const f of p.files) {
+        const norm = unsubpack(f);
+        let slash = norm.lastIndexOf("/");
+        while (slash > 0) {
+          const d = norm.slice(0, slash + 1);
+          if (this.rpDirs.has(d)) break;
+          this.rpDirs.add(d);
+          slash = norm.lastIndexOf("/", slash - 1);
+        }
+      }
+    }
     for (const k of IDENTIFIER_KINDS) {
       for (const name of this.idx.get(k)?.keys() ?? []) {
         const ns = name.split(":", 1)[0];
@@ -249,7 +327,7 @@ export class ReferenceChecker {
       // Samples ship few or no binary assets, so absence from vanilla proves little. A missing file is the
       // add-on's when it names the add-on's namespace or sits in a folder the add-on itself populates.
       const dir = name.slice(0, name.lastIndexOf("/") + 1);
-      const ownDir = dir !== "" && this.packs.some((p) => p.kind === "resource" && p.files.some((f) => f.startsWith(dir)));
+      const ownDir = dir !== "" && this.rpDirs.has(dir);
       if (ours || ownDir) return { severity: "error" };
       return {
         severity: "warning",
@@ -296,7 +374,10 @@ export class ReferenceChecker {
   }
 
   async need(pack: Pack, rel: string, pointer: string, kind: RefKind, name: unknown, severity?: Severity): Promise<void> {
-    if (typeof name === "string" && name && !this.known(kind, name)) await this.missing(pack, rel, pointer, kind, name, severity);
+    if (typeof name !== "string" || !name) return;
+    const normalized = kind === "texture_file" ? stripExt(name, IMAGE_EXT) : name;
+    if (kind === "texture_file" && BUILTIN_TEXTURES[normalized]) return;
+    if (!this.known(kind, normalized)) await this.missing(pack, rel, pointer, kind, normalized, severity);
   }
 
   async item(pack: Pack, rel: string, pointer: string, name: unknown): Promise<void> {
@@ -311,21 +392,29 @@ export class ReferenceChecker {
 
   async run(): Promise<void> {
     await this.init();
-    await this.duplicates();
+    const focus = this.opts.focus ? resolve(this.opts.focus) : undefined;
+    await this.duplicates(focus);
+    const jsonTargets: { pack: Pack; rel: string }[] = [];
     for (const pack of this.packs) {
       for (const rel of pack.files) {
+        if (focus !== undefined && !samePath(resolve(pack.dir, rel), focus)) continue;
         const low = rel.toLowerCase();
         if (pack.kind === "behavior" && low.endsWith(".mcfunction")) await this.mcfunction(pack, rel);
-        if (!low.endsWith(".json")) continue;
-        const data = await this.ctx.value(pack, rel);
-        if (!data || typeof data !== "object") continue;
-        if (pack.kind === "behavior") await this.behaviorFile(pack, rel, data);
-        else if (pack.kind === "resource" && obj(data)) await this.resourceFile(pack, rel, data as JsonObject);
+        if (low.endsWith(".json") && (pack.kind === "behavior" || pack.kind === "resource")) jsonTargets.push({ pack, rel });
       }
+    }
+    const values = await mapConcurrent(jsonTargets, 32, ({ pack, rel }) => this.ctx.value(pack, rel));
+    for (let i = 0; i < jsonTargets.length; i++) {
+      const data = values[i];
+      if (!data || typeof data !== "object") continue;
+      const { pack, rel } = jsonTargets[i] as { pack: Pack; rel: string };
+      if (pack.kind === "behavior") await this.behaviorFile(pack, rel, data);
+      else if (pack.kind === "resource") await this.resourceFile(pack, rel, data);
     }
   }
 
-  async duplicates(): Promise<void> {
+  async duplicates(focus?: string): Promise<void> {
+    const packIds = new Map(this.packs.map((p, i) => [p, i]));
     const kinds: [RefKind, Severity, string][] = [
       ["entity", "error", "/minecraft:entity/description/identifier"],
       ["item", "error", "/minecraft:item/description/identifier"],
@@ -338,24 +427,36 @@ export class ReferenceChecker {
     ];
     for (const [kind, severity, idPointer] of kinds) {
       for (const [name, where] of this.idx.get(kind) ?? []) {
-        const uniq = [...new Map(where.map((w) => [this.ctx.label(w.pack, w.rel), w])).entries()].sort((a, b) =>
-          a[0].localeCompare(b[0]),
-        );
-        if (uniq.length < 2) continue;
-        const [firstLabel] = uniq[0] as [string, unknown];
-        for (const [, w] of uniq.slice(1)) {
-          const pointer =
-            idPointer ||
-            (kind === "render_controller"
-              ? pointerJoin("/render_controllers", name)
-              : kind === "geometry"
-                ? ""
-                : pointerJoin("/animations", name));
-          await this.ctx.at(w.pack, w.rel, pointer, {
-            severity,
-            code: `reference.duplicate-${SLUG[kind]}`,
-            message: `${LABEL[kind]} '${name}' is also defined in ${firstLabel}`,
-          });
+        // Group by subpack scope so subpack overrides of base files (or sibling subpack tiers) are not flagged as duplicates.
+        const byScope = new Map<string, { pack: Pack; rel: string }[]>();
+        for (const w of where) {
+          const sub = subpackOf(w.rel);
+          const scope = sub ? `${packIds.get(w.pack) ?? 0}|${sub}` : "";
+          let list = byScope.get(scope);
+          if (!list) byScope.set(scope, (list = []));
+          list.push(w);
+        }
+        for (const group of byScope.values()) {
+          const uniq = [...new Map(group.map((w) => [this.ctx.label(w.pack, w.rel), w])).entries()].sort((a, b) =>
+            a[0].localeCompare(b[0]),
+          );
+          if (uniq.length < 2) continue;
+          const [firstLabel] = uniq[0] as [string, unknown];
+          for (const [, w] of uniq.slice(1)) {
+            if (focus !== undefined && !samePath(resolve(w.pack.dir, w.rel), focus)) continue;
+            const pointer =
+              idPointer ||
+              (kind === "render_controller"
+                ? pointerJoin("/render_controllers", name)
+                : kind === "geometry"
+                  ? ""
+                  : pointerJoin("/animations", name));
+            await this.ctx.at(w.pack, w.rel, pointer, {
+              severity,
+              code: `reference.duplicate-${SLUG[kind]}`,
+              message: `${LABEL[kind]} '${name}' is also defined in ${firstLabel}`,
+            });
+          }
         }
       }
     }
@@ -364,37 +465,33 @@ export class ReferenceChecker {
   async mcfunction(pack: Pack, rel: string): Promise<void> {
     const lines = (await this.ctx.lines(pack, rel)) ?? [];
     for (let n = 0; n < lines.length; n++) {
-      const line = lines[n] as string;
-      if (line.trimStart().startsWith("#")) continue;
-      const names: string[] = [];
-      const m = FUNCTION_CMD.exec(line);
-      if (m) names.push(m[1] as string);
-      for (const m2 of line.matchAll(RUN_FUNCTION)) names.push(m2[1] as string);
-      for (const raw of names) {
-        const name = raw.replace(/^"|"$/g, "");
-        if (this.known("function", name)) continue;
-        const col = line.indexOf(raw) + 1;
-        await this.ctx.add(pack, rel, {
-          severity: "error",
-          code: "reference.function-missing",
-          source: "mcfunction",
-          message: `function '${name}' not found (no functions/${name}.mcfunction in the behavior pack)`,
-          range: { start: { line: n + 1, column: col }, end: { line: n + 1, column: col + raw.length } },
-        });
-      }
+      const ref = parseMcfunctionLine(lines[n] as string).functionRef;
+      if (!ref) continue;
+      const name = ref.raw.replace(/^"|"$/g, "");
+      if (this.known("function", name)) continue;
+      await this.ctx.add(pack, rel, {
+        severity: "error",
+        code: "reference.function-missing",
+        source: "mcfunction",
+        message: `function '${name}' not found (no functions/${name}.mcfunction in the behavior pack)`,
+        range: { start: { line: n + 1, column: ref.col }, end: { line: n + 1, column: ref.col + ref.raw.length } },
+      });
     }
   }
 
   async behaviorFile(pack: Pack, rel: string, data: object): Promise<void> {
-    const top = rel.split("/", 1)[0];
+    const norm = unsubpack(rel);
+    const top = norm.split("/", 1)[0];
     for (const [pointer, s] of walkStrings(data)) {
       if (LOOT_PATH.test(s)) await this.need(pack, rel, pointer, "loot_table", s);
       else if (TRADE_PATH.test(s)) await this.need(pack, rel, pointer, "trade_table", s);
-      else if ((top === "animations" || top === "animation_controllers" || top === "entities") && s.startsWith("/function "))
-        await this.need(pack, rel, pointer, "function", s.split(/\s+/)[1]);
+      else if (top === "entities" && s.startsWith("/")) {
+        const ref = parseMcfunctionLine(s).functionRef;
+        if (ref) await this.need(pack, rel, pointer, "function", ref.raw.replace(/^"|"$/g, ""));
+      }
     }
     const d = obj(data);
-    if (rel === "functions/tick.json" && d) {
+    if (norm === "functions/tick.json" && d) {
       const values = arr(d.values);
       for (let i = 0; i < values.length; i++) await this.need(pack, rel, `/values/${i}`, "function", values[i]);
     }
@@ -406,6 +503,9 @@ export class ReferenceChecker {
       const [, sd] = desc(d, "minecraft:spawn_rules");
       if (sd) await this.need(pack, rel, "/minecraft:spawn_rules/description/identifier", "entity", sd.identifier);
     } else if (top === "recipes") await this.recipe(pack, rel, d);
+    else if (top === "dialogue") await this.bpDialogue(pack, rel, d);
+    else if (top === "animations") await this.bpAnimation(pack, rel, d);
+    else if (top === "animation_controllers") await this.bpAnimationController(pack, rel, d);
     else if (top === "loot_tables") {
       const pools = arr(d.pools);
       for (let pi = 0; pi < pools.length; pi++) {
@@ -417,6 +517,66 @@ export class ReferenceChecker {
       }
     } else if (top === "trading") {
       for (const [pointer, s] of walkStrings(d)) if (pointer.endsWith("/item")) await this.item(pack, rel, pointer, s);
+    }
+  }
+
+  async commandString(pack: Pack, rel: string, pointer: string, s: string, requireSlash: boolean): Promise<void> {
+    if (requireSlash && !s.trimStart().startsWith("/")) return;
+    const ref = parseMcfunctionLine(s).functionRef;
+    if (ref) await this.need(pack, rel, pointer, "function", ref.raw.replace(/^"|"$/g, ""));
+  }
+
+  async commandList(pack: Pack, rel: string, pointer: string, val: unknown, requireSlash: boolean): Promise<void> {
+    if (typeof val === "string") {
+      await this.commandString(pack, rel, pointer, val, requireSlash);
+    } else if (Array.isArray(val)) {
+      for (let i = 0; i < val.length; i++) {
+        const entry = val[i];
+        if (typeof entry === "string") await this.commandString(pack, rel, `${pointer}/${i}`, entry, requireSlash);
+      }
+    }
+  }
+
+  async bpDialogue(pack: Pack, rel: string, data: JsonObject): Promise<void> {
+    const scenes = arr(obj(data["minecraft:npc_dialogue"])?.scenes);
+    for (let si = 0; si < scenes.length; si++) {
+      const scene = obj(scenes[si]);
+      if (!scene) continue;
+      const base = `/minecraft:npc_dialogue/scenes/${si}`;
+      await this.commandList(pack, rel, `${base}/on_open_commands`, scene.on_open_commands, false);
+      await this.commandList(pack, rel, `${base}/on_close_commands`, scene.on_close_commands, false);
+      const buttons = arr(scene.buttons);
+      for (let bi = 0; bi < buttons.length; bi++) {
+        const btn = obj(buttons[bi]);
+        if (!btn) continue;
+        await this.commandList(pack, rel, `${base}/buttons/${bi}/commands`, btn.commands, false);
+      }
+    }
+  }
+
+  async bpAnimation(pack: Pack, rel: string, data: JsonObject): Promise<void> {
+    for (const [animId, anim] of Object.entries(obj(data.animations) ?? {})) {
+      const timeline = obj(obj(anim)?.timeline);
+      if (!timeline) continue;
+      const base = `${pointerJoin("/animations", animId)}/timeline`;
+      for (const [t, entry] of Object.entries(timeline)) {
+        await this.commandList(pack, rel, pointerJoin(base, t), entry, true);
+      }
+    }
+  }
+
+  async bpAnimationController(pack: Pack, rel: string, data: JsonObject): Promise<void> {
+    for (const [acId, ac] of Object.entries(obj(data.animation_controllers) ?? {})) {
+      const states = obj(obj(ac)?.states);
+      if (!states) continue;
+      const base = `${pointerJoin("/animation_controllers", acId)}/states`;
+      for (const [stateId, state] of Object.entries(states)) {
+        const st = obj(state);
+        if (!st) continue;
+        const stateBase = pointerJoin(base, stateId);
+        await this.commandList(pack, rel, `${stateBase}/on_entry`, st.on_entry, true);
+        await this.commandList(pack, rel, `${stateBase}/on_exit`, st.on_exit, true);
+      }
     }
   }
 
@@ -561,18 +721,29 @@ export class ReferenceChecker {
     }
   }
 
-  async resourceFile(pack: Pack, rel: string, data: JsonObject): Promise<void> {
-    const top = rel.split("/", 1)[0];
-    if (top === "entity" || top === "attachables") {
-      await this.clientDescription(pack, rel, data, top === "entity" ? "minecraft:client_entity" : "minecraft:attachable");
-    } else if (rel === "textures/item_texture.json" || rel === "textures/terrain_texture.json") {
-      for (const [k, v] of Object.entries(obj(data.texture_data) ?? {}))
-        await this.textureValue(pack, rel, `${pointerJoin("/texture_data", k)}/textures`, obj(v)?.textures);
-    } else if (rel === "textures/flipbook_textures.json") {
+  async resourceFile(pack: Pack, rel: string, data: object): Promise<void> {
+    const norm = unsubpack(rel);
+    const top = norm.split("/", 1)[0];
+    if (norm === "textures/flipbook_textures.json") {
       // flipbook atlas_tile names are free-form; their `flipbook_texture` paths are files
-    } else if (rel === "sounds/sound_definitions.json") {
-      const nested = obj(data.sound_definitions);
-      const defs = nested ?? data;
+      for (const [i, entry] of arr(data).entries()) {
+        const tex = obj(entry)?.flipbook_texture;
+        if (typeof tex === "string") await this.need(pack, rel, `/${i}/flipbook_texture`, "texture_file", tex);
+      }
+      return;
+    }
+    const d = obj(data);
+    if (!d) return;
+    if (top === "entity" || top === "attachables") {
+      await this.clientDescription(pack, rel, d, top === "entity" ? "minecraft:client_entity" : "minecraft:attachable");
+    } else if (norm === "textures/item_texture.json" || norm === "textures/terrain_texture.json") {
+      for (const [k, v] of Object.entries(obj(d.texture_data) ?? {}))
+        await this.textureValue(pack, rel, `${pointerJoin("/texture_data", k)}/textures`, obj(v)?.textures);
+    } else if (top === "textures" && TEXTURE_SET_EXT.test(norm)) {
+      await this.textureSet(pack, rel, norm, d);
+    } else if (norm === "sounds/sound_definitions.json") {
+      const nested = obj(d.sound_definitions);
+      const defs = nested ?? d;
       const base = nested ? "/sound_definitions" : "";
       for (const [ev, def] of Object.entries(defs)) {
         const sounds = arr(obj(def)?.sounds);
@@ -583,15 +754,15 @@ export class ReferenceChecker {
           if (typeof name === "string" && name) await this.need(pack, rel, p, "sound_file", name);
         }
       }
-    } else if (rel === "sounds.json") {
-      for (const [pointer, s] of walkStrings(data)) {
+    } else if (norm === "sounds.json") {
+      for (const [pointer, s] of walkStrings(d)) {
         const parts = pointer.split("/");
         const last = parts[parts.length - 1];
         if (s && (parts.slice(0, -1).includes("events") || last === "sound") && last !== "pitch" && last !== "volume")
           await this.need(pack, rel, pointer, "sound_event", s);
       }
-    } else if (rel === "blocks.json") {
-      for (const [b, def] of Object.entries(data)) {
+    } else if (norm === "blocks.json") {
+      for (const [b, def] of Object.entries(d)) {
         const dd = obj(def);
         if (!dd) continue;
         for (const key of ["textures", "carried_textures"]) {
@@ -602,14 +773,26 @@ export class ReferenceChecker {
         }
       }
     } else if (top === "particles") {
-      const [, pd] = desc(data, "particle_effect");
+      const [, pd] = desc(d, "particle_effect");
       const tex = obj(pd?.basic_render_parameters)?.texture;
-      if (typeof tex === "string" && !BUILTIN_TEXTURES[tex])
+      if (typeof tex === "string")
         await this.need(pack, rel, "/particle_effect/description/basic_render_parameters/texture", "texture_file", tex);
     } else if (top === "items") {
-      const [item] = desc(data, "minecraft:item");
+      const [item] = desc(d, "minecraft:item");
       const icon = obj(item?.components)?.["minecraft:icon"];
       if (typeof icon === "string") await this.need(pack, rel, "/minecraft:item/components/minecraft:icon", "item_texture", icon);
+    }
+  }
+
+  async textureSet(pack: Pack, rel: string, norm: string, data: JsonObject): Promise<void> {
+    const ts = obj(data["minecraft:texture_set"]);
+    if (!ts) return;
+    const dir = posix.dirname(norm);
+    for (const key of TEXTURE_SET_FIELDS) {
+      const val = ts[key];
+      if (typeof val !== "string" || !val || val.startsWith("#")) continue;
+      const target = val.startsWith("textures/") ? posix.normalize(val) : posix.join(dir, val);
+      await this.need(pack, rel, pointerJoin("/minecraft:texture_set", key), "texture_file", target);
     }
   }
 

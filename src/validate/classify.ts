@@ -125,7 +125,7 @@ const RP_FILES: Record<string, FileKind> = {
 };
 
 /** Strip a leading `subpacks/<name>/` so subpack files classify like their top-level twins. */
-function unsubpack(rel: string): string {
+export function unsubpack(rel: string): string {
   const m = /^subpacks\/[^/]+\/(.*)$/.exec(rel);
   return m ? (m[1] as string) : rel;
 }

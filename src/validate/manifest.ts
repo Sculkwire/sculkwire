@@ -3,6 +3,8 @@
  * UUID uniqueness across packs, pack dependencies by uuid + version, `@minecraft/*` script modules against
  * what the target game ships, capabilities, subpacks, BP <-> RP linkage.
  */
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import type { Severity } from "../core/diagnostic.ts";
 import { isPlainObject, type JsonObject } from "../core/json.ts";
 import { type Channel, compareDotted, compareTuples } from "../core/version.ts";
@@ -56,16 +58,31 @@ function versionOk(v: unknown, fmt: number): boolean {
 }
 
 function vtuple(v: unknown): number[] | undefined {
-  if (Array.isArray(v)) return v.every((x) => typeof x === "number") ? (v as number[]) : undefined;
+  if (Array.isArray(v)) return v.length === 3 && v.every((x) => Number.isInteger(x) && (x as number) >= 0) ? (v as number[]) : undefined;
   if (typeof v === "string") {
-    const parts = v.match(/\d+/g)?.slice(0, 3).map(Number);
-    return parts?.length === 3 ? parts : undefined;
+    const m = /^(\d+)\.(\d+)\.(\d+)(?:$|[.\-+])/.exec(v);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : undefined;
   }
   return undefined;
 }
 
 function fmtVersion(v: unknown): string {
-  return Array.isArray(v) ? v.join(".") : JSON.stringify(v);
+  return Array.isArray(v) ? v.join(".") : typeof v === "string" ? v : JSON.stringify(v);
+}
+
+function packUuid(p: Pack): string | undefined {
+  const u = obj(p.manifest?.header)?.uuid;
+  return typeof u === "string" ? u : p.info.uuid;
+}
+
+function packVersion(p: Pack): unknown {
+  const v = obj(p.manifest?.header)?.version;
+  return v !== undefined ? v : p.info.version;
+}
+
+function packName(p: Pack): string | undefined {
+  const n = obj(p.manifest?.header)?.name;
+  return typeof n === "string" ? n : p.info.name;
 }
 
 const M = "manifest.json";
@@ -78,9 +95,12 @@ function report(ctx: Context, pack: Pack, pointer: string, severity: Severity, c
 export async function checkManifests(ctx: Context, packs: readonly Pack[], opts: ManifestOptions): Promise<void> {
   const supported = opts.scriptModules;
   const uuidToModule = new Map<string, string>();
-  for (const [name, versions] of supported ?? []) for (const u of versions.values()) if (u) uuidToModule.set(u, name);
+  for (const [name, versions] of supported ?? []) for (const u of versions.values()) if (u) uuidToModule.set(u.toLowerCase(), name);
   const byUuid = new Map<string, Pack>();
-  for (const p of packs) if (p.info.uuid) byUuid.set(p.info.uuid.toLowerCase(), p);
+  for (const p of packs) {
+    const u = packUuid(p);
+    if (u) byUuid.set(u.toLowerCase(), p);
+  }
   const seen = new Map<string, { pack: Pack; pointer: string }[]>();
 
   for (const pack of packs) {
@@ -127,8 +147,12 @@ export async function checkManifests(ctx: Context, packs: readonly Pack[], opts:
         });
       } else if (mev !== undefined) {
         const t = vtuple(mev);
-        if (!t || (Array.isArray(mev) && !versionOk(mev, 2))) {
-          await err("/header/min_engine_version", "manifest.min-engine-invalid", `min_engine_version must be [1, minor, patch], got ${JSON.stringify(mev)}`);
+        if (!t || !versionOk(mev, fv)) {
+          await err(
+            "/header/min_engine_version",
+            "manifest.min-engine-invalid",
+            `min_engine_version must be [1, minor, patch]${fv >= 3 ? " or a semver string" : ""}, got ${JSON.stringify(mev)}`,
+          );
         } else if (opts.gameVersion && compareTuples(t, opts.gameVersion.slice(0, 3)) > 0) {
           await err(
             "/header/min_engine_version",
@@ -211,7 +235,7 @@ export async function checkManifests(ctx: Context, packs: readonly Pack[], opts:
       }
       let name = dep.module_name;
       const duuid = dep.uuid;
-      if (name === undefined && typeof duuid === "string" && uuidToModule.has(duuid)) name = uuidToModule.get(duuid);
+      if (name === undefined && typeof duuid === "string" && uuidToModule.has(duuid.toLowerCase())) name = uuidToModule.get(duuid.toLowerCase());
       if (typeof name === "string") {
         scriptDeps.push(name);
         await scriptDependency(ctx, pack, dp, name, dep.version, "module_name" in dep, hasScript, opts);
@@ -227,12 +251,13 @@ export async function checkManifests(ctx: Context, packs: readonly Pack[], opts:
       else if (other === pack) await err(dp, "manifest.dependency-self", "pack depends on itself");
       else {
         const want = vtuple(dep.version);
-        const have = vtuple(other.info.version);
+        const otherVer = packVersion(other);
+        const have = vtuple(otherVer);
         if (!want || !have || compareTuples(want, have) !== 0) {
           await err(
             `${dp}/version`,
             "manifest.dependency-version",
-            `depends on ${other.info.name ?? duuid} version ${fmtVersion(dep.version)} but that pack is version ${other.info.version ?? "?"}`,
+            `depends on ${packName(other) ?? duuid} version ${fmtVersion(dep.version)} but that pack is version ${otherVer !== undefined ? fmtVersion(otherVer) : "?"}`,
           );
         }
       }
@@ -254,7 +279,11 @@ export async function checkManifests(ctx: Context, packs: readonly Pack[], opts:
     if (Array.isArray(subpacks)) {
       for (let i = 0; i < subpacks.length; i++) {
         const folder = obj(subpacks[i])?.folder_name;
-        if (typeof folder === "string" && !pack.files.some((f) => f.startsWith(`subpacks/${folder}/`)))
+        const hasSubpack =
+          typeof folder === "string" &&
+          folder.length > 0 &&
+          (pack.files.some((f) => f.startsWith(`subpacks/${folder}/`)) || existsSync(join(pack.dir, "subpacks", folder)));
+        if (typeof folder === "string" && !hasSubpack)
           await err(`/subpacks/${i}/folder_name`, "manifest.subpack-missing", `subpacks/${folder}/ does not exist`);
       }
     }
@@ -278,7 +307,7 @@ export async function checkManifests(ctx: Context, packs: readonly Pack[], opts:
   if (bps.length === 1 && rps.length === 1) {
     const bp = bps[0] as Pack;
     const rp = rps[0] as Pack;
-    const ids = [bp.info.uuid, rp.info.uuid].map((u) => u?.toLowerCase());
+    const ids = [packUuid(bp), packUuid(rp)].map((u) => u?.toLowerCase());
     const linked = [bp, rp].some((p) =>
       (Array.isArray(p.manifest?.dependencies) ? (p.manifest?.dependencies as unknown[]) : []).some((d) => {
         const u = obj(d)?.uuid;

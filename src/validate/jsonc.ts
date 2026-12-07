@@ -5,7 +5,7 @@
  * JSON rejects but the game tolerates (trailing commas, a BOM, duplicate keys, content after the root value)
  * is a warning; anything the game cannot read is an error and the file does not load.
  */
-import { createScanner, type Node, type ParseError, parseTree, printParseErrorCode } from "jsonc-parser";
+import { createScanner, type Node, parse as parseJsonc, type ParseError, parseTree, printParseErrorCode } from "jsonc-parser";
 import type { Position, Range, Severity } from "../core/diagnostic.ts";
 
 export type { Node as JsonNode } from "jsonc-parser";
@@ -164,6 +164,23 @@ function trailingCommas(text: string, lines: LineIndex, out: JsonProblem[]): voi
     }
     lastComma = -1;
   }
+}
+
+/**
+ * Lightweight value-only JSONC parse (no AST, LineIndex or warning scans). Returns `undefined` when the game
+ * could not load the document (same error semantics as `parseJson(input).value`).
+ */
+export function parseJsonValue(input: string): unknown {
+  const text = input.charCodeAt(0) === 0xfeff ? input.slice(1) : input;
+  try {
+    return JSON.parse(text);
+  } catch {
+    // comments, trailing commas, trailing content or syntax errors
+  }
+  const errors: ParseError[] = [];
+  const value: unknown = parseJsonc(text, errors, { allowTrailingComma: true, disallowComments: false, allowEmptyContent: false });
+  if (errors.length === 0) return value;
+  return parseJson(input).value;
 }
 
 /** Parse Bedrock JSON, keeping node offsets for pointer -> range lookups. */

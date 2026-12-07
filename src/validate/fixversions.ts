@@ -14,17 +14,18 @@ import { join, relative, resolve } from "node:path";
 import { formatDiagnostic } from "../core/diagnostic.ts";
 import { writeFileAtomic } from "../core/fs.ts";
 import { isPlainObject } from "../core/json.ts";
-import { discoverProject } from "../core/project.ts";
+import { discoverProject, type PackKind } from "../core/project.ts";
 import { regolithPlan } from "../core/regolith.ts";
 import { type Channel, compareTuples } from "../core/version.ts";
 import { readScriptModuleVersions } from "../knowledge/metadata.ts";
 import { getPins, parseNpmVersion } from "../knowledge/versions.ts";
-import { classifyFile, formatVersionOf, JSON_EXT, versionTuple } from "./classify.ts";
-import { loadPack, toPosix } from "./context.ts";
-import { validateDefaults, validateProject, type ValidateOptions } from "./index.ts";
-import { type JsonNode, nodeAtPointer, parseJson } from "./jsonc.ts";
+import { classifyFile, type FileKind, formatVersionOf, JSON_EXT, versionTuple } from "./classify.ts";
+import { type Finding, loadPack, mapConcurrent, toDiagnostic, toPosix } from "./context.ts";
+import { validateDefaults } from "./index.ts";
+import { type JsonDocument, type JsonNode, nodeAtPointer, parseJson } from "./jsonc.ts";
 import { NPM_ONLY } from "./manifest.ts";
-import { knownFormatVersions, type SchemaOptions } from "./schema.ts";
+import { type Calibration, calibration, checkSchemaFile, knownFormatVersions, type SchemaFileArgs, type SchemaOptions } from "./schema.ts";
+import { loadVanilla, vanillaFiles } from "./vanilla.ts";
 
 /** What the fields are raised to. */
 export interface FixTargets {
@@ -189,7 +190,10 @@ export async function fixVersions(path: string, opts: FixOptions = {}): Promise<
   /** Per absolute file: original text, edits, and the changes they make. */
   const files = new Map<string, { text: string; edits: Edit[]; changes: VersionChange[] }>();
   /** Content files whose format_version edit waits for the validator. */
-  const formatEdits = new Map<string, { file: string; text: string; edit: Edit; change: VersionChange }>();
+  const formatEdits = new Map<
+    string,
+    { file: string; packKind: PackKind; rel: string; kind: FileKind; doc: JsonDocument; text: string; edit: Edit; change: VersionChange }
+  >();
   const add: AddEdits = (abs, text, edits, change) => {
     let f = files.get(abs);
     if (!f) files.set(abs, (f = { text, edits: [], changes: [] }));
@@ -231,26 +235,46 @@ export async function fixVersions(path: string, opts: FixOptions = {}): Promise<
         result.suggestions.push({ ...note, reason: `the schemas know format_version ${newest}; fields may have changed, so pass formatVersions to try it under the validator` });
         continue;
       }
-      formatEdits.set(abs, { file, text, edit: valueEdit(fvNode, JSON.stringify(newest)), change: { ...note, applied: false } });
+      formatEdits.set(abs, { file, packKind: info.kind, rel, kind, doc, text, edit: valueEdit(fvNode, JSON.stringify(newest)), change: { ...note, applied: false } });
     }
   }
 
   if (formatEdits.size) {
-    // Accept a new format_version only when the validator finds no error the file did not already have.
-    const vopts: ValidateOptions = { checks: ["json", "schema"], regolith: "source", channel, gameVersion: targets.gameVersion };
-    if (samplesRoot) vopts.samplesRoot = samplesRoot;
-    if (opts.engineSchemasDir) vopts.engineSchemasDir = opts.engineSchemasDir;
-    if (rockideSchemasDir) vopts.rockideSchemasDir = rockideSchemasDir;
-    const before = await validateProject(root, vopts);
-    const overlay = new Map([...formatEdits].map(([abs, f]) => [abs, splice(f.text, [f.edit])]));
-    const after = await validateProject(root, { ...vopts, overlay });
+    // Accept a new format_version only when validating that file finds no error it did not already have.
+    let cal: Calibration | undefined;
+    if (samplesRoot) {
+      const vanilla = await loadVanilla(samplesRoot);
+      cal = await calibration(vanilla.identity, schemaOpts, () => vanillaFiles(vanilla.root));
+    }
+    const entries = [...formatEdits];
+    const checkOne = async (
+      f: { packKind: PackKind; rel: string; kind: FileKind },
+      doc: JsonDocument,
+    ): Promise<Omit<Finding, "file">[]> => {
+      const args: SchemaFileArgs = { packKind: f.packKind, rel: f.rel, kind: f.kind, doc, opts: schemaOpts, channel };
+      if (cal) args.calibration = cal;
+      if (game.length) args.gameVersion = game;
+      const schemaErrors = (await checkSchemaFile(args)).diagnostics.filter((d) => d.severity === "error");
+      const jsonErrors: Omit<Finding, "file">[] = doc.problems
+        .filter((p) => p.severity === "error")
+        .map((p) => ({ severity: p.severity, code: p.code, message: p.message, range: p.range, ...(p.pointer !== undefined ? { pointer: p.pointer } : {}) }));
+      return [...jsonErrors, ...schemaErrors];
+    };
     const key = (d: { code: string; pointer?: string; message: string }): string => `${d.code}|${d.pointer ?? ""}|${d.message}`;
-    for (const [abs, f] of formatEdits) {
-      const old = new Set(before.diagnostics.filter((d) => d.file === f.file && d.severity === "error").map(key));
-      const fresh = after.diagnostics.filter((d) => d.file === f.file && d.severity === "error" && !old.has(key(d)));
+    const checks = await mapConcurrent(entries, 16, async ([, f]) => {
+      const before = await checkOne(f, f.doc);
+      const afterDoc = parseJson(splice(f.text, [f.edit]));
+      const after = await checkOne(f, afterDoc);
+      const old = new Set(before.map(key));
+      return after.filter((d) => !old.has(key(d)));
+    });
+    for (let i = 0; i < entries.length; i++) {
+      const [abs, f] = entries[i] as (typeof entries)[number];
+      const fresh = checks[i] as Omit<Finding, "file">[];
       if (fresh.length) {
         const more = fresh.length > 1 ? ` (+${fresh.length - 1} more)` : "";
-        result.skipped.push({ file: f.file, pointer: f.change.pointer, from: f.change.from, to: f.change.to, reason: `invalid under ${f.change.to}: ${formatDiagnostic(fresh[0] as (typeof fresh)[number])}${more}` });
+        const first = toDiagnostic({ ...(fresh[0] as Omit<Finding, "file">), file: f.file });
+        result.skipped.push({ file: f.file, pointer: f.change.pointer, from: f.change.from, to: f.change.to, reason: `invalid under ${f.change.to}: ${formatDiagnostic(first)}${more}` });
         continue;
       }
       add(abs, f.text, [f.edit], f.change);

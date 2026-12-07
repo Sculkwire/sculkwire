@@ -44,9 +44,14 @@ describe("schema selection by format_version", () => {
   it("accepts a direct json_schemas-layout directory", async () => {
     expect((await chooseSchema("behavior", "items/a.json", "item", item("1.26.40"), { engineSchemasDir: base }))?.source).toBe("engine");
   });
-  it("anchors directory globs at the pack root", () => {
+  it("anchors directory globs at the pack root and handles unclosed braces", () => {
     expect(globToRegExp("entities/**/*.json").test("loot_tables/entities/x.json")).toBe(false);
     expect(globToRegExp("entities/**/*.json").test("entities/sub/x.json")).toBe(true);
+    expect(globToRegExp("entities/{a.json").test("entities/{a.json")).toBe(true);
+  });
+  it("produces clean schema labels when schema dirs have a trailing slash", async () => {
+    const c = await chooseSchema("behavior", "items/a.json", "item", item("1.26.40"), { engineSchemasDir: `${base}/` });
+    expect(c?.label).toBe("engine server/item/1.26.30/ItemDocument.json");
   });
 });
 
@@ -152,6 +157,51 @@ describe("validator routing with rockide", () => {
     expect(ok.diagnostics).toEqual([]);
     const bad = await check({ condition: "match_tool", enchantments: [{ enchantment: "silk_touch", levels: { range_minimum: 1 } }] });
     expect(bad.diagnostics.length).toBeGreaterThan(0);
+  });
+
+  it("does not route a document missing format_version into every version branch", async () => {
+    // `minecraft:behavior.tempt` exists in 1.26.0 only; if missing format_version matched every branch, 1.21.0 would reject it.
+    const doc = parseJson(JSON.stringify({ "minecraft:entity": { components: { "minecraft:behavior.tempt": { priority: 1 } } } }, null, 2));
+    const r = await checkSchemaFile({ packKind: "behavior", rel: "entities/a.json", kind: "entity", doc, opts: { rockideSchemasDir: tree } });
+    expect(r.diagnostics.map((d) => [d.code, d.pointer, d.message])).toEqual([
+      ["schema.required", "", 'document: missing required property "format_version"'],
+    ]);
+  });
+
+  it("merges local #refs and transitive relative external refs in vscodeMerge", async () => {
+    const mergeTree = join(root, "rockide-merge");
+    mkdirSync(join(mergeTree, "scripts"), { recursive: true });
+    mkdirSync(join(mergeTree, "schema", "test", "sub"), { recursive: true });
+    writeFileSync(
+      join(mergeTree, "scripts", "compile.ts"),
+      'const BP_ENTRIES: JsonValidationEntry[] = [\n\t{\n\t\tfileMatch: ["custom/**/*.json"],\n\t\turl: "./schema/test/root.json",\n\t},\n];\n',
+    );
+    writeFileSync(
+      join(mergeTree, "schema", "test", "sub", "leaf.json"),
+      JSON.stringify({ type: "object", properties: { from_leaf: { type: "string" } } }),
+    );
+    writeFileSync(
+      join(mergeTree, "schema", "test", "mid.json"),
+      JSON.stringify({ type: "object", $ref: "./sub/leaf.json", properties: { from_mid: { type: "integer" } } }),
+    );
+    writeFileSync(
+      join(mergeTree, "schema", "test", "root.json"),
+      JSON.stringify({
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          localBox: { $ref: "#/$defs/localBase", additionalProperties: false, properties: { own: { type: "boolean" } } },
+          extBox: { $ref: "./mid.json", additionalProperties: false, properties: { extra: { type: "boolean" } } },
+        },
+        $defs: { localBase: { type: "object", properties: { inherited: { type: "string" } } } },
+      }),
+    );
+    const okDoc = parseJson(JSON.stringify({ localBox: { own: true, inherited: "ok" }, extBox: { extra: true, from_mid: 1, from_leaf: "hi" } }));
+    const ok = await checkSchemaFile({ packKind: "behavior", rel: "custom/a.json", kind: "json", doc: okDoc, opts: { rockideSchemasDir: mergeTree } });
+    expect(ok.diagnostics).toEqual([]);
+    const badDoc = parseJson(JSON.stringify({ localBox: { nope: 1 }, extBox: { nope: 2 } }));
+    const bad = await checkSchemaFile({ packKind: "behavior", rel: "custom/a.json", kind: "json", doc: badDoc, opts: { rockideSchemasDir: mergeTree } });
+    expect(bad.diagnostics.map((d) => d.pointer)).toEqual(["/localBox/nope", "/extBox/nope"]);
   });
 
   it("fails open when no rockide copy resolves", async () => {

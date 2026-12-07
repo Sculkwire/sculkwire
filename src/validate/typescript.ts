@@ -8,7 +8,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import type { Severity } from "../core/diagnostic.ts";
 import { errorMessage } from "../core/errors.ts";
 import { run } from "../core/process.ts";
@@ -132,11 +132,23 @@ function localTypings(start: string, stop: string, pkg: string): string | undefi
   }
 }
 
+function inDir(file: string, dir: string): boolean {
+  const prefix = dir.endsWith(sep) ? dir : dir + sep;
+  return process.platform === "win32" ? file.toLowerCase().startsWith(prefix.toLowerCase()) : file.startsWith(prefix);
+}
+
+function hasNodeModules(start: string): boolean {
+  for (let d = resolve(start); ; d = dirname(d)) {
+    if (existsSync(join(d, "node_modules"))) return true;
+    if (dirname(d) === d) return false;
+  }
+}
+
 async function report(ctx: Context, packs: readonly Pack[], cwd: string, diags: TscDiagnostic[]): Promise<void> {
   const files = new Map<string, string[] | undefined>();
   for (const t of diags) {
-    const abs = isAbsolute(t.file) ? t.file : resolve(cwd, t.file);
-    const pack = packs.find((p) => abs.startsWith(p.dir + sep));
+    const abs = resolve(cwd, t.file);
+    const pack = packs.find((p) => inDir(abs, p.dir));
     if (!files.has(abs)) files.set(abs, await readFile(abs, "utf8").then((text) => text.split(/\r?\n/), () => undefined));
     const lineText = files.get(abs)?.[t.line - 1];
     const word = lineText ? /^[\w$]+|^./.exec(lineText.slice(t.column - 1))?.[0] : undefined;
@@ -232,7 +244,7 @@ async function checkPack(ctx: Context, pack: Pack, opts: TypeScriptOptions, tsc:
 /** Check the project's own tsconfig.json (sources outside the packs, e.g. Regolith `data/`). */
 async function checkProject(ctx: Context, tsconfig: string, tsc: { command: string; args: string[] }): Promise<void> {
   const root = dirname(tsconfig);
-  if (!existsSync(join(root, "node_modules"))) {
+  if (!hasNodeModules(root)) {
     ctx.push({
       severity: "info",
       code: "typescript.skipped",

@@ -60,6 +60,8 @@ function constOf(branch: unknown, property: string): { value: unknown } | undefi
 
 function discriminators(branches: readonly unknown[]): Discriminators | undefined {
   if (branches.length < 2) return undefined;
+  // Every branch must be an object branch so `type: "object"` guards preserve schema semantics.
+  if (branches.some((b) => declaredTypes(b)?.some((t) => t !== "object"))) return undefined;
   const required = branches.map(requiredOf);
   const keys: string[] = [];
   for (const [i, own] of required.entries()) {
@@ -72,7 +74,8 @@ function discriminators(branches: readonly unknown[]): Discriminators | undefine
   const candidates = isPlainObject(first) && isPlainObject(first.properties) ? Object.keys(first.properties) : [];
   for (const property of candidates) {
     const values: unknown[] = [];
-    for (const b of branches) {
+    for (const [i, b] of branches.entries()) {
+      if (!required[i]?.includes(property)) break;
       const c = constOf(b, property);
       if (!c) break;
       values.push(c.value);
@@ -90,14 +93,24 @@ function discriminators(branches: readonly unknown[]): Discriminators | undefine
  */
 function chain(branches: readonly unknown[], d: Discriminators): JsonObject {
   const select = (i: number): JsonObject => {
-    if (d.kind === "const") return { required: [d.property], properties: { [d.property]: { const: d.values[i] } } };
+    if (d.kind === "const") return { type: "object", required: [d.property], properties: { [d.property]: { const: d.values[i] } } };
     const others = d.keys.filter((_, j) => j !== i).map((k) => ({ required: [k] }));
-    return { required: [d.keys[i]], not: { anyOf: others } };
+    return { type: "object", required: [d.keys[i]], not: { anyOf: others } };
   };
-  let rest: JsonObject = { anyOf: [...branches] };
-  for (let i = branches.length - 1; i >= 0; i--) rest = { if: select(i), then: branches[i], else: rest };
-  // Selecting no branch: the discriminator is missing or names no branch.
-  const any = d.kind === "const" ? { required: [d.property], properties: { [d.property]: { enum: d.values } } } : { anyOf: d.keys.map((k) => ({ required: [k] })) };
+  let rest: JsonObject;
+  if (d.kind === "const") {
+    // `any` already guarantees one of the distinct `d.values`, so the last branch needs no `anyOf` fallback.
+    rest = branches[branches.length - 1] as JsonObject;
+    for (let i = branches.length - 2; i >= 0; i--) rest = { if: select(i), then: branches[i], else: rest };
+  } else {
+    rest = { anyOf: [...branches] };
+    for (let i = branches.length - 1; i >= 0; i--) rest = { if: select(i), then: branches[i], else: rest };
+  }
+  // Selecting no branch: not an object, or the discriminator is missing / names no branch.
+  const any: JsonObject =
+    d.kind === "const"
+      ? { type: "object", required: [d.property], properties: { [d.property]: { enum: d.values } } }
+      : { type: "object", anyOf: d.keys.map((k) => ({ required: [k] })) };
   return { if: any, then: rest, else: any };
 }
 
