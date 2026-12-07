@@ -111,13 +111,13 @@ export function entryKey(e: Pick<LogEntry, "category" | "message">): string {
   return normalizeMessage(`${e.category ?? ""}|${e.message}`);
 }
 
-/** Merge console and content-log entries, dropping duplicates (the console mirrors the content log). */
+/** Merge console and content-log entries, dropping exact duplicates (the console mirrors the content log). */
 export function mergeEntries(...lists: LogEntry[][]): LogEntry[] {
   const seen = new Set<string>();
   const out: LogEntry[] = [];
   for (const list of lists) {
     for (const e of list) {
-      const key = entryKey(e);
+      const key = `${e.category ?? ""}|${e.message}`;
       if (seen.has(key)) continue;
       seen.add(key);
       out.push(e);
@@ -156,8 +156,14 @@ export function sourceLocation(pack: IndexedPack, rel: string, range?: Range): S
   return range ? { file: projectPath(pack.pack, rel), range } : { file: projectPath(pack.pack, rel) };
 }
 
-const TEXT_EXT = /\.(json|mcfunction|js|mjs|lang|material|txt)$/i;
+const TEXT_EXT = /\.(json|mcfunction|js|mjs|cjs|lang|material|txt)$/i;
 const MAX_TEXT = 1_000_000;
+const INDEX_CONCURRENCY = 32;
+
+export interface IndexPackOptions {
+  /** Parse `.json` files to extract `description.identifier` (default `true`). */
+  parseJsonc?: boolean;
+}
 
 async function walkFiles(dir: string, root: string, out: string[]): Promise<void> {
   let entries;
@@ -174,30 +180,49 @@ async function walkFiles(dir: string, root: string, out: string[]): Promise<void
   }
 }
 
-export async function indexPack(pack: PackInfo, folder?: string): Promise<IndexedPack> {
+export async function indexPack(pack: PackInfo, folder?: string, opts: IndexPackOptions = {}): Promise<IndexedPack> {
   const files: string[] = [];
   await walkFiles(pack.dir, pack.dir, files);
+  files.sort();
   const identifiers = new Map<string, string>();
   const texts = new Map<string, string>();
-  for (const rel of files) {
-    if (!TEXT_EXT.test(rel)) continue;
-    let text: string;
-    try {
-      text = await readFile(join(pack.dir, rel), "utf8");
-    } catch {
-      continue;
-    }
-    if (text.length > MAX_TEXT) continue;
-    texts.set(rel, text);
-    if (!rel.endsWith(".json")) continue;
-    const data: unknown = parseJsonc(text, [], { allowTrailingComma: true });
-    if (!data || typeof data !== "object" || Array.isArray(data)) continue;
-    for (const v of Object.values(data)) {
-      if (!v || typeof v !== "object" || !("description" in v)) continue;
-      const desc = v.description;
-      if (desc && typeof desc === "object" && "identifier" in desc && typeof desc.identifier === "string") {
-        if (!identifiers.has(desc.identifier)) identifiers.set(desc.identifier, rel);
+  const textFiles = files.filter((rel) => TEXT_EXT.test(rel));
+  const shouldParseJsonc = opts.parseJsonc !== false;
+  const results: Array<{ rel: string; text: string; ids: string[] } | undefined> = new Array(textFiles.length);
+  let idx = 0;
+  const worker = async (): Promise<void> => {
+    while (idx < textFiles.length) {
+      const i = idx++;
+      const rel = textFiles[i]!;
+      let text: string;
+      try {
+        text = await readFile(join(pack.dir, rel), "utf8");
+      } catch {
+        continue;
       }
+      if (text.length > MAX_TEXT) continue;
+      const ids: string[] = [];
+      if (shouldParseJsonc && rel.endsWith(".json")) {
+        const data: unknown = parseJsonc(text, [], { allowTrailingComma: true });
+        if (data && typeof data === "object" && !Array.isArray(data)) {
+          for (const v of Object.values(data)) {
+            if (!v || typeof v !== "object" || !("description" in v)) continue;
+            const desc = v.description;
+            if (desc && typeof desc === "object" && "identifier" in desc && typeof desc.identifier === "string") {
+              ids.push(desc.identifier);
+            }
+          }
+        }
+      }
+      results[i] = { rel, text, ids };
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(INDEX_CONCURRENCY, textFiles.length) }, worker));
+  for (const r of results) {
+    if (!r) continue;
+    texts.set(r.rel, r.text);
+    for (const id of r.ids) {
+      if (!identifiers.has(id)) identifiers.set(id, r.rel);
     }
   }
   const out: IndexedPack = { pack, files, identifiers, texts };

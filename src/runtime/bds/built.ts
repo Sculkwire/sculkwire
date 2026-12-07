@@ -22,8 +22,10 @@ const SOURCE_MAP_URL = /\/\/[#@] sourceMappingURL=(\S+)\s*$/;
 
 /** Source map of a built script: inline `data:` URL or a file relative to the script. */
 async function loadSourceMap(builtFile: string, text: string): Promise<SourceMap | undefined> {
-  const lines = text.trimEnd().split("\n");
-  const m = SOURCE_MAP_URL.exec(lines.at(-1) ?? "");
+  const trimmed = text.trimEnd();
+  const lastNl = trimmed.lastIndexOf("\n");
+  const lastLine = lastNl >= 0 ? trimmed.slice(lastNl + 1) : trimmed;
+  const m = SOURCE_MAP_URL.exec(lastLine);
   if (!m) return undefined;
   const url = m[1]!;
   try {
@@ -89,8 +91,17 @@ function projectFileOf(entry: string, at: { projectRoot: string; dataDir: string
   return undefined;
 }
 
-function origin(map: SourceMap, at: Position): { fileName: string; position: Position } | undefined {
-  const o = map.findOrigin(at.line, at.column);
+function origin(map: SourceMap, at: Position, builtText?: string): { fileName: string; position: Position } | undefined {
+  let col = at.column;
+  if (col === 1 && builtText !== undefined) {
+    const entry = map.findEntry(at.line - 1, 0);
+    if (!("generatedLine" in entry) || entry.generatedLine !== at.line - 1) {
+      const lineText = builtText.split("\n")[at.line - 1];
+      const indent = lineText?.search(/\S/) ?? -1;
+      if (indent > 0) col = indent + 1;
+    }
+  }
+  const o = map.findOrigin(at.line, col);
   return "fileName" in o ? { fileName: o.fileName, position: { line: o.lineNumber, column: o.columnNumber } } : undefined;
 }
 
@@ -113,24 +124,38 @@ function sameLine(builtText: string, sourceText: string, range: Range): Range | 
  * `projectRoot` is the project rgl built, whose `.regolith/tmp` the filters ran in, and `dataDir` its data folder.
  */
 export async function indexBuiltPack(built: PackInfo, source: PackInfo, projectRoot: string, dataDir: string, folder?: string): Promise<IndexedPack> {
-  const indexed = await indexPack(built, folder);
-  const src = await indexPack(source);
+  const [indexed, src] = await Promise.all([
+    indexPack(built, folder),
+    indexPack(source, undefined, { parseJsonc: false }),
+  ]);
   const sourceFiles = new Set(src.files);
   const tmpName = built.kind === "resource" ? "RP" : "BP";
   const maps = new Map<string, SourceMap>();
-  for (const [rel, text] of indexed.texts) {
-    if (!/\.(js|mjs)$/i.test(rel)) continue;
-    const map = await loadSourceMap(join(built.dir, rel), text);
-    if (map) maps.set(rel, map);
-  }
+  const scriptFiles = indexed.files.filter((rel) => /\.(js|mjs|cjs)$/i.test(rel));
+  await Promise.all(
+    scriptFiles.map(async (rel) => {
+      const builtFile = join(built.dir, rel);
+      let text = indexed.texts.get(rel);
+      if (text === undefined) {
+        try {
+          text = await readFile(builtFile, "utf8");
+        } catch {
+          return;
+        }
+      }
+      const map = await loadSourceMap(builtFile, text);
+      if (map) maps.set(rel, map);
+    }),
+  );
   indexed.toSource = (rel: string, range?: Range): SourceLocation => {
     const map = range ? maps.get(rel) : undefined;
     if (map && range) {
-      const start = origin(map, range.start);
+      const builtText = indexed.texts.get(rel);
+      const start = origin(map, range.start, builtText);
       const at = { projectRoot, dataDir, source, tmpName, tmpFile: join(projectRoot, ".regolith", "tmp", tmpName, rel), builtFile: join(built.dir, rel) };
       const file = start ? projectFileOf(start.fileName, at) : undefined;
       if (start && file) {
-        const end = origin(map, range.end);
+        const end = origin(map, range.end, builtText);
         return { file, range: { start: start.position, end: end && end.fileName === start.fileName ? end.position : start.position } };
       }
     }

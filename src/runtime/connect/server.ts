@@ -4,8 +4,7 @@
  */
 import { EventEmitter } from "node:events";
 import type { AddressInfo } from "node:net";
-import { WebSocketServer } from "ws";
-import type { WebSocket } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import { commandRequest, dataRequest, MAX_IN_FLIGHT, parseMessage } from "./protocol.ts";
 import type { DataKind, Message } from "./protocol.ts";
 import { RequestQueue } from "./queue.ts";
@@ -44,7 +43,20 @@ class ConnectClient {
   }
 
   request(message: Message, timeoutMs: number, what: string): Promise<Message> {
-    return this.queue.request(message.header.requestId, () => this.ws.send(JSON.stringify(message)), timeoutMs, what);
+    const id = message.header.requestId;
+    return this.queue.request(
+      id,
+      () => {
+        if (this.ws.readyState !== WebSocket.OPEN) {
+          throw new Error(`game connection ${this.id} is not open`);
+        }
+        this.ws.send(JSON.stringify(message), (err) => {
+          if (err) this.queue.fail(id, err);
+        });
+      },
+      timeoutMs,
+      what,
+    );
   }
 }
 
@@ -69,7 +81,9 @@ export function toCommandResult(response: Message): CommandResult {
 /** Events: `client` (ConnectClientInfo), `disconnect` (id). */
 export class ConnectServer extends EventEmitter {
   #wss: WebSocketServer | undefined;
+  #starting: Promise<number> | undefined;
   #clients = new Map<number, ConnectClient>();
+  #waiters = new Set<{ fail(err: Error): void }>();
   #nextId = 1;
   #opts: Required<ConnectServerOptions>;
   port = 0;
@@ -87,16 +101,33 @@ export class ConnectServer extends EventEmitter {
     return this.#wss !== undefined;
   }
 
-  async start(): Promise<number> {
-    if (this.#wss) return this.port;
+  start(): Promise<number> {
+    if (this.#wss) return Promise.resolve(this.port);
+    if (this.#starting) return this.#starting;
+    const p = this.#startImpl().finally(() => {
+      if (this.#starting === p) this.#starting = undefined;
+    });
+    this.#starting = p;
+    return p;
+  }
+
+  async #startImpl(): Promise<number> {
     const wss = new WebSocketServer({ port: this.#opts.port, host: this.#opts.host });
     const { promise, resolve, reject } = Promise.withResolvers<void>();
-    wss.once("listening", () => resolve());
+    const onListening = () => resolve();
+    wss.once("listening", onListening);
     wss.once("error", reject);
-    await promise;
+    wss.on("connection", (ws, req) => this.#accept(ws, req.socket.remoteAddress ?? "?"));
+    try {
+      await promise;
+    } catch (err) {
+      wss.off("listening", onListening);
+      wss.close();
+      throw err;
+    }
+    wss.off("error", reject);
     // Without a listener a later server error would crash the process.
     wss.on("error", () => {});
-    wss.on("connection", (ws, req) => this.#accept(ws, req.socket.remoteAddress ?? "?"));
     this.#wss = wss;
     const address: AddressInfo | string | null = wss.address();
     this.port = typeof address === "object" && address ? address.port : this.#opts.port;
@@ -147,15 +178,30 @@ export class ConnectServer extends EventEmitter {
   async waitForClient(timeoutMs: number): Promise<ConnectClientInfo> {
     const existing = [...this.#clients.values()].at(-1);
     if (existing) return this.#info(existing);
+    if (!this.#wss && !this.#starting) {
+      throw new Error("/connect server is not running");
+    }
     const { promise, resolve, reject } = Promise.withResolvers<ConnectClientInfo>();
-    const onClient = (info: ConnectClientInfo): void => {
+    const cleanup = (): void => {
       clearTimeout(timer);
+      this.off("client", onClient);
+      this.#waiters.delete(waiter);
+    };
+    const onClient = (info: ConnectClientInfo): void => {
+      cleanup();
       resolve(info);
     };
+    const waiter = {
+      fail: (err: Error) => {
+        cleanup();
+        reject(err);
+      },
+    };
     const timer = setTimeout(() => {
-      this.off("client", onClient);
+      cleanup();
       reject(new Error(`no game connected to /connect port ${this.port} within ${timeoutMs} ms`));
     }, timeoutMs);
+    this.#waiters.add(waiter);
     this.once("client", onClient);
     return promise;
   }
@@ -175,11 +221,18 @@ export class ConnectServer extends EventEmitter {
   }
 
   async stop(): Promise<void> {
-    const wss = this.#wss;
-    if (!wss) return;
-    this.#wss = undefined;
-    for (const c of this.#clients.values()) c.ws.terminate();
+    const err = new Error(`/connect server on port ${this.port || this.#opts.port} stopped`);
+    for (const w of [...this.#waiters]) w.fail(err);
+    this.#waiters.clear();
+    for (const c of this.#clients.values()) {
+      c.queue.close(err);
+      c.ws.terminate();
+    }
     this.#clients.clear();
+    const wss = this.#wss;
+    this.#wss = undefined;
+    this.port = 0;
+    if (!wss) return;
     const { promise, resolve } = Promise.withResolvers<void>();
     wss.close(() => resolve());
     await promise;

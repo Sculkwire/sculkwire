@@ -247,6 +247,6 @@ export async function ensureFirewallRules(deps: FirewallDeps = {}): Promise<Fire
     result = await powershell(elevateScript(apply), ELEVATION_TIMEOUT_MS);
     if (result.code === ERROR_CANCELLED) return { status: "declined", message: "permission was declined" };
   }
-  if (await firewallRulesPresent(deps)) return { status: "added" };
+  if (result.code === 0 && (await firewallRulesPresent(deps))) return { status: "added" };
   return { status: "failed", message: result.code === 0 ? "netsh did not add the rules" : describeFailure(result) };
 }

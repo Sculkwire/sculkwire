@@ -10,4 +10,10 @@ describe("script frames", () => {
     ]);
     expect(parseLocations("sculkwire fixture: hello")).toEqual([]);
   });
+
+  it("handles bare async frames without swallowing earlier words, while allowing spaces inside parentheses", () => {
+    expect(parseLocations("Error at startup something failed at main.js:7")).toEqual([{ file: "main.js", line: 7 }]);
+    expect(parseLocations("Error: boom at async lib/util.js:12:5")).toEqual([{ file: "lib/util.js", line: 12, column: 5 }]);
+    expect(parseLocations("Error: boom at async fn (my folder/util.js:12:5)")).toEqual([{ file: "my folder/util.js", line: 12, column: 5 }]);
+  });
 });

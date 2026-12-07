@@ -1,8 +1,8 @@
 import { createConnection, createServer, type Socket } from "node:net";
 import { describe, expect, it } from "vitest";
-import { encodeFrame, FrameDecoder } from "./framing.ts";
+import { encodeFrame, FrameDecoder, FrameError } from "./framing.ts";
 import type { PrintEvent } from "./print.ts";
-import { connectTo, listen } from "./session.ts";
+import { connectTo, DebuggerSession, listen } from "./session.ts";
 
 /** A fake game listening like BDS auto-attach=listen: announces its protocol, records what the debugger sends. */
 async function fakeGame(version: number) {
@@ -95,5 +95,79 @@ describe("DebuggerSession handshake", () => {
     await expect(pending).rejects.toThrow(/closed/);
     await expect(listener.accept(1000)).rejects.toThrow(/closed/);
     expect(timers()).toBe(before);
+  });
+
+  it("rejects ready with FrameError on bad wire data without throwing an unhandled error event", async () => {
+    const server = createServer((s) => {
+      s.write("not-hex!\n{}\n");
+    });
+    const { promise, resolve } = Promise.withResolvers<void>();
+    server.listen(0, "127.0.0.1", () => resolve());
+    await promise;
+    const port = (server.address() as { port: number }).port;
+    const sock = createConnection({ host: "127.0.0.1", port });
+    const session = new DebuggerSession(sock);
+    await expect(session.ready).rejects.toBeInstanceOf(FrameError);
+    server.close();
+  });
+
+  it("rejects stopProfiler immediately when closed or when the connection closes mid-capture", async () => {
+    const game = await fakeGame(11);
+    const session = await connectTo("127.0.0.1", game.port, { timeoutMs: 2000 });
+    const pending = session.stopProfiler("", 60_000);
+    session.close();
+    await expect(pending).rejects.toThrow(/closed/);
+    await expect(session.stopProfiler("", 60_000)).rejects.toThrow(/closed/);
+    game.server.close();
+  });
+
+  it("aborts connectTo immediately when signal fires during handshake or retry sleep", async () => {
+    // Silent server accepts TCP but never sends ProtocolEvent.
+    const silent = createServer(() => {});
+    const { promise, resolve } = Promise.withResolvers<void>();
+    silent.listen(0, "127.0.0.1", () => resolve());
+    await promise;
+    const port = (silent.address() as { port: number }).port;
+    const ac = new AbortController();
+    const t0 = Date.now();
+    setTimeout(() => ac.abort(), 50);
+    await expect(connectTo("127.0.0.1", port, { timeoutMs: 60_000, signal: ac.signal })).rejects.toThrow(/cancelled/);
+    expect(Date.now() - t0).toBeLessThan(1000);
+    silent.close();
+  });
+
+  it("prunes closed queued sessions and destroys pre-handshake sockets on close", async () => {
+    const listener = await listen(0, { handshakeTimeoutMs: 60_000 });
+    const timers = () => process.getActiveResourcesInfo().filter((r) => r === "Timeout").length;
+
+    // First client completes handshake, then disconnects before accept() is called.
+    const deadClient = createConnection({ host: "127.0.0.1", port: listener.port });
+    deadClient.on("connect", () =>
+      deadClient.write(encodeFrame({ type: "event", event: { type: "ProtocolEvent", version: 11, plugins: [] } })),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    deadClient.destroy();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Second client stays alive; accept() must skip the pruned dead session and return the live one.
+    const liveClient = createConnection({ host: "127.0.0.1", port: listener.port });
+    liveClient.on("connect", () =>
+      liveClient.write(encodeFrame({ type: "event", event: { type: "ProtocolEvent", version: 11, plugins: [] } })),
+    );
+    const session = await listener.accept(2000);
+    expect(session.closed).toBe(false);
+    session.close();
+    liveClient.destroy();
+
+    // Third client opens TCP without sending handshake; listener.close() must destroy it and clear its timer.
+    const beforeSilent = timers();
+    const silentClient = createConnection({ host: "127.0.0.1", port: listener.port });
+    await new Promise<void>((r) => silentClient.once("connect", () => r()));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(timers()).toBeGreaterThanOrEqual(beforeSilent + 1);
+    const closedPromise = new Promise<void>((r) => silentClient.once("close", () => r()));
+    listener.close();
+    await closedPromise;
+    expect(timers()).toBeLessThanOrEqual(beforeSilent);
   });
 });

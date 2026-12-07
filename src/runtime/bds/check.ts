@@ -7,14 +7,32 @@
  * not what the game loads. sculkwire does not run rgl; without its output the result is an error Diagnostic
  * (`regolith.not-built`) and no server starts.
  */
+import { parse as parseJsonc } from "jsonc-parser";
 import type { Diagnostic } from "../../core/diagnostic.ts";
 import { compareDiagnostics, exitCodeFor, summarize } from "../../core/diagnostic.ts";
-import { projectPath } from "../gamelog/logparse.ts";
+import { projectPath, type IndexedPack } from "../gamelog/logparse.ts";
 import { projectPacks, withInstance, type BdsRunOptions } from "./project.ts";
 import { finishRun, runOnce } from "./run.ts";
 
 /** Time to keep running after `Server started.` so late script errors surface. */
 export const CHECK_SETTLE_MS = 8000;
+/** Short settle wait after `Server started.` when no loaded behavior pack has a script module. */
+export const CHECK_SETTLE_NO_SCRIPTS_MS = 1000;
+
+/** Whether any loaded behavior pack declares a script module in its `manifest.json`. */
+export function hasScriptPack(indexed: readonly IndexedPack[]): boolean {
+  for (const p of indexed) {
+    if (p.pack.kind !== "behavior") continue;
+    const manifestText = p.texts.get("manifest.json");
+    if (!manifestText) continue;
+    const manifest = parseJsonc(manifestText, [], { allowTrailingComma: true }) as { modules?: unknown } | undefined;
+    if (!Array.isArray(manifest?.modules)) continue;
+    for (const m of manifest.modules) {
+      if (m && typeof m === "object" && "type" in m && (m.type === "script" || m.type === "javascript")) return true;
+    }
+  }
+  return false;
+}
 
 export interface CheckOptions extends BdsRunOptions {
   /** Default `CHECK_SETTLE_MS`. */
@@ -64,7 +82,8 @@ export async function bdsCheck(path: string, opts: CheckOptions = {}): Promise<C
   return withInstance(project, opts, async (prepared) => {
     const { instance, indexed } = prepared;
     opts.log?.(`BDS ${instance.install.version}: checking ${project.loadable.length} pack(s) in ${instance.dir}`);
-    const run = await runOnce(instance, { settleMs: opts.settleMs ?? CHECK_SETTLE_MS, startTimeoutMs: opts.startTimeoutMs });
+    const settleMs = opts.settleMs ?? (hasScriptPack(indexed) ? CHECK_SETTLE_MS : CHECK_SETTLE_NO_SCRIPTS_MS);
+    const run = await runOnce(instance, { settleMs, startTimeoutMs: opts.startTimeoutMs });
     const finished = await finishRun(prepared, run.server);
     const { label } = finished;
     const diagnostics = [...project.skipped, ...finished.diagnostics];

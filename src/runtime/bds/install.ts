@@ -4,8 +4,9 @@
  * install, `resolveBds` keeps returning the installed one; the MCP server downloads the new one in the background
  * and the next call uses it. `updateBds` (`sculk knowledge update`) downloads it now.
  */
+import { randomBytes } from "node:crypto";
 import { chmod, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join, normalize, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { unzip } from "fflate";
 import { z } from "zod";
 import type { Channel } from "../../core/version.ts";
@@ -130,20 +131,36 @@ export async function listInstalled(channel?: Channel): Promise<BdsInstall[]> {
   return out;
 }
 
-async function unzipTo(data: Uint8Array, dest: string): Promise<void> {
-  const { promise, resolve, reject } = Promise.withResolvers<Record<string, Uint8Array>>();
-  unzip(data, (err, out) => (err ? reject(err) : resolve(out)));
+const UNZIP_CONCURRENCY = 64;
+
+export async function unzipTo(data: Uint8Array, dest: string): Promise<void> {
+  const root = resolve(dest);
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  const { promise, resolve: done, reject } = Promise.withResolvers<Record<string, Uint8Array>>();
+  unzip(data, (err, out) => (err ? reject(err) : done(out)));
   const files = await promise;
+  const dirs = new Set<string>([root]);
+  const toWrite: Array<[target: string, content: Uint8Array]> = [];
   for (const [name, content] of Object.entries(files)) {
-    const target = normalize(join(dest, name));
-    if (!target.startsWith(dest + sep)) throw new Error(`zip entry escapes target: ${name}`);
+    const target = resolve(root, name);
     if (name.endsWith("/")) {
-      await mkdir(target, { recursive: true });
+      if (target !== root && !target.startsWith(prefix)) throw new Error(`zip entry escapes target: ${name}`);
+      dirs.add(target);
       continue;
     }
-    await mkdir(dirname(target), { recursive: true });
-    await writeFile(target, content);
+    if (!target.startsWith(prefix)) throw new Error(`zip entry escapes target: ${name}`);
+    dirs.add(dirname(target));
+    toWrite.push([target, content]);
   }
+  for (const d of dirs) await mkdir(d, { recursive: true });
+  let idx = 0;
+  const worker = async (): Promise<void> => {
+    while (idx < toWrite.length) {
+      const [target, content] = toWrite[idx++]!;
+      await writeFile(target, content);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(UNZIP_CONCURRENCY, toWrite.length) }, worker));
 }
 
 export interface InstallOptions {
@@ -154,12 +171,10 @@ export interface InstallOptions {
   log?: (line: string) => void;
 }
 
-/** Download and unpack the latest BDS for the channel and this host (idempotent). */
-export async function installBds(opts: InstallOptions = {}): Promise<BdsInstall & { downloaded: boolean }> {
-  const channel = opts.channel ?? "stable";
+const pendingInstalls = new Map<string, Promise<BdsInstall & { downloaded: boolean }>>();
+
+async function doInstallBds(channel: Channel, platform: BdsPlatform, opts: InstallOptions): Promise<BdsInstall & { downloaded: boolean }> {
   const log = opts.log ?? (() => {});
-  const platform = assertHostSupported();
-  await requireEula(opts.acceptEula);
   const link = pickLink(parseLinks(await fetchBdsLinks()), channel, platform);
   if (!link) throw new PrerequisiteError(`no ${platform === "windows" ? "Windows" : "Linux"} BDS published for channel ${channel}`);
   const dir = cacheDir("bds", link.version);
@@ -174,17 +189,35 @@ export async function installBds(opts: InstallOptions = {}): Promise<BdsInstall 
   if (!res.ok) throw new Error(`BDS download failed: HTTP ${res.status} ${link.url}`);
   const zip = new Uint8Array(await res.arrayBuffer());
   log(`unpacking ${(zip.byteLength / 1e6).toFixed(1)} MB`);
-  const tmp = `${dir}.tmp-${process.pid}`;
-  await rm(tmp, { recursive: true, force: true });
+  const tmp = `${dir}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
   await mkdir(tmp, { recursive: true });
-  await unzipTo(zip, tmp);
-  if (platform === "linux") await chmod(join(tmp, serverExecutable(platform)), 0o755);
-  const marker: Marker = { channel, version: link.version, url: link.url, installedAt: new Date().toISOString() };
-  await writeFile(join(tmp, INSTALL_MARKER), JSON.stringify(marker, null, 2));
-  await rm(dir, { recursive: true, force: true });
-  await rename(tmp, dir);
+  try {
+    await unzipTo(zip, tmp);
+    if (platform === "linux") await chmod(join(tmp, serverExecutable(platform)), 0o755);
+    const marker: Marker = { channel, version: link.version, url: link.url, installedAt: new Date().toISOString() };
+    await writeFile(join(tmp, INSTALL_MARKER), JSON.stringify(marker, null, 2));
+    await rm(dir, { recursive: true, force: true });
+    await rename(tmp, dir);
+  } catch (err) {
+    await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
+    throw err;
+  }
   log(`installed BDS ${link.version} at ${dir}`);
   return { channel, version: link.version, dir, url: link.url, downloaded: true };
+}
+
+/** Download and unpack the latest BDS for the channel and this host (idempotent). */
+export async function installBds(opts: InstallOptions = {}): Promise<BdsInstall & { downloaded: boolean }> {
+  const channel = opts.channel ?? "stable";
+  const platform = assertHostSupported();
+  await requireEula(opts.acceptEula);
+  const key = `${channel}:${platform}:${opts.force ? "force" : ""}`;
+  let p = pendingInstalls.get(key);
+  if (!p) {
+    p = doInstallBds(channel, platform, opts).finally(() => pendingInstalls.delete(key));
+    pendingInstalls.set(key, p);
+  }
+  return p;
 }
 
 /** Installs kept per channel after an update: the new one and the previous one (a running server may use it). */

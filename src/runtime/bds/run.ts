@@ -18,11 +18,22 @@ export async function runOnce(instance: BdsInstance, opts: { settleMs?: number; 
   let status: RunOutcome["status"] = "started";
   try {
     await server.started(opts.startTimeoutMs ?? START_TIMEOUT_MS);
-    await sleep(opts.settleMs ?? 0);
+    const settleMs = opts.settleMs ?? 0;
+    if (settleMs > 0 && server.state !== "exited") {
+      const ac = new AbortController();
+      try {
+        await Promise.race([
+          sleep(settleMs, undefined, { signal: ac.signal }).catch(() => undefined),
+          server.exited,
+        ]);
+      } finally {
+        ac.abort();
+      }
+    }
   } catch {
     status = server.state === "exited" ? "exited" : "timeout";
   }
-  await server.stop();
+  await server.stop(status === "timeout" ? 2000 : undefined);
   return { status, server };
 }
 

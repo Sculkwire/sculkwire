@@ -241,4 +241,12 @@ describe("ensureFirewallRules", () => {
       message: "the elevated step did not finish within 2 minutes",
     });
   });
+
+  it("reports failure when applying rules exits non-zero even if show rule lists the paths", async () => {
+    const f = fake({ present: [false, true], elevated: true, apply: result(4) });
+    expect(await ensureFirewallRules({ platform: "win32", run: f.run, slot })).toEqual({
+      status: "failed",
+      message: "PowerShell exited with code 4",
+    });
+  });
 });

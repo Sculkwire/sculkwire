@@ -58,13 +58,14 @@ const COMMON = {
   "accept-eula": { type: "boolean" },
   json: { type: "boolean" },
   keep: { type: "boolean" },
+  experiment: { type: "string", multiple: true },
 } as const;
 
 const INSTALL_USAGE = "sculk bds install [--channel stable|preview] [--accept-eula] [--force] [--json]";
-const CHECK_USAGE = "sculk bds check <path> [--channel stable|preview] [--settle <ms>] [--keep] [--accept-eula] [--json]";
+const CHECK_USAGE = "sculk bds check <path> [--channel stable|preview] [--settle <ms>] [--experiment <name>]... [--keep] [--accept-eula] [--json]";
 const GAMETEST_USAGE =
-  "sculk bds gametest <path> [--tag <tag>]... [--mode automation|command] [--timeout <ms>] [--channel stable|preview] [--keep] [--accept-eula] [--json]";
-const RUN_USAGE = "sculk bds run <path> [--channel stable|preview] [--copy] [--no-debugger] [--accept-eula]";
+  "sculk bds gametest <path> [--tag <tag>]... [--mode automation|command] [--timeout <ms>] [--experiment <name>]... [--channel stable|preview] [--keep] [--accept-eula] [--json]";
+const RUN_USAGE = "sculk bds run <path> [--channel stable|preview] [--copy] [--experiment <name>]... [--keep] [--no-debugger] [--accept-eula]";
 
 export const commands: CliCommand[] = [
   {
@@ -72,7 +73,11 @@ export const commands: CliCommand[] = [
     summary: "Download Bedrock Dedicated Server (Linux or Windows x64) for a channel into the cache",
     run: (args) =>
       guarded(INSTALL_USAGE, async () => {
-        const { values } = parse(args, { ...COMMON, force: { type: "boolean" } }, INSTALL_USAGE);
+        const { values } = parse(
+          args,
+          { channel: COMMON.channel, "accept-eula": COMMON["accept-eula"], json: COMMON.json, force: { type: "boolean" } },
+          INSTALL_USAGE,
+        );
         if (values.help) {
           out(INSTALL_USAGE);
           return ExitCode.ok;
@@ -98,6 +103,7 @@ export const commands: CliCommand[] = [
         const r = await bdsCheck(positionals[0]!, {
           channel: channelOf(values.channel),
           settleMs: intOf(values.settle, "--settle"),
+          experiments: values.experiment,
           keep: values.keep,
           acceptEula: values["accept-eula"],
           log,
@@ -132,6 +138,7 @@ export const commands: CliCommand[] = [
           tags: values.tag,
           mode: values.mode,
           timeoutMs: intOf(values.timeout, "--timeout"),
+          experiments: values.experiment,
           channel: channelOf(values.channel),
           keep: values.keep,
           acceptEula: values["accept-eula"],
@@ -154,7 +161,14 @@ export const commands: CliCommand[] = [
       guarded(RUN_USAGE, async () => {
         const { values, positionals } = parse(
           args,
-          { channel: COMMON.channel, "accept-eula": COMMON["accept-eula"], keep: COMMON.keep, copy: { type: "boolean" }, "no-debugger": { type: "boolean" } },
+          {
+            channel: COMMON.channel,
+            "accept-eula": COMMON["accept-eula"],
+            keep: COMMON.keep,
+            experiment: COMMON.experiment,
+            copy: { type: "boolean" },
+            "no-debugger": { type: "boolean" },
+          },
           RUN_USAGE,
         );
         if (values.help) {
@@ -166,6 +180,7 @@ export const commands: CliCommand[] = [
           channel: channelOf(values.channel),
           packMode: values.copy ? "copy" : "symlink",
           debugger: !values["no-debugger"],
+          experiments: values.experiment,
           keep: values.keep,
           acceptEula: values["accept-eula"],
           log,

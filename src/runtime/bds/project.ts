@@ -43,6 +43,8 @@ export interface BdsRunOptions {
   experiments?: string[];
   /** Keep the instance directory for inspection. */
   keep?: boolean;
+  /** `symlink` (default) links pack dirs into the world (falls back to copy); `copy` freezes them. */
+  packMode?: "copy" | "symlink";
   log?: (line: string) => void;
 }
 
@@ -164,16 +166,34 @@ export async function prepareInstance(
 ): Promise<PreparedRun> {
   const install = opts.install ?? (await resolveBds(opts.channel ?? "stable", { acceptEula: opts.acceptEula, log: opts.log }));
   const template = await ensureTemplate(install, opts.log);
-  const instance = await createInstance({
-    install,
-    packs: project.loadable,
-    templateWorld: template.worldDir,
-    packMode: opts.packMode ?? "copy",
-    experiments: opts.experiments,
-    properties: opts.properties,
-    id: newInstanceId(),
+  const [instanceResult, indexedResult] = await Promise.allSettled([
+    createInstance({
+      install,
+      packs: project.loadable,
+      templateWorld: template.worldDir,
+      packMode: opts.packMode ?? "symlink",
+      experiments: opts.experiments,
+      properties: opts.properties,
+      id: newInstanceId(),
+    }),
+    indexProject(
+      project,
+      project.loadable.map((pack) => ({ pack })),
+    ),
+  ]);
+  if (instanceResult.status === "rejected") throw instanceResult.reason;
+  if (indexedResult.status === "rejected") {
+    await disposeInstance(instanceResult.value).catch(() => undefined);
+    throw indexedResult.reason;
+  }
+  const instance = instanceResult.value;
+  const byPack = new Map(instance.packs.map((l) => [l.pack, l.folder]));
+  const indexed = indexedResult.value.filter((ip) => {
+    const folder = byPack.get(ip.pack);
+    if (!folder) return false;
+    ip.folder = folder;
+    return true;
   });
-  const indexed = await indexProject(project, instance.packs);
   return { project, instance, baseline: template.baseline, indexed };
 }
 

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { dataDir } from "../../core/paths.ts";
 import type { BdsInstall } from "./install.ts";
-import { claimSlot, createInstance, dirLinkType, disposeInstance, keepInstance, releaseSlot, setProperties, slotDir } from "./instance.ts";
+import { claimSlot, createInstance, dirLinkType, disposeInstance, keepInstance, packVersion, releaseSlot, setProperties, slotDir } from "./instance.ts";
 
 describe("server.properties", () => {
   it("rewrites and appends server.properties keys", () => {
@@ -19,6 +19,15 @@ describe("dirLinkType", () => {
     expect(dirLinkType("win32")).toBe("junction");
     expect(dirLinkType("linux")).toBe("dir");
     expect(dirLinkType("darwin")).toBe("dir");
+  });
+});
+
+describe("packVersion", () => {
+  it("parses semver strings with prerelease or build metadata into [major, minor, patch]", () => {
+    expect(packVersion({ version: "1.2.3" })).toEqual([1, 2, 3]);
+    expect(packVersion({ version: "1.2.3-beta.1" })).toEqual([1, 2, 3]);
+    expect(packVersion({ version: "2.10.4+build.9" })).toEqual([2, 10, 4]);
+    expect(packVersion({})).toEqual([1, 0, 0]);
   });
 });
 

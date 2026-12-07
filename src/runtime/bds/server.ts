@@ -4,7 +4,6 @@ import { EventEmitter } from "node:events";
 import { createWriteStream, existsSync, type WriteStream } from "node:fs";
 import { join, win32 } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { setTimeout as sleep } from "node:timers/promises";
 import { findOnPath } from "../../core/which.ts";
 import { CONSOLE_LOG, serverExecutable } from "./files.ts";
 
@@ -93,12 +92,16 @@ export class BdsServer extends EventEmitter {
   serverVersion?: string;
   #proc: ChildProcessWithoutNullStreams;
   #log: WriteStream;
+  #logEnded = false;
+  #logClosed?: Promise<void>;
   #exited: Promise<number | null>;
+  #commandQueue: Promise<unknown> = Promise.resolve();
 
   constructor(dir: string) {
     super();
     this.dir = dir;
     this.#log = createWriteStream(join(dir, CONSOLE_LOG));
+    this.#log.on("error", () => {});
     const stdbuf = process.platform !== "win32" ? findStdbuf() : undefined;
     const { command, args, env } = serverCommand(dir, process.platform, stdbuf);
     this.#proc = spawn(command, args, {
@@ -113,27 +116,58 @@ export class BdsServer extends EventEmitter {
     const streams = [this.#proc.stdout, this.#proc.stderr].map((stream) => {
       const splitter = new LineSplitter();
       stream.on("data", (chunk: Buffer) => {
-        this.#log.write(chunk);
+        if (!this.#logEnded && !this.#log.destroyed) this.#log.write(chunk);
         for (const text of splitter.push(chunk)) this.#line(text);
       });
       return splitter;
     });
     this.#proc.stdin.on("error", () => {});
-    this.#proc.on("error", (err) => {
+    let settled = false;
+    const settle = (code: number | null, flush: boolean): void => {
+      if (settled) return;
+      settled = true;
       live.delete(this.#proc);
-      this.#line(`[sculkwire] failed to spawn bedrock_server: ${err.message}`);
-      this.state = "exited";
-      resolve(null);
-    });
-    this.#proc.on("exit", (code) => {
-      live.delete(this.#proc);
-      for (const splitter of streams) for (const text of splitter.end()) this.#line(text);
+      if (flush) {
+        for (const splitter of streams) for (const text of splitter.end()) this.#line(text);
+      }
       this.exitCode = code;
       this.state = "exited";
-      this.#log.end();
-      this.emit("exit", code);
-      resolve(code);
+      void this.#closeLog().then(() => {
+        this.emit("exit", code);
+        resolve(code);
+      });
+    };
+    this.#proc.on("exit", () => {
+      live.delete(this.#proc);
     });
+    this.#proc.on("error", (err) => {
+      if (settled) return;
+      this.#line(`[sculkwire] failed to spawn bedrock_server: ${err.message}`);
+      settle(null, false);
+    });
+    this.#proc.on("close", (code) => {
+      settle(code, true);
+    });
+  }
+
+  #closeLog(): Promise<void> {
+    if (this.#logClosed) return this.#logClosed;
+    this.#logEnded = true;
+    this.#logClosed = new Promise<void>((res) => {
+      if (this.#log.closed || this.#log.destroyed || this.#log.errored) {
+        res();
+        return;
+      }
+      const done = (): void => {
+        this.#log.off("close", done);
+        this.#log.off("error", done);
+        res();
+      };
+      this.#log.once("close", done);
+      this.#log.once("error", done);
+      this.#log.end();
+    });
+    return this.#logClosed;
   }
 
   #line(text: string): void {
@@ -218,30 +252,49 @@ export class BdsServer extends EventEmitter {
    * Wait until no console line arrived for `quietMs` (after at least one new line past `from` when
    * `needOutput`), capped at `maxMs`. Returns the lines after `from`.
    */
-  async quiet(from: number, opts: { quietMs?: number; maxMs?: number; needOutput?: boolean } = {}): Promise<ConsoleLine[]> {
+  quiet(from: number, opts: { quietMs?: number; maxMs?: number; needOutput?: boolean } = {}): Promise<ConsoleLine[]> {
     const quietMs = opts.quietMs ?? 400;
     const maxMs = opts.maxMs ?? COMMAND_MAX_MS;
-    const start = Date.now();
-    let seen = this.lines.length;
-    let quietSince = Date.now();
-    while (Date.now() - start < maxMs && this.state !== "exited") {
-      await sleep(50);
-      if (this.lines.length !== seen) {
-        seen = this.lines.length;
-        quietSince = Date.now();
-      } else if ((!opts.needOutput || seen > from) && Date.now() - quietSince >= quietMs) break;
-    }
-    return this.lines.slice(from);
+    if (this.state === "exited" || maxMs <= 0) return Promise.resolve(this.lines.slice(from));
+    const { promise, resolve } = Promise.withResolvers<ConsoleLine[]>();
+    let quietTimer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (): void => {
+      clearTimeout(maxTimer);
+      if (quietTimer) clearTimeout(quietTimer);
+      this.off("line", onLine);
+      this.off("exit", finish);
+      resolve(this.lines.slice(from));
+    };
+    const armQuiet = (): void => {
+      if (quietTimer) clearTimeout(quietTimer);
+      if (!opts.needOutput || this.lines.length > from) {
+        quietTimer = setTimeout(finish, quietMs);
+      }
+    };
+    const onLine = (): void => {
+      armQuiet();
+    };
+    const maxTimer = setTimeout(finish, maxMs);
+    this.on("line", onLine);
+    this.once("exit", finish);
+    armQuiet();
+    return promise;
   }
 
   /**
    * Send a console command and collect the lines it prints: everything until the console is quiet for
-   * `quietMs` (BDS does not correlate output with commands), capped at `maxMs`.
+   * `quietMs` (BDS does not correlate output with commands), capped at `maxMs`. Concurrent calls are serialized
+   * so commands and their output never interleave.
    */
-  async command(command: string, opts: { quietMs?: number; maxMs?: number } = {}): Promise<ConsoleLine[]> {
-    const from = this.lines.length;
-    this.write(command);
-    return this.quiet(from, { ...opts, needOutput: true });
+  command(command: string, opts: { quietMs?: number; maxMs?: number } = {}): Promise<ConsoleLine[]> {
+    const run = async (): Promise<ConsoleLine[]> => {
+      const from = this.lines.length;
+      this.write(command);
+      return this.quiet(from, { ...opts, needOutput: true });
+    };
+    const next = this.#commandQueue.then(run, run);
+    this.#commandQueue = next.catch(() => {});
+    return next;
   }
 
   /** `stop` on the console, wait up to `graceMs`, then kill (SIGKILL; TerminateProcess on Windows). Returns the exit code. */
@@ -253,7 +306,11 @@ export class BdsServer extends EventEmitter {
     } catch {
       // already gone
     }
-    const timer = setTimeout(() => this.#proc.kill("SIGKILL"), graceMs);
+    const timer = setTimeout(() => {
+      this.#proc.kill("SIGKILL");
+      this.#proc.stdout.destroy();
+      this.#proc.stderr.destroy();
+    }, graceMs);
     const code = await this.#exited;
     clearTimeout(timer);
     return code;

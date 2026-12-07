@@ -3,6 +3,7 @@
  * `world/` is a world BDS generated once (packs are attached per instance, experiments set per instance), and
  * `baseline.json` lists the warnings/errors a pack-less server with Beta APIs prints, to subtract from checks.
  */
+import { randomBytes } from "node:crypto";
 import { cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { dataDir } from "../../core/paths.ts";
@@ -21,31 +22,39 @@ const pending = new Map<string, Promise<Template>>();
 
 async function build(install: BdsInstall, dir: string, log: (line: string) => void): Promise<Template> {
   log(`generating BDS ${install.version} template world (one-time)`);
-  const tmp = `${dir}.tmp-${process.pid}`;
+  const tmp = `${dir}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
   await rm(tmp, { recursive: true, force: true });
   await mkdir(tmp, { recursive: true });
-  const fresh = await createInstance({ install, noWorld: true });
   try {
-    const run = await runOnce(fresh, { settleMs: 1000 });
-    if (run.status !== "started") {
-      throw new Error(`BDS ${install.version} did not start (${run.status}):\n${run.server.tail()}`);
+    const fresh = await createInstance({ install, noWorld: true });
+    try {
+      const run = await runOnce(fresh, { settleMs: 1000 });
+      if (run.status !== "started") {
+        throw new Error(`BDS ${install.version} did not start (${run.status}):\n${run.server.tail()}`);
+      }
+      await cp(fresh.worldDir, join(tmp, "world"), { recursive: true });
+      for (const f of ["world_behavior_packs.json", "world_resource_packs.json"]) await rm(join(tmp, "world", f), { force: true });
+    } finally {
+      await disposeInstance(fresh);
     }
-    await cp(fresh.worldDir, join(tmp, "world"), { recursive: true });
-    for (const f of ["world_behavior_packs.json", "world_resource_packs.json"]) await rm(join(tmp, "world", f), { force: true });
-  } finally {
-    await disposeInstance(fresh);
+    const base = await createInstance({ install, templateWorld: join(tmp, "world") });
+    try {
+      const run = await runOnce(base, { settleMs: 3000 });
+      if (run.status !== "started") {
+        throw new Error(`BDS ${install.version} baseline run did not start (${run.status}):\n${run.server.tail()}`);
+      }
+      const { entries } = await collectLogs(base, run.server);
+      const keys = [...new Set(entries.filter((e) => e.severity !== "info").map(entryKey))].sort();
+      await writeFile(join(tmp, "baseline.json"), JSON.stringify(keys, null, 2));
+    } finally {
+      await disposeInstance(base);
+    }
+    await rm(dir, { recursive: true, force: true });
+    await rename(tmp, dir);
+  } catch (err) {
+    await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
+    throw err;
   }
-  const base = await createInstance({ install, templateWorld: join(tmp, "world") });
-  try {
-    const run = await runOnce(base, { settleMs: 3000 });
-    const { entries } = await collectLogs(base, run.server);
-    const keys = [...new Set(entries.filter((e) => e.severity !== "info").map(entryKey))].sort();
-    await writeFile(join(tmp, "baseline.json"), JSON.stringify(keys, null, 2));
-  } finally {
-    await disposeInstance(base);
-  }
-  await rm(dir, { recursive: true, force: true });
-  await rename(tmp, dir);
   return load(dir);
 }
 

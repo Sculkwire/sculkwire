@@ -63,19 +63,25 @@ export class RequestQueue<T> {
       this.#release();
       throw this.#closed;
     }
+    const existing = this.#inFlight.get(id);
+    if (existing) existing.reject(new Error(`duplicate request id ${id}`));
     const { promise, resolve, reject } = Promise.withResolvers<T>();
-    const done = () => {
+    let settled = false;
+    const done = (): boolean => {
+      if (settled) return false;
+      settled = true;
       clearTimeout(timer);
-      this.#inFlight.delete(id);
+      if (this.#inFlight.get(id) === entry) this.#inFlight.delete(id);
       this.#release();
+      return true;
     };
     const entry: Pending<T> = {
       resolve: (v) => {
-        done();
+        if (!done()) return;
         resolve(v);
       },
       reject: (e) => {
-        done();
+        if (!done()) return;
         reject(e);
       },
     };

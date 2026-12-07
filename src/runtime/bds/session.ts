@@ -51,6 +51,8 @@ export interface SessionInfo {
 }
 
 const sessions = new Map<string, BdsSession>();
+/** Grace window for the script debugger to finish attaching after `Server started.` (packs without scripts have no target). */
+const ATTACH_GRACE_MS = 2_500;
 
 export function sessionPacks(indexed: readonly IndexedPack[]): SessionInfo["packs"] {
   return indexed.map((p) => ({ name: p.pack.name ?? p.pack.uuid ?? p.folder ?? "", kind: p.pack.kind, path: p.pack.relDir || "." }));
@@ -71,6 +73,11 @@ function info(s: BdsSession): SessionInfo {
     packs: sessionPacks(s.indexed),
     startedAt: new Date(s.startedAt).toISOString(),
   };
+}
+
+/** Snapshot of every BDS session currently tracked by this process. */
+export function listSessions(): SessionInfo[] {
+  return [...sessions.values()].map(info);
 }
 
 function getSession(id: string): BdsSession {
@@ -142,10 +149,20 @@ export async function startSession(path: string, opts: StartOptions = {}): Promi
     await disposeRun(instance, opts.keep);
     throw new Error(`BDS session did not start: ${errorMessage(err)}\n${server.tail()}`);
   }
-  await attach;
+  if (wantDebugger && !session.debugger && !session.debuggerError) {
+    const grace = setTimeout(() => attaching.abort(), ATTACH_GRACE_MS);
+    try {
+      await attach;
+    } finally {
+      clearTimeout(grace);
+    }
+  } else {
+    await attach;
+  }
   // Let the post-start banner (telemetry notice) flush so it does not land in the first command's output.
   await server.quiet(server.lines.length, { quietMs: 300, maxMs: 3000 });
-  server.once("exit", () => session.debugger?.close());
+  if (server.state === "exited") session.debugger?.close();
+  else server.once("exit", () => session.debugger?.close());
   return info(session);
 }
 
@@ -184,8 +201,14 @@ export async function sessionCommand(
   }
   const reload = RELOAD_RE.exec(command);
   if (reload) {
-    await followRegolithOutput(s);
-    return { lines: await s.server.command(reload[1] ? "reload all" : "reload", { quietMs: 800, maxMs: 15_000 }), via: "console" };
+    await refreshSessionPacks(s);
+    return {
+      lines: await s.server.command(reload[1] ? "reload all" : "reload", {
+        quietMs: opts.quietMs ?? 800,
+        maxMs: opts.maxMs ?? 15_000,
+      }),
+      via: "console",
+    };
   }
   return { lines: await s.server.command(command, opts), via: "console" };
 }
@@ -231,6 +254,19 @@ export async function followRegolithOutput(s: Pick<BdsSession, "projectRoot" | "
   }
   s.project = fresh;
   s.indexed = await indexProject(s.project, s.instance.packs);
+}
+
+/**
+ * Refresh a symlink session's pack index before a `reload`: for a Regolith build follow rgl's current output
+ * (`followRegolithOutput`), and for plain symlinked packs re-index so edits on disk map to updated lines.
+ */
+export async function refreshSessionPacks(s: Pick<BdsSession, "projectRoot" | "project" | "packMode" | "instance" | "indexed">): Promise<void> {
+  if (s.packMode !== "symlink") return;
+  if (s.project.build) {
+    await followRegolithOutput(s);
+  } else {
+    s.indexed = await indexProject(s.project, s.instance.packs);
+  }
 }
 
 export type ProfileResult = { action: "start" } | ({ action: "capture" | "stop" } & ProfileSummary);

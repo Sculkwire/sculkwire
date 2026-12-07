@@ -1,6 +1,10 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import { zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import { PrerequisiteError } from "../../core/errors.ts";
-import { assertHostSupported, bdsPlatformFor, parseLinks, pickLink, type BdsLink } from "./install.ts";
+import { assertHostSupported, bdsPlatformFor, parseLinks, pickLink, unzipTo, type BdsLink } from "./install.ts";
 
 const links: BdsLink[] = [
   { channel: "stable", platform: "linux", version: "1.26.63.1", url: "https://x/bin-linux/bedrock-server-1.26.63.1.zip" },
@@ -58,5 +62,26 @@ describe("BDS download links", () => {
       { channel: "stable", platform: "linux", version: "1.26.63.1", url: expect.stringContaining("bin-linux/") },
       { channel: "preview", platform: "windows", version: "1.26.70.23", url: expect.stringContaining("bin-win-preview/") },
     ]);
+  });
+});
+
+describe("unzipTo", () => {
+  it("extracts nested files into a relative destination and blocks zip-slip entries", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sculk-unzip-"));
+    try {
+      const archive = zipSync({
+        "a/b/hello.txt": Buffer.from("hi"),
+        "a/c/world.txt": Buffer.from("there"),
+      });
+      const rel = relative(process.cwd(), join(dir, "out"));
+      await unzipTo(archive, rel);
+      expect(await readFile(join(dir, "out", "a", "b", "hello.txt"), "utf8")).toBe("hi");
+      expect(await readFile(join(dir, "out", "a", "c", "world.txt"), "utf8")).toBe("there");
+
+      const evil = zipSync({ "../escape.txt": Buffer.from("bad") });
+      await expect(unzipTo(evil, join(dir, "safe"))).rejects.toThrow(/escapes target/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

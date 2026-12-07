@@ -6,9 +6,11 @@ import { onShutdown } from "../../core/shutdown.ts";
 import { bdsCheck, CHECK_SETTLE_MS, describeCheck } from "./check.ts";
 import { describeGameTest, runGameTests } from "./gametest.ts";
 import { COMMAND_MAX_MS } from "./server.ts";
-import { sessionCommand, sessionLogs, sessionProfile, startSession, stopAllSessions, stopSession } from "./session.ts";
+import { listSessions, sessionCommand, sessionLogs, sessionProfile, startSession, stopAllSessions, stopSession } from "./session.ts";
 
 const channel = channelSchema.optional().describe("BDS release channel (default stable)");
+const experiments = z.array(z.string()).optional().describe('level.dat experiment keys to enable (default ["gametest"] for Beta APIs)');
+const keep = z.boolean().optional().describe("Keep the server instance directory");
 const acceptEula = z
   .boolean()
   .optional()
@@ -50,7 +52,8 @@ export function register(server: McpServer): void {
         path: z.string().describe("Project or pack directory"),
         channel,
         settleMs: z.number().int().min(0).max(120_000).optional().describe(`Run time after \`Server started\` (default ${CHECK_SETTLE_MS})`),
-        keep: z.boolean().optional().describe("Keep the server instance directory"),
+        experiments,
+        keep,
         acceptEula,
       },
       outputSchema: {
@@ -64,9 +67,9 @@ export function register(server: McpServer): void {
         instanceDir: z.string().optional(),
       },
     },
-    async ({ path, channel: ch, settleMs, keep, acceptEula: eula }) => {
+    async ({ path, channel: ch, settleMs, experiments: exps, keep: keepDir, acceptEula: eula }) => {
       try {
-        const r = await bdsCheck(path, { channel: ch, settleMs, keep, acceptEula: eula });
+        const r = await bdsCheck(path, { channel: ch, settleMs, experiments: exps, keep: keepDir, acceptEula: eula });
         const head = describeCheck(r);
         return ok(r.diagnostics.length ? `${head}\n${diagText(r.diagnostics)}` : head, { ...r, summary: summarize(r.diagnostics) });
       } catch (err) {
@@ -90,6 +93,10 @@ export function register(server: McpServer): void {
         tags: z.array(z.string()).optional().describe('GameTest tags (default ["suite:all"])'),
         mode: z.enum(["automation", "command"]).optional(),
         timeoutMs: z.number().int().min(5000).max(3_600_000).optional(),
+        timeoutTicks: z.number().int().min(1).max(7_200_000).optional().describe("Per-run tick limit in automation mode (timeout_ticks)"),
+        repeatCount: z.number().int().min(1).max(1000).optional().describe("Times to repeat the GameTest suite in automation mode (default 1)"),
+        experiments,
+        keep,
         channel,
         acceptEula,
       },
@@ -105,12 +112,23 @@ export function register(server: McpServer): void {
         durationMs: z.number(),
         diagnostics: z.array(diagnosticSchema),
         rawLogPath: z.string().optional(),
+        instanceDir: z.string().optional(),
         exitCode: z.number(),
       },
     },
-    async ({ path, tags, mode, timeoutMs, channel: ch, acceptEula: eula }) => {
+    async ({ path, tags, mode, timeoutMs, timeoutTicks, repeatCount, experiments: exps, keep: keepDir, channel: ch, acceptEula: eula }) => {
       try {
-        const r = await runGameTests(path, { tags, mode, timeoutMs, channel: ch, acceptEula: eula });
+        const r = await runGameTests(path, {
+          tags,
+          mode,
+          timeoutMs,
+          timeoutTicks,
+          repeatCount,
+          experiments: exps,
+          keep: keepDir,
+          channel: ch,
+          acceptEula: eula,
+        });
         const failures = r.results.filter((t) => t.result !== "passed").map((t) => `  ${t.name}: ${t.result} ${t.error}`);
         const head = describeGameTest(r) ?? `GameTest not run, rgl has not built the Regolith project:\n${diagText(r.diagnostics)}`;
         const text = [head, ...failures].join("\n");
@@ -136,14 +154,42 @@ export function register(server: McpServer): void {
         channel,
         packMode: z.enum(["symlink", "copy"]).optional(),
         debugger: z.boolean().optional().describe("Attach the script debugger (default true)"),
+        experiments,
+        keep,
         acceptEula,
       },
       outputSchema: sessionInfoSchema,
     },
-    async ({ path, channel: ch, packMode, debugger: dbg, acceptEula: eula }) => {
+    async ({ path, channel: ch, packMode, debugger: dbg, experiments: exps, keep: keepDir, acceptEula: eula }) => {
       try {
-        const s = await startSession(path, { channel: ch, packMode, debugger: dbg, acceptEula: eula });
+        const s = await startSession(path, { channel: ch, packMode, debugger: dbg, experiments: exps, keep: keepDir, acceptEula: eula });
         return ok(`BDS ${s.serverVersion} session ${s.id} running on port ${s.port}; debugger ${s.debugger.attached ? "attached" : `not attached${s.debugger.error ? ` (${s.debugger.error})` : ""}`}`, s);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "bds_session_list",
+    {
+      title: "List BDS sessions",
+      description: "List active BDS sessions managed by this MCP server (id, state, version, port, debugger status, packs, startedAt).",
+      inputSchema: {},
+      outputSchema: { sessions: z.array(z.object(sessionInfoSchema)) },
+    },
+    async () => {
+      try {
+        const list = listSessions();
+        const text = list.length
+          ? `${list.length} session(s):\n${list
+              .map(
+                (s) =>
+                  `  ${s.id} (${s.state}, BDS ${s.serverVersion}, port ${s.port}, debugger ${s.debugger.attached ? "attached" : "not attached"}, ${s.projectRoot})`,
+              )
+              .join("\n")}`
+          : "no active BDS sessions";
+        return ok(text, { sessions: list });
       } catch (err) {
         return fail(err);
       }
@@ -204,12 +250,20 @@ export function register(server: McpServer): void {
       title: "Stop a BDS session",
       description: "Stop the server, return its exit code, the diagnostics of the whole run and the raw log path.",
       inputSchema: { id: z.string() },
-      outputSchema: { exitCode: z.number().nullable(), rawLogPath: z.string(), diagnostics: z.array(diagnosticSchema) },
+      outputSchema: {
+        exitCode: z.number().nullable(),
+        rawLogPath: z.string(),
+        diagnostics: z.array(diagnosticSchema),
+        instanceDir: z.string().optional(),
+      },
     },
     async ({ id }) => {
       try {
         const r = await stopSession(id);
-        return ok(`stopped ${id} (exit ${r.exitCode}); ${r.diagnostics.length} diagnostic(s); log ${r.rawLogPath}`, r);
+        return ok(
+          `stopped ${id} (exit ${r.exitCode}); ${r.diagnostics.length} diagnostic(s); log ${r.rawLogPath}${r.instanceDir ? `; kept ${r.instanceDir}` : ""}`,
+          r,
+        );
       } catch (err) {
         return fail(err);
       }

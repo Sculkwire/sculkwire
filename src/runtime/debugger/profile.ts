@@ -40,12 +40,14 @@ export interface ProfileSummary {
 
 /** V8's default sampling interval, which Minecraft's script profiler uses (pure script samples are 1000 µs apart). */
 const DEFAULT_INTERVAL_US = 1000;
+/** A game tick is 50 ms (50 000 µs); gaps at or above 20 ms are inter-tick idle waits, not the sampling interval. */
+const MAX_SAMPLE_GAP_US = 20_000;
 
 /** The capture carries no interval field: the median gap between samples, at least V8's default 1 ms. */
 function samplingIntervalUs(deltas: number[]): number {
   const gaps = deltas
     .slice(1)
-    .filter((d) => d > 0)
+    .filter((d) => d > 0 && d < MAX_SAMPLE_GAP_US)
     .sort((a, b) => a - b);
   const median = gaps.length > 0 ? gaps[Math.floor((gaps.length - 1) / 2)]! : 0;
   return Math.max(DEFAULT_INTERVAL_US, median);

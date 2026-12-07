@@ -1,8 +1,8 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { findStdbuf, LineSplitter, serverCommand } from "./server.ts";
+import { BdsServer, findStdbuf, LineSplitter, serverCommand } from "./server.ts";
 
 describe("findStdbuf", () => {
   // findStdbuf runs on Linux only (Windows starts bedrock_server.exe without it) and always looks with Linux rules: a
@@ -67,5 +67,73 @@ describe("LineSplitter", () => {
     const s = new LineSplitter();
     expect(s.push(Buffer.from("a\nb\r"))).toEqual(["a"]);
     expect(s.end()).toEqual(["b"]);
+  });
+});
+
+describe("BdsServer lifecycle", () => {
+  function fakeServerDir(script: string): string {
+    const dir = mkdtempSync(join(tmpdir(), "sculkwire-bds-srv-"));
+    const exe = join(dir, "bedrock_server");
+    writeFileSync(exe, `#!/bin/sh\n${script}\n`);
+    chmodSync(exe, 0o755);
+    return dir;
+  }
+
+  it.skipIf(process.platform === "win32")("flushes trailing output and console.log before exited resolves", async () => {
+    const dir = fakeServerDir('printf "Server started.\\nfinal-no-newline"');
+    try {
+      const srv = new BdsServer(dir);
+      const code = await srv.exited;
+      expect(code).toBe(0);
+      expect(srv.text()).toEqual(["Server started.", "final-no-newline"]);
+      expect(readFileSync(join(dir, "console.log"), "utf8")).toBe("Server started.\nfinal-no-newline");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("emits exit(null) and settles cleanly when bedrock_server fails to spawn", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sculkwire-bds-missing-"));
+    try {
+      const srv = new BdsServer(dir);
+      const exitedEvent = new Promise<number | null>((r) => srv.once("exit", r));
+      const code = await srv.exited;
+      // On Linux with stdbuf, stdbuf spawns and exits non-zero (127); without stdbuf or on Windows, spawn emits ENOENT (null).
+      expect(await exitedEvent).toBe(code);
+      expect(srv.state).toBe("exited");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("serializes concurrent command() calls and settles quiet() immediately on exit", async () => {
+    const dir = fakeServerDir(
+      [
+        'echo "Server started."',
+        "while IFS= read -r cmd; do",
+        '  if [ "$cmd" = "stop" ]; then exit 0; fi',
+        '  echo "begin:$cmd"',
+        "  sleep 0.05",
+        '  echo "end:$cmd"',
+        "done",
+      ].join("\n"),
+    );
+    try {
+      const srv = new BdsServer(dir);
+      await srv.started(5000);
+      const [first, second] = await Promise.all([
+        srv.command("one", { quietMs: 120, maxMs: 2000 }),
+        srv.command("two", { quietMs: 120, maxMs: 2000 }),
+      ]);
+      expect(first.map((l) => l.text)).toEqual(["begin:one", "end:one"]);
+      expect(second.map((l) => l.text)).toEqual(["begin:two", "end:two"]);
+      const t0 = Date.now();
+      const q = srv.quiet(srv.lines.length, { quietMs: 5000, maxMs: 5000 });
+      await srv.stop(2000);
+      await q;
+      expect(Date.now() - t0).toBeLessThan(1500);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

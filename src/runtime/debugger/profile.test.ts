@@ -98,4 +98,22 @@ describe("profile summary", () => {
     expect(byName.get("Test::fail")).toMatchObject({ line: 15, native: true });
     expect(byName.get("busyWork")).toMatchObject({ line: 24, native: false });
   });
+
+  it("ignores inter-tick gaps (>= 20 ms) when estimating the sampling interval", () => {
+    const frame = (functionName: string, lineNumber: number) => ({ functionName, url: "tick.js", lineNumber, columnNumber: 0 });
+    // One sample per tick (every 50 ms): every gap is 50 000 µs, so intervalMs must fall back to 1 ms, not 50 ms.
+    const s = summarizeProfile({
+      nodes: [
+        { id: 1, callFrame: frame("(root)", -1), children: [2] },
+        { id: 2, callFrame: frame("onTick", 10) },
+      ],
+      startTime: 0,
+      endTime: 500_000,
+      samples: [2, 2, 2, 2, 2],
+      timeDeltas: [50_000, 50_000, 50_000, 50_000, 50_000],
+    });
+    expect(s.intervalMs).toBe(1);
+    expect(s.functions[0]).toMatchObject({ functionName: "onTick", selfMs: 5 });
+    expect(s.idleMs).toBe(495);
+  });
 });

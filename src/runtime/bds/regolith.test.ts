@@ -200,6 +200,37 @@ describe("Regolith projects on BDS", () => {
     expect(ds.find((d) => d.message.includes("Error: lib"))).toMatchObject({ file: "assets/data/scripts/lib.ts", range: { start: { line: 2 } } });
   });
 
+  it("retries indented lines at first non-whitespace column and loads source maps for .cjs and >1MB scripts", async () => {
+    const root = await regolithProject("indented-large");
+    const out = await rglBuilt(root);
+    // Indented built line 2 maps at column 2 (0-based) to main.ts line 4; column 0 has no mapping on line 2.
+    await writeFile(join(out.bp, "scripts", "indented.cjs"), "const a = 1;\n  throw new Error('indented');\n//# sourceMappingURL=indented.cjs.map\n");
+    await writeFile(
+      join(out.bp, "scripts", "indented.cjs.map"),
+      JSON.stringify({ version: 3, file: "indented.cjs", sources: ["../../data/scripts/main.ts"], names: [], mappings: "AAAA;EAGA" }),
+    );
+    // Large script (> 1 MB) is skipped by indexPack texts, but its source map still loads.
+    const padding = "// " + "x".repeat(1_050_000) + "\n";
+    await writeFile(join(out.bp, "scripts", "huge.js"), padding + "throw new Error('huge');\n//# sourceMappingURL=huge.js.map\n");
+    await writeFile(
+      join(out.bp, "scripts", "huge.js.map"),
+      JSON.stringify({ version: 3, file: "huge.js", sources: ["../../data/scripts/lib.ts"], names: [], mappings: ";AACA" }),
+    );
+
+    const project = await projectPacks(root);
+    const indexed = await indexProject(project, project.loadable.map((pack, i) => ({ pack, folder: `${i}_${pack.kind}` })));
+    const ds = entriesToDiagnostics(
+      parseConsole([
+        "[2026-11-07 17:05:35:898 ERROR] [Scripting] [Echo Wand BP] Error: indented    at <anonymous> (indented.cjs:2)",
+        "",
+        "[2026-11-07 17:05:35:899 ERROR] [Scripting] [Echo Wand BP] Error: huge    at <anonymous> (huge.js:2:1)",
+      ]),
+      indexed,
+    );
+    expect(ds.find((d) => d.message.includes("Error: indented"))).toMatchObject({ file: "data/scripts/main.ts", range: { start: { line: 4 } } });
+    expect(ds.find((d) => d.message.includes("Error: huge"))).toMatchObject({ file: "data/scripts/lib.ts", range: { start: { line: 2 } } });
+  });
+
   it("reports a filtered profile rgl has not built as regolith.not-built and starts no server", async () => {
     const root = await regolithProject("unbuilt");
     const project = await projectPacks(root);

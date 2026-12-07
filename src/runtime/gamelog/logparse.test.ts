@@ -1,6 +1,9 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { PackInfo } from "../../core/project.ts";
-import { entriesToDiagnostics, entryKey, locate, parseConsole, parseContentLog, mergeEntries, type IndexedPack } from "./logparse.ts";
+import { entriesToDiagnostics, entryKey, indexPack, locate, parseConsole, parseContentLog, mergeEntries, type IndexedPack } from "./logparse.ts";
 
 function pack(kind: PackInfo["kind"], relDir: string, name: string, texts: Record<string, string>, identifiers: Record<string, string> = {}): IndexedPack {
   return {
@@ -81,6 +84,16 @@ describe("content log file parsing", () => {
     expect(merged.filter((e) => e.category === "Recipes")).toHaveLength(1);
     expect(merged.some((e) => e.category === "Molang")).toBe(true);
   });
+
+  it("keeps distinct entries that differ only in digits while deduplicating exact duplicates", () => {
+    const a = parseConsole([
+      "[2026-11-07 17:05:36:201 WARN] [Commands] Error on line 2: syntax error",
+      "[2026-11-07 17:05:36:202 WARN] [Commands] Error on line 5: syntax error",
+    ]);
+    const b = parseContentLog("17:05:36[Commands][warning]-Error on line 2: syntax error\n");
+    const merged = mergeEntries(a, b);
+    expect(merged.map((e) => e.message)).toEqual(["Error on line 2: syntax error", "Error on line 5: syntax error"]);
+  });
 });
 
 describe("content log → diagnostics", () => {
@@ -124,5 +137,24 @@ describe("helpers", () => {
   it("locate returns 1-based line/column ranges", () => {
     expect(locate("ab\ncd\nxyz", "yz")).toEqual({ start: { line: 3, column: 2 }, end: { line: 3, column: 4 } });
     expect(locate("abc", "q")).toBeUndefined();
+  });
+
+  it("indexPack supports parseJsonc: false to skip identifier extraction", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sculk-index-"));
+    try {
+      await mkdir(join(dir, "recipes"), { recursive: true });
+      await writeFile(join(dir, "recipes", "test_item.json"), RECIPE);
+      const p: PackInfo = { kind: "behavior", dir, relDir: "BP", uuid: "u", version: "1.0.0" };
+      const full = await indexPack(p);
+      expect(full.identifiers.get("mcbe:test_item_recipe")).toBe("recipes/test_item.json");
+      expect(full.texts.get("recipes/test_item.json")).toBe(RECIPE);
+
+      const shallow = await indexPack(p, undefined, { parseJsonc: false });
+      expect(shallow.identifiers.size).toBe(0);
+      expect(shallow.texts.get("recipes/test_item.json")).toBe(RECIPE);
+      expect(shallow.files).toEqual(["recipes/test_item.json"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

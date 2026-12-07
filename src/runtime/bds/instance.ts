@@ -271,24 +271,29 @@ export async function linkDir(src: string, dst: string, platform: NodeJS.Platfor
 
 async function linkInstall(from: string, to: string): Promise<void> {
   await mkdir(to, { recursive: true });
-  for (const entry of await readdir(from, { withFileTypes: true })) {
-    if (SKIP.has(entry.name)) continue;
-    const src = join(from, entry.name);
-    const dst = join(to, entry.name);
-    if (entry.isDirectory()) await linkDir(src, dst);
-    else if (COPY_FILES[entry.name]) await copyFile(src, dst);
-    else {
-      try {
-        await link(src, dst);
-      } catch {
-        await copyFile(src, dst);
+  const entries = (await readdir(from, { withFileTypes: true })).filter((e) => !SKIP.has(e.name));
+  await Promise.all(
+    entries.map(async (entry) => {
+      const src = join(from, entry.name);
+      const dst = join(to, entry.name);
+      if (entry.isDirectory()) await linkDir(src, dst);
+      else if (COPY_FILES[entry.name]) await copyFile(src, dst);
+      else {
+        try {
+          await link(src, dst);
+        } catch {
+          await copyFile(src, dst);
+        }
       }
-    }
-  }
+    }),
+  );
 }
 
-function packVersion(pack: PackInfo): number[] {
-  return (pack.version ?? "1.0.0").split(".").map((n) => Number(n) || 0);
+export function packVersion(pack: Pick<PackInfo, "version">): [number, number, number] {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(pack.version ?? "");
+  if (m) return [Number(m[1]), Number(m[2]), Number(m[3])];
+  const parts = (pack.version ?? "1.0.0").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  return [parts[0] ?? 1, parts[1] ?? 0, parts[2] ?? 0];
 }
 
 export async function createInstance(opts: InstanceOptions): Promise<BdsInstance> {
@@ -343,19 +348,24 @@ async function fillInstance(opts: InstanceOptions, id: string, slot: SlotClaim, 
     await writeFile(levelDat, writeLevelDat(level));
   }
 
-  const packs: LoadedPack[] = [];
+  const validPacks = (opts.packs ?? [])
+    .map((pack, i) => ({ pack, i }))
+    .filter(({ pack }) => (pack.kind === "behavior" || pack.kind === "resource") && !!pack.uuid);
+  const packs: LoadedPack[] = await Promise.all(
+    validPacks.map(async ({ pack, i }) => {
+      const sub = pack.kind === "behavior" ? "behavior_packs" : "resource_packs";
+      const folder = `${i}_${basename(pack.dir).replace(/[^\w.-]+/g, "_")}`;
+      const worldPath = join(worldDir, sub, folder);
+      await mkdir(join(worldDir, sub), { recursive: true });
+      if (opts.packMode === "symlink") await linkDir(resolve(pack.dir), worldPath);
+      else await cp(pack.dir, worldPath, { recursive: true, filter: (src) => !/[\\/](\.git|node_modules)$/.test(src) });
+      return { pack, folder, worldPath };
+    }),
+  );
   const bp: { pack_id: string; version: number[] }[] = [];
   const rp: { pack_id: string; version: number[] }[] = [];
-  for (const [i, pack] of (opts.packs ?? []).entries()) {
-    if ((pack.kind !== "behavior" && pack.kind !== "resource") || !pack.uuid) continue;
-    const sub = pack.kind === "behavior" ? "behavior_packs" : "resource_packs";
-    const folder = `${i}_${basename(pack.dir).replace(/[^\w.-]+/g, "_")}`;
-    const worldPath = join(worldDir, sub, folder);
-    await mkdir(join(worldDir, sub), { recursive: true });
-    if (opts.packMode === "symlink") await symlink(resolve(pack.dir), worldPath, dirLinkType(process.platform));
-    else await cp(pack.dir, worldPath, { recursive: true, filter: (src) => !/[\\/](\.git|node_modules)$/.test(src) });
-    packs.push({ pack, folder, worldPath });
-    (pack.kind === "behavior" ? bp : rp).push({ pack_id: pack.uuid, version: packVersion(pack) });
+  for (const { pack } of packs) {
+    (pack.kind === "behavior" ? bp : rp).push({ pack_id: pack.uuid!, version: packVersion(pack) });
   }
   if (!opts.noWorld || packs.length > 0) {
     await mkdir(worldDir, { recursive: true });

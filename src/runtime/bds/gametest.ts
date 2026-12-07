@@ -48,6 +48,7 @@ const ResultsFile = z.object({
   failed: z.number().optional(),
   totalRun: z.number().optional(),
   total: z.number().optional(),
+  endTime: z.string().optional(),
   runTimedOut: z.boolean().optional(),
   missingTags: z.array(z.string()).optional(),
   results: z
@@ -106,24 +107,83 @@ export function parseTestResults(json: unknown): GameTestSummary {
 }
 
 /**
+ * Incremental parser for console GameTest lines: `Running test batch ':0' (2 tests)...`, `onTestPassed: ns:name`,
+ * `onTestFailed: ns:name - message`. `expected` is the sum of announced batch sizes.
+ */
+export class ConsoleResultParser {
+  readonly results: TestResult[] = [];
+  expected = 0;
+  #cursor = 0;
+
+  push(line: string): void {
+    const batch = /Running test batch .*\((\d+) tests?\)/.exec(line);
+    if (batch) this.expected += Number(batch[1]);
+    const pass = /onTestPassed: (\S+)/.exec(line);
+    if (pass) this.results.push({ name: pass[1]!, result: "passed", error: "", durationMs: 0, iteration: 1 });
+    const fail = /onTestFailed: (\S+?)(?: - (.*))?$/.exec(line);
+    if (fail) {
+      const error = fail[2] ?? "";
+      this.results.push({ name: fail[1]!, result: /timed? ?out/i.test(error) ? "timed_out" : "failed", error, durationMs: 0, iteration: 1 });
+    }
+  }
+
+  /** Consume any lines appended to `lines` since the previous call. */
+  consume(lines: readonly { text: string }[]): void {
+    while (this.#cursor < lines.length) {
+      this.push(lines[this.#cursor++]!.text);
+    }
+  }
+}
+
+/**
  * Console GameTest lines → results: `Running test batch ':0' (2 tests)...`, `onTestPassed: ns:name`,
  * `onTestFailed: ns:name - message`. `expected` is the sum of announced batch sizes.
  */
 export function parseConsoleResults(lines: readonly string[]): { results: TestResult[]; expected: number } {
-  const results: TestResult[] = [];
-  let expected = 0;
-  for (const line of lines) {
-    const batch = /Running test batch .*\((\d+) tests?\)/.exec(line);
-    if (batch) expected += Number(batch[1]);
-    const pass = /onTestPassed: (\S+)/.exec(line);
-    if (pass) results.push({ name: pass[1]!, result: "passed", error: "", durationMs: 0, iteration: 1 });
-    const fail = /onTestFailed: (\S+?)(?: - (.*))?$/.exec(line);
-    if (fail) {
-      const error = fail[2] ?? "";
-      results.push({ name: fail[1]!, result: /timed? ?out/i.test(error) ? "timed_out" : "failed", error, durationMs: 0, iteration: 1 });
+  const parser = new ConsoleResultParser();
+  for (const line of lines) parser.push(line);
+  return { results: parser.results, expected: parser.expected };
+}
+
+/**
+ * Pick between `logs/test-results-gametest.json` and console-parsed results. BDS writes an empty results file at
+ * startup (`endTime: ""`), so the file is only preferred when `endTime` is non-empty or it contains more results
+ * than the console; `runTimedOut` always preserves `timedOut`.
+ */
+export function chooseSummary(
+  fileJson: unknown | undefined,
+  consoleLines: readonly string[],
+  timedOut: boolean,
+  consoleMissingTags: readonly string[] = [],
+): GameTestSummary {
+  const parsedConsole = parseConsoleResults(consoleLines);
+  const consolePassed = parsedConsole.results.filter((r) => r.result === "passed").length;
+  const consoleSummary: GameTestSummary = {
+    passed: consolePassed,
+    failed: parsedConsole.results.length - consolePassed,
+    total: Math.max(parsedConsole.expected, parsedConsole.results.length),
+    results: parsedConsole.results,
+    runTimedOut: timedOut,
+    missingTags: [...consoleMissingTags],
+  };
+  let fileSummary: GameTestSummary | undefined;
+  let fileHasEndTime = false;
+  if (fileJson !== undefined) {
+    try {
+      fileSummary = parseTestResults(fileJson);
+      fileHasEndTime =
+        !!fileJson &&
+        typeof fileJson === "object" &&
+        "endTime" in fileJson &&
+        typeof (fileJson as { endTime?: unknown }).endTime === "string" &&
+        (fileJson as { endTime: string }).endTime !== "";
+    } catch {
+      // Half-written or malformed JSON; fall back to console parsing.
     }
   }
-  return { results, expected };
+  const chosen = fileSummary && (fileHasEndTime || fileSummary.results.length > consoleSummary.results.length) ? fileSummary : consoleSummary;
+  chosen.runTimedOut = chosen.runTimedOut || timedOut;
+  return chosen;
 }
 
 export interface GameTestOptions extends BdsRunOptions {
@@ -153,11 +213,12 @@ export interface GameTestRunResult extends GameTestSummary {
 
 /** Where `register("ns", "name", …)` declares the test, to anchor a failure diagnostic. */
 function testLocation(name: string, packs: readonly IndexedPack[]): SourceLocation | undefined {
-  const [cls, test] = name.includes(":") ? name.split(":", 2) : ["", name];
-  const re = new RegExp(`register(?:Async)?\\(\\s*["'\`]${escape(cls!)}["'\`]\\s*,\\s*["'\`]${escape(test!)}["'\`]`);
+  const colon = name.indexOf(":");
+  const [cls, test] = colon >= 0 ? [name.slice(0, colon), name.slice(colon + 1)] : ["", name];
+  const re = new RegExp(`register(?:Async)?\\(\\s*["'\`]${escape(cls)}["'\`]\\s*,\\s*["'\`]${escape(test)}["'\`]`);
   for (const p of packs) {
     for (const [rel, text] of p.texts) {
-      if (!/\.(js|mjs)$/.test(rel)) continue;
+      if (!/\.(js|mjs|cjs)$/i.test(rel)) continue;
       const m = re.exec(text);
       if (!m) continue;
       return sourceLocation(p, rel, locate(text, m[0]));
@@ -220,6 +281,75 @@ export async function runGameTests(path: string, opts: GameTestOptions = {}): Pr
   return withInstance(project, opts, (prepared) => runOnServer(prepared, opts, t0));
 }
 
+function waitLineOrExit(server: BdsServer, ms: number): Promise<void> {
+  if (server.state === "exited" || ms <= 0) return Promise.resolve();
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const done = (): void => {
+    clearTimeout(timer);
+    server.off("line", done);
+    server.off("exit", done);
+    resolve();
+  };
+  const timer = setTimeout(done, ms);
+  server.once("line", done);
+  server.once("exit", done);
+  return promise;
+}
+
+/** Run one `gametest runset <tag>` in command mode, handling 0-test tags and multi-batch completion. */
+async function runCommandTag(
+  server: BdsServer,
+  tag: string,
+  parser: ConsoleResultParser,
+  deadline: number,
+): Promise<{ matched: boolean; timedOut: boolean; exited: boolean }> {
+  const isExited = (): boolean => server.state === "exited";
+  const beforeCount = server.lines.length;
+  const startExpected = parser.expected;
+  const startResults = parser.results.length;
+  server.write(`gametest runset ${tag}`);
+
+  // Phase 1: wait for a test batch to start, or for the command reply to go quiet with 0 tests scheduled.
+  const startLimit = Math.min(deadline, Date.now() + 5_000);
+  let lastSeenLines = beforeCount;
+  let quietSince = Date.now();
+  while (!isExited() && Date.now() < startLimit) {
+    parser.consume(server.lines);
+    if (parser.expected > startExpected || parser.results.length > startResults) break;
+    if (server.lines.length > lastSeenLines) {
+      lastSeenLines = server.lines.length;
+      quietSince = Date.now();
+    } else if (lastSeenLines > beforeCount && Date.now() - quietSince >= 500) {
+      return { matched: false, timedOut: false, exited: false };
+    }
+    const wait = Math.min(100, startLimit - Date.now());
+    if (wait <= 0) break;
+    await waitLineOrExit(server, wait);
+  }
+  parser.consume(server.lines);
+  if (parser.expected === startExpected && parser.results.length === startResults) {
+    return { matched: false, timedOut: Date.now() >= deadline, exited: isExited() };
+  }
+
+  // Phase 2: wait until all announced tests finish, with a brief settle in case another batch starts for this tag.
+  while (!isExited() && Date.now() < deadline) {
+    parser.consume(server.lines);
+    if (parser.expected > startExpected && parser.results.length >= parser.expected) {
+      const settle = Math.min(300, deadline - Date.now());
+      if (settle > 0) await waitLineOrExit(server, settle);
+      parser.consume(server.lines);
+      if (parser.results.length >= parser.expected) return { matched: true, timedOut: false, exited: isExited() };
+      continue;
+    }
+    const wait = Math.min(250, deadline - Date.now());
+    if (wait <= 0) break;
+    await waitLineOrExit(server, wait);
+  }
+  parser.consume(server.lines);
+  const done = parser.expected > startExpected && parser.results.length >= parser.expected;
+  return { matched: true, timedOut: !done && Date.now() >= deadline, exited: isExited() };
+}
+
 async function runOnServer(prepared: PreparedRun, opts: GameTestOptions, t0: number): Promise<GameTestRunResult> {
   const tags = opts.tags?.length ? opts.tags : ["suite:all"];
   const mode = opts.mode ?? "automation";
@@ -238,49 +368,72 @@ async function runOnServer(prepared: PreparedRun, opts: GameTestOptions, t0: num
   }
   opts.log?.(`BDS ${instance.install.version}: running GameTests [${tags.join(", ")}] (${mode}) in ${instance.dir}`);
   const server = new BdsServer(instance.dir);
-  let summary: GameTestSummary | undefined;
+  let started = false;
   let timedOut = false;
-  const deadline = t0 + timeoutMs;
+  const consoleMissingTags: string[] = [];
+  const deadline = Date.now() + timeoutMs;
   try {
     await server.started(Math.max(1000, deadline - Date.now()));
+    started = true;
     if (mode === "automation") {
       // BDS exits on completion. The results file exists from the start (empty `results`, empty `endTime`);
       // completion is `logs/TestCompletion` or a filled `endTime`, in case a build keeps running afterwards.
       while (server.state !== "exited" && Date.now() < deadline && !(await automationFinished(instance.dir))) {
-        await Promise.race([server.exited, sleep(250)]);
+        const wait = Math.min(250, deadline - Date.now());
+        if (wait <= 0) break;
+        const ac = new AbortController();
+        try {
+          await Promise.race([server.exited, sleep(wait, undefined, { signal: ac.signal }).catch(() => undefined)]);
+        } finally {
+          ac.abort();
+        }
       }
+      timedOut = Date.now() >= deadline;
     } else {
-      for (const tag of tags) server.write(`gametest runset ${tag}`);
-      while (server.state !== "exited" && Date.now() < deadline) {
-        const { results, expected } = parseConsoleResults(server.text());
-        if (expected > 0 && results.length >= expected) break;
-        await sleep(250);
+      const parser = new ConsoleResultParser();
+      parser.consume(server.lines);
+      for (const tag of tags) {
+        if (server.state === "exited" || Date.now() >= deadline) {
+          if (Date.now() >= deadline) timedOut = true;
+          break;
+        }
+        const r = await runCommandTag(server, tag, parser, deadline);
+        if (!r.matched && !r.timedOut && !r.exited) consoleMissingTags.push(tag);
+        if (r.timedOut) {
+          timedOut = true;
+          break;
+        }
+        if (r.exited) break;
       }
     }
-    timedOut = Date.now() >= deadline;
   } catch {
     timedOut = server.state !== "exited";
   }
-  await server.stop();
+  await server.stop(timedOut ? 2000 : undefined);
+  let fileJson: unknown;
   if (await exists(resultsPath)) {
     try {
-      summary = parseTestResults(JSON.parse(await readFile(resultsPath, "utf8")));
+      fileJson = JSON.parse(await readFile(resultsPath, "utf8"));
     } catch {
       // Half-written or malformed JSON; fall back to console parsing below.
     }
   }
-  if (!summary) {
-    const { results, expected } = parseConsoleResults(server.text());
-    const passed = results.filter((r) => r.result === "passed").length;
-    summary = { passed, failed: results.length - passed, total: Math.max(expected, results.length), results, runTimedOut: timedOut, missingTags: [] };
-  }
+  const summary = chooseSummary(fileJson, server.text(), timedOut, consoleMissingTags);
   const finished = await finishRun(prepared, server);
+  const startFailed = !started || (summary.total === 0 && !timedOut && server.exitCode !== null && server.exitCode !== 0);
   const diagnostics = [
     ...prepared.project.skipped,
-    ...finished.diagnostics.filter((d) => !d.message.includes("onTest")),
+    ...finished.diagnostics.filter((d) => !/\bonTest(?:Passed|Failed):/.test(d.message)),
     ...testDiagnostics(summary, indexed),
   ];
-  if (summary.total === 0 && summary.missingTags.length === 0) {
+  if (startFailed) {
+    diagnostics.push({
+      severity: "error",
+      code: "bds.start-failed",
+      message: `${finished.label} ${!started ? `did not start (${timedOut ? "timeout" : "exited"})` : `exited with code ${server.exitCode} before running any GameTest`}; console tail:\n${server.tail()}`,
+      source: "bds",
+    });
+  } else if (summary.total === 0 && summary.missingTags.length === 0) {
     diagnostics.push({
       severity: "error",
       code: "gametest.no-tests",
@@ -289,7 +442,7 @@ async function runOnServer(prepared: PreparedRun, opts: GameTestOptions, t0: num
     });
   }
   diagnostics.sort(compareDiagnostics);
-  const exitCode = summary.failed > 0 || summary.runTimedOut || summary.total === 0 || timedOut ? ExitCode.findings : ExitCode.ok;
+  const exitCode = startFailed || summary.failed > 0 || summary.runTimedOut || summary.total === 0 || summary.missingTags.length > 0 || timedOut ? ExitCode.findings : ExitCode.ok;
   return { ...summary, mode, serverVersion: finished.serverVersion, durationMs: Date.now() - t0, diagnostics, rawLogPath: finished.rawLogPath, exitCode };
 }
 

@@ -38,4 +38,21 @@ describe("debugger framing", () => {
   it("rejects a malformed header", () => {
     expect(() => new FrameDecoder().push(Buffer.from("zzzzzzzz\n{}\n"))).toThrow(FrameError);
   });
+
+  it("reassembles large frames across many chunks and drains cleanly", () => {
+    const big = { payload: "x".repeat(250_000) };
+    const wire = encodeFrame(big);
+    const next = encodeFrame({ tail: true });
+    const decoder = new FrameDecoder();
+    const out: unknown[] = [];
+    const chunkSize = 512;
+    const combined = Buffer.concat([wire, next.subarray(0, 4)]);
+    for (let i = 0; i < combined.byteLength; i += chunkSize) {
+      out.push(...decoder.push(combined.subarray(i, i + chunkSize)));
+    }
+    expect(out).toEqual([big]);
+    expect(decoder.pending).toBe(4);
+    expect(decoder.push(next.subarray(4))).toEqual([{ tail: true }]);
+    expect(decoder.pending).toBe(0);
+  });
 });

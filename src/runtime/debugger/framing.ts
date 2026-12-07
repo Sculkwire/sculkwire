@@ -15,25 +15,59 @@ export class FrameError extends Error {}
 
 /** Incremental decoder: feed it raw TCP chunks (split or merged arbitrarily), get whole messages back. */
 export class FrameDecoder {
-  #buffer: Buffer = Buffer.alloc(0);
+  #chunks: Buffer[] = [];
+  #pending = 0;
+  #expectedLength: number | undefined;
+
+  #coalesce(): Buffer {
+    if (this.#chunks.length === 0) return Buffer.alloc(0);
+    if (this.#chunks.length === 1) return this.#chunks[0]!;
+    const buf = Buffer.concat(this.#chunks, this.#pending);
+    this.#chunks = [buf];
+    return buf;
+  }
 
   push(chunk: Buffer): unknown[] {
-    this.#buffer = this.#buffer.byteLength === 0 ? chunk : Buffer.concat([this.#buffer, chunk]);
+    if (chunk.byteLength > 0) {
+      this.#chunks.push(chunk);
+      this.#pending += chunk.byteLength;
+    }
     const out: unknown[] = [];
-    while (this.#buffer.byteLength >= HEADER_BYTES) {
-      const header = this.#buffer.subarray(0, HEADER_BYTES).toString("ascii");
-      if (!/^[0-9a-fA-F]{8}\n$/.test(header)) throw new FrameError(`bad frame header ${JSON.stringify(header)}`);
-      const length = Number.parseInt(header.slice(0, 8), 16);
-      if (this.#buffer.byteLength < HEADER_BYTES + length) break;
-      const body = this.#buffer.subarray(HEADER_BYTES, HEADER_BYTES + length).toString("utf8");
-      this.#buffer = this.#buffer.subarray(HEADER_BYTES + length);
+    while (this.#pending >= HEADER_BYTES) {
+      if (this.#expectedLength === undefined) {
+        const first = this.#chunks[0]!;
+        const headBuf = first.byteLength >= HEADER_BYTES ? first : this.#coalesce();
+        const header = headBuf.subarray(0, HEADER_BYTES).toString("ascii");
+        if (!/^[0-9a-fA-F]{8}\n$/.test(header)) throw new FrameError(`bad frame header ${JSON.stringify(header)}`);
+        this.#expectedLength = Number.parseInt(header.slice(0, 8), 16);
+      }
+      const total = HEADER_BYTES + this.#expectedLength;
+      if (this.#pending < total) break;
+      const buf = this.#coalesce();
+      const body = buf.subarray(HEADER_BYTES, total).toString("utf8");
+      this.#expectedLength = undefined;
+      const remaining = buf.byteLength - total;
+      if (remaining === 0) {
+        this.#chunks = [];
+        this.#pending = 0;
+      } else {
+        this.#chunks = [buf.subarray(total)];
+        this.#pending = remaining;
+      }
       out.push(JSON.parse(body));
+    }
+    if (this.#pending > 0 && this.#chunks.length === 1) {
+      const only = this.#chunks[0]!;
+      // Drop references to a large consumed slab when only a small tail remains.
+      if (only.buffer.byteLength > Math.max(4096, this.#pending * 4)) {
+        this.#chunks = [Buffer.from(only)];
+      }
     }
     return out;
   }
 
   /** Bytes received but not yet forming a whole frame. */
   get pending(): number {
-    return this.#buffer.byteLength;
+    return this.#pending;
   }
 }
