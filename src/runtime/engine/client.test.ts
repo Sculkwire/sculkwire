@@ -10,7 +10,9 @@ interface FakeAgent {
   /** Resolves once at least `count` request lines have arrived (no polling). */
   waitForRequests(count: number): Promise<Record<string, unknown>[]>;
   /** Raw bytes to the connected client (no newline added). */
-  write(text: string): void;
+  write(text: string | Uint8Array): void;
+  /** Number of TCP connections accepted so far. */
+  readonly connections: number;
   /** Drops the client connection; `stop()` afterwards. */
   drop(): void;
   stop(): Promise<void>;
@@ -32,7 +34,9 @@ async function fakeAgent(): Promise<FakeAgent> {
     }
   };
 
+  let connections = 0;
   const server: Server = createServer((socket) => {
+    connections++;
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
     socket.on("error", () => undefined);
@@ -58,6 +62,9 @@ async function fakeAgent(): Promise<FakeAgent> {
   return {
     port: address.port,
     requests,
+    get connections() {
+      return connections;
+    },
     waitForRequests: (count) => {
       if (requests.length >= count) return Promise.resolve(requests);
       const { promise, resolve } = Promise.withResolvers<Record<string, unknown>[]>();
@@ -261,5 +268,44 @@ describe("AgentClient failures", () => {
     expect(error).toBeInstanceOf(AgentClientError);
     expect((error as AgentClientError).message).toContain("cannot connect to agent");
     expect(client.connected).toBe(false);
+  });
+
+  it("deduplicates concurrent connect calls onto one TCP socket", async () => {
+    const agent = await makeAgent();
+    const client = makeClient(agent);
+    const [a, b, c] = await Promise.all([client.connect(), client.connect(), client.connect()]);
+    expect(a).toBe(client);
+    expect(b).toBe(client);
+    expect(c).toBe(client);
+    expect(agent.connections).toBe(1);
+  });
+
+  it("reassembles multi-byte UTF-8 characters split across TCP chunks without corruption", async () => {
+    const agent = await makeAgent();
+    const client = makeClient(agent);
+    const call = client.call<string>("ping");
+    await agent.waitForRequests(1);
+    const raw = Buffer.from('{"jsonrpc":"2.0","id":1,"result":"café 🌍 日本語"}\n', "utf8");
+    const emojiIdx = raw.indexOf(0xf0); // 4-byte UTF-8 sequence for 🌍
+    agent.write(raw.subarray(0, emojiIdx + 2));
+    await sleep(10);
+    agent.write(raw.subarray(emojiIdx + 2));
+    await expect(call).resolves.toBe("café 🌍 日本語");
+  });
+
+  it("clears buffered partial lines on reconnect and ignores late close from an older socket", async () => {
+    const agent = await makeAgent();
+    const client = makeClient(agent);
+    await client.connect();
+    // Feed an incomplete line that would corrupt the next line if the buffer were not cleared on close/reconnect.
+    agent.write('{"jsonrpc":"2.0","id":999,"result":"half');
+    await sleep(10);
+    client.close();
+    await client.connect();
+    const ping = client.ping();
+    await agent.waitForRequests(1);
+    agent.write('{"jsonrpc":"2.0","id":1,"result":"pong"}\n');
+    await expect(ping).resolves.toBe("pong");
+    expect(client.connected).toBe(true);
   });
 });

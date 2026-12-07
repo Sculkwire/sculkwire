@@ -94,7 +94,7 @@ For a launcher sculkwire does not detect, set the following environment variable
 
 If sculkwire cannot start the game itself, `game_launch` returns at once with `manualSteps` that name the world to open, and the bridge connects once you are in it. `game_status` shows when the game is ready.
 
-If the launch command starts the game but cannot open the world (it ignores `{uri}`, or you enter the world from the start screen yourself), `game_launch` waits `worldWaitSeconds` (default 180) and then stops the game. Pass `keepOnTimeout: true` to keep the game instead: the result says the world has not loaded yet and how to enter it (Play, then the `sculkwire-` world on the Worlds tab), and `game_status` turns ready once you are in, up to 30 minutes later. `sculk game check` takes the wait as `--world-wait <seconds>`.
+If the launch command starts the game but cannot open the world (it ignores `{uri}`, or you enter the world from the start screen yourself), `game_launch` waits `worldWaitSeconds` (default 180) and then stops the game. Pass `keepOnTimeout: true` to keep the game instead: the result says the world has not loaded yet and how to enter it (Play, then the chosen world on the Worlds tab), and `game_status` turns ready once you are in, up to 30 minutes later. `sculk game check` takes the wait as `--world-wait <seconds>`.
 
 ## What sculkwire Changes
 
@@ -134,7 +134,7 @@ The world link can beat Microsoft sign-in, and the join then fails in one of two
 
 Each press waits for the screen to change before the next way of pressing is tried. The recovery stops when the client is in the world or after 3 minutes. Its presses, the screenshot of the screen it started from, and the outcome are in `game_status` as `joinRecovery`.
 
-The recovery presses keys and clicks on Linux in window and off-screen mode and on Windows (where it brings the game window to the front first). In `desktop` mode on Linux there is no background input. There `game_launch` fails with a message that asks you to press "Back to menu" yourself, then Play and the test world, unless the in-game agent is attached. When you started the game yourself (no launch command) and no agent can be attached, the same step is listed in `manualSteps` and sculkwire waits until you are in the world.
+The recovery presses keys and clicks on Linux in window and off-screen mode and on Windows (where it brings the game window to the front first). In `desktop` mode on Linux there is no background input. There `game_launch` fails with a message that asks you to press "Back to menu" yourself, then Play and the world, unless the in-game agent is attached. When you started the game yourself (no launch command) and no agent can be attached, the same step is listed in `manualSteps` and sculkwire waits until you are in the world.
 
 With the in-game agent attached, the screen comes from the agent's `ui.screen` instead, and every press goes through the game's own UI. A named control is pressed where the screen lists one (`Back to menu`, `Play`, `Save & Quit`), the key otherwise, and the world tile is clicked through `ui.click`. Where the host cannot take screenshots of the game (a game you started yourself on a Linux desktop), they come from the agent too. That works in the background and on Windows without the foreground. The engine log still says which world opened and whether each press moved the game on. When `ui.screen` fails twice in a row, the recovery falls back to the log and the host's keys for the rest of that run.
 

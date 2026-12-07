@@ -1025,3 +1025,38 @@ describe("engine settings wrapper", () => {
     expect(agent.requests.map((r) => (r.params as { value: unknown }).value)).toEqual([1, true]);
   });
 });
+
+describe("engine session lifecycle", () => {
+  it("closes a socket that finishes connecting after close() was called", async () => {
+    const agent = await makeAgent();
+    const session = makeSession(agent);
+    const pending = session.status();
+    session.close();
+    const result = await pending;
+    expect(result.ok).toBe(false);
+    expect(session.attached).toBe(false);
+  });
+
+  it("uses the direct screenshot file immediately when named is true and skips gallery scans", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sculkwire-engine-"));
+    const appData = join(dir, "Minecraft Bedrock");
+    const install = { appData } as ClientInstall;
+    const agent = await makeAgent();
+    const session = new EngineSession({ port: agent.port, install });
+    sessions.push(session);
+    agent.handler = (request) => {
+      const p = (request.params as { path: string }).path;
+      const host = process.platform === "win32" ? p : p.slice(2).replaceAll("\\", "/");
+      writeFileSync(host, Buffer.concat([Buffer.from("png"), Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82])]));
+      return reply(request, { path: p, named: true });
+    };
+    try {
+      const first = await session.screenshot(join(dir, "shot1.png"));
+      expect(first.ok).toBe(true);
+      const second = await session.screenshot(join(dir, "shot2.png"));
+      expect(second.ok).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

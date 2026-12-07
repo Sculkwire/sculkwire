@@ -486,6 +486,7 @@ export class Camera {
         dp += 0.1 * ep;
       }
     }
+    if (aim.yaw === undefined) dy = 0;
     if (goalPitch === undefined) dp = 0;
     dp = Math.max(-89.5 - view.pitch, Math.min(89.5 - view.pitch, dp));
     await this.#send(dy, dp, now);

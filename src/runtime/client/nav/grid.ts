@@ -73,8 +73,15 @@ export class GridCache implements BlockGrid {
   /** Sections asked for and not answered yet, so overlapping calls wait for the same query. */
   #pending = new Map<string, Promise<void>>();
   #dimension?: string;
+  /** Bumped on dimension change or box invalidation so stale in-flight fetches never overwrite newer state. */
+  #epoch = 0;
   /** Blocks the follower changed (an opened door) until the next fetch of their section. */
   #overrides = new Map<string, BlockClass>();
+  /** 1-entry cache for the last looked-up section to avoid per-block key allocations during planning. */
+  #lastSx = 0;
+  #lastSy = 0;
+  #lastSz = 0;
+  #lastCells: Uint8Array | undefined;
   readonly stats: ScanStats = { fetches: 0, fetchedBlocks: 0, scriptMs: 0, maxTickMs: 0 };
   /** Goes up whenever sections arrive, so a follower can tell the grid learned something since it planned. */
   version = 0;
@@ -84,17 +91,27 @@ export class GridCache implements BlockGrid {
   }
 
   at(x: number, y: number, z: number): BlockClass {
-    const o = this.#overrides.get(`${x},${y},${z}`);
-    if (o) return o;
+    if (this.#overrides.size > 0) {
+      const o = this.#overrides.get(`${x},${y},${z}`);
+      if (o) return o;
+    }
     const sx = Math.floor(x / SECTION);
     const sy = Math.floor(y / SECTION);
     const sz = Math.floor(z / SECTION);
-    const s = this.#sections.get(`${sx},${sy},${sz}`);
-    if (!s) return "u";
+    let cells = this.#lastCells;
+    if (!cells || sx !== this.#lastSx || sy !== this.#lastSy || sz !== this.#lastSz) {
+      const s = this.#sections.get(`${sx},${sy},${sz}`);
+      if (!s) return "u";
+      cells = s.cells;
+      this.#lastSx = sx;
+      this.#lastSy = sy;
+      this.#lastSz = sz;
+      this.#lastCells = cells;
+    }
     const lx = x - sx * SECTION;
     const ly = y - sy * SECTION;
     const lz = z - sz * SECTION;
-    return String.fromCharCode(s.cells[(ly * SECTION + lz) * SECTION + lx] as number) as BlockClass;
+    return String.fromCharCode(cells[(ly * SECTION + lz) * SECTION + lx] as number) as BlockClass;
   }
 
   /** Set one block until its section is fetched again (the follower opened a door). */
@@ -105,11 +122,43 @@ export class GridCache implements BlockGrid {
   /** Forget everything when the player changes dimension. */
   dimension(id: string): void {
     if (this.#dimension !== undefined && this.#dimension !== id) {
+      this.#epoch++;
       this.#sections.clear();
       this.#overrides.clear();
       this.#pending.clear();
+      this.#lastCells = undefined;
     }
     this.#dimension = id;
+  }
+
+  /** Forget every section and override touching an inclusive block box (e.g. after `scene_reset`). */
+  invalidateBox(box: { min: Vec3; max: Vec3 }): void {
+    const minSx = Math.floor(box.min.x / SECTION);
+    const maxSx = Math.floor(box.max.x / SECTION);
+    const minSy = Math.floor(box.min.y / SECTION);
+    const maxSy = Math.floor(box.max.y / SECTION);
+    const minSz = Math.floor(box.min.z / SECTION);
+    const maxSz = Math.floor(box.max.z / SECTION);
+    this.#epoch++;
+    for (let sy = minSy; sy <= maxSy; sy++) {
+      for (let sz = minSz; sz <= maxSz; sz++) {
+        for (let sx = minSx; sx <= maxSx; sx++) {
+          const key = `${sx},${sy},${sz}`;
+          this.#sections.delete(key);
+          this.#pending.delete(key);
+        }
+      }
+    }
+    if (this.#overrides.size > 0) {
+      for (const o of this.#overrides.keys()) {
+        const [x, y, z] = o.split(",").map(Number) as [number, number, number];
+        if (x >= box.min.x && x <= box.max.x && y >= box.min.y && y <= box.max.y && z >= box.min.z && z <= box.max.z) {
+          this.#overrides.delete(o);
+        }
+      }
+    }
+    this.#lastCells = undefined;
+    this.version++;
   }
 
   /** Whether every section touching the box is known and not older than `maxAgeMs`. */
@@ -148,7 +197,17 @@ export class GridCache implements BlockGrid {
     }
     for (let i = 0; i < ask.length; i += QUERY_SECTIONS) {
       const batch = ask.slice(i, i + QUERY_SECTIONS);
-      const p = this.#fetch(batch, now);
+      let p!: Promise<void>;
+      p = (async () => {
+        try {
+          await this.#fetch(batch, now);
+        } finally {
+          for (const s of batch) {
+            const key = s.join(",");
+            if (this.#pending.get(key) === p) this.#pending.delete(key);
+          }
+        }
+      })();
       for (const s of batch) this.#pending.set(s.join(","), p);
       waits.push(p);
     }
@@ -156,31 +215,33 @@ export class GridCache implements BlockGrid {
   }
 
   async #fetch(batch: [number, number, number][], now: number): Promise<void> {
+    const epoch = this.#epoch;
     const query = this.#world.query as NonNullable<PlayerWorld["query"]>;
     const boxes = batch.map(([sx, sy, sz]) => [sx * SECTION, sy * SECTION, sz * SECTION, SECTION, SECTION, SECTION]);
-    try {
-      const reply = (await query("grid", { boxes, ...(this.#dimension ? { dimension: this.#dimension } : {}) })) as { boxes?: unknown; ms?: unknown; maxTickMs?: unknown };
-      if (!reply || !Array.isArray(reply.boxes) || reply.boxes.length !== batch.length) throw new Error("malformed grid reply from the helper pack");
-      this.stats.fetches++;
-      this.stats.fetchedBlocks += batch.length * SECTION ** 3;
-      if (typeof reply.ms === "number") this.stats.scriptMs += reply.ms;
-      if (typeof reply.maxTickMs === "number") this.stats.maxTickMs = Math.max(this.stats.maxTickMs, reply.maxTickMs);
-      batch.forEach(([sx, sy, sz], k) => {
-        const key = `${sx},${sy},${sz}`;
-        const cells = decodeRegions(String((reply.boxes as unknown[])[k]), SECTION, SECTION, SECTION);
-        this.#sections.set(key, { cells, at: now, unknown: cells.includes(UNKNOWN) });
+    const reply = (await query("grid", { boxes, ...(this.#dimension ? { dimension: this.#dimension } : {}) })) as { boxes?: unknown; ms?: unknown; maxTickMs?: unknown };
+    if (!reply || !Array.isArray(reply.boxes) || reply.boxes.length !== batch.length) throw new Error("malformed grid reply from the helper pack");
+    if (this.#epoch !== epoch) return;
+    this.stats.fetches++;
+    this.stats.fetchedBlocks += batch.length * SECTION ** 3;
+    if (typeof reply.ms === "number") this.stats.scriptMs += reply.ms;
+    if (typeof reply.maxTickMs === "number") this.stats.maxTickMs = Math.max(this.stats.maxTickMs, reply.maxTickMs);
+    let wrote = false;
+    batch.forEach(([sx, sy, sz], k) => {
+      const key = `${sx},${sy},${sz}`;
+      const existing = this.#sections.get(key);
+      if (existing && existing.at > now) return;
+      const cells = decodeRegions(String((reply.boxes as unknown[])[k]), SECTION, SECTION, SECTION);
+      this.#sections.set(key, { cells, at: now, unknown: cells.includes(UNKNOWN) });
+      if (this.#lastCells && this.#lastSx === sx && this.#lastSy === sy && this.#lastSz === sz) this.#lastCells = cells;
+      wrote = true;
+      if (this.#overrides.size > 0) {
         for (const o of this.#overrides.keys()) {
           const [x, y, z] = o.split(",").map(Number) as [number, number, number];
           if (Math.floor(x / SECTION) === sx && Math.floor(y / SECTION) === sy && Math.floor(z / SECTION) === sz) this.#overrides.delete(o);
         }
-      });
-      this.version++;
-    } finally {
-      for (const s of batch) {
-        const key = s.join(",");
-        if (this.#pending.get(key)) this.#pending.delete(key);
       }
-    }
+    });
+    if (wrote) this.version++;
   }
 
   /** Fetch the sections around one block again (after opening a door, or when stuck). */
@@ -190,7 +251,12 @@ export class GridCache implements BlockGrid {
 
   /** Forget the sections that held unknown blocks, so the next plan fetches them again (chunks load as the player walks). */
   forgetUnknown(): void {
-    for (const [key, section] of this.#sections) if (section.unknown) this.#sections.delete(key);
+    for (const [key, section] of this.#sections) {
+      if (section.unknown) {
+        this.#sections.delete(key);
+        this.#lastCells = undefined;
+      }
+    }
   }
 }
 
@@ -204,6 +270,7 @@ export function sectionOrder(sections: [number, number, number][], focus: Vec3):
 }
 
 const caches = new WeakMap<PlayerWorld, GridCache>();
+const activeGrids = new Set<WeakRef<GridCache>>();
 
 /** The grid cache of one running game (one per world object, which the bridge keeps per launch). */
 export function gridFor(world: PlayerWorld): GridCache {
@@ -211,6 +278,16 @@ export function gridFor(world: PlayerWorld): GridCache {
   if (!c) {
     c = new GridCache(world);
     caches.set(world, c);
+    activeGrids.add(new WeakRef(c));
   }
   return c;
+}
+
+/** Invalidate a block box on every live `GridCache` created by `gridFor` (used by `resetScene`). */
+export function invalidateGrids(box: { min: Vec3; max: Vec3 }): void {
+  for (const ref of activeGrids) {
+    const g = ref.deref();
+    if (!g) activeGrids.delete(ref);
+    else g.invalidateBox(box);
+  }
 }

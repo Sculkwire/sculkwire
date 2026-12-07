@@ -19,7 +19,11 @@ const status: CliCommand = {
   name: "game status",
   summary: "Client installs found (launcher, version), whether the game runs, the default dev world, sculkwire- worlds left on disk",
   async run(args) {
-    const { values } = parseArgs({ args, options: { json: { type: "boolean" } } });
+    const { values } = parseArgs({ args, options: { json: { type: "boolean" }, help: { type: "boolean", short: "h" } } });
+    if (values.help) {
+      out(`usage: sculk game status [--json]\n${this.summary}`);
+      return ExitCode.ok;
+    }
     const installs = await findInstalls();
     const install = pickInstall(installs);
     const state = await readLaunchState();
@@ -45,7 +49,11 @@ const log: CliCommand = {
   name: "game log",
   summary: "Newest client content log as diagnostics: game log [--project <dir>] [--json]",
   async run(args) {
-    const { values } = parseArgs({ args, options: { json: { type: "boolean" }, project: { type: "string" } } });
+    const { values } = parseArgs({ args, options: { json: { type: "boolean" }, project: { type: "string" }, help: { type: "boolean", short: "h" } } });
+    if (values.help) {
+      out(`usage: sculk game log [--project <dir>] [--json]\n${this.summary}`);
+      return ExitCode.ok;
+    }
     const install = await findInstall();
     const { text } = await readSince(install.logsDir);
     const packs = values.project ? await indexProjectPacks(values.project, install.sharedComMojang) : [];
@@ -73,15 +81,28 @@ const check: CliCommand = {
         "beta-apis": { type: "boolean" },
         "world-wait": { type: "string" },
         "user-world": { type: "string" },
+        help: { type: "boolean", short: "h" },
       },
     });
+    if (values.help) {
+      out(
+        `usage: sculk game check <dir> [--display window|headless|desktop] [--mute] [--seconds 10] [--screenshot out.png] [--beta-apis] [--world-wait 180] [--user-world <name>] [--json]\n${this.summary}`,
+      );
+      return ExitCode.ok;
+    }
     const project = positionals[0];
     if (!project) throw new UsageError(this.summary);
     const display = values.display;
     if (display !== undefined && display !== "window" && display !== "headless" && display !== "desktop") {
       throw new UsageError("--display must be window, headless or desktop");
     }
-    const worldWait = values["world-wait"] === undefined ? undefined : Number(values["world-wait"]);
+    const secondsRaw = values.seconds;
+    const seconds = secondsRaw === undefined ? 10 : secondsRaw.trim() === "" ? Number.NaN : Number(secondsRaw);
+    if (!Number.isFinite(seconds) || seconds < 0) {
+      throw new UsageError("--seconds must be a non-negative number");
+    }
+    const worldWaitRaw = values["world-wait"];
+    const worldWait = worldWaitRaw === undefined ? undefined : worldWaitRaw.trim() === "" ? Number.NaN : Number(worldWaitRaw);
     if (worldWait !== undefined && !(Number.isInteger(worldWait) && worldWait >= 10 && worldWait <= WORLD_WAIT_MAX_S)) {
       throw new UsageError(`--world-wait must be whole seconds from 10 to ${WORLD_WAIT_MAX_S}`);
     }
@@ -100,7 +121,7 @@ const check: CliCommand = {
           ? `attached to the running game${st.world ? ` in ${st.world}` : ""}; debugger ${st.debugger.attached ? "attached" : "not attached"}${st.manualSteps.length ? `; to do: ${st.manualSteps.join("; ")}` : ""}`
           : `in world ${st.world}; debugger ${st.debugger.attached ? "attached" : "not attached"}, /connect clients ${st.connect.clients}`,
       );
-      await sleep(Number(values.seconds ?? 10) * 1000);
+      await sleep(seconds * 1000);
       const shot = values.screenshot ? await bridge.screenshot(values.screenshot) : undefined;
       const { diagnostics } = await bridge.logs({ printSeq: 0 });
       const s = summarize(diagnostics);
@@ -125,8 +146,18 @@ const worlds: CliCommand = {
   async run(args) {
     const { values } = parseArgs({
       args,
-      options: { json: { type: "boolean" }, delete: { type: "string" }, use: { type: "string" }, "clear-default": { type: "boolean" } },
+      options: {
+        json: { type: "boolean" },
+        delete: { type: "string" },
+        use: { type: "string" },
+        "clear-default": { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
     });
+    if (values.help) {
+      out(`usage: sculk game worlds [--json] | --use <name or level id> | --clear-default | --delete <name>\n${this.summary}`);
+      return ExitCode.ok;
+    }
     const install = await findInstall();
     const state = await readLaunchState();
     const loaded = state?.world !== undefined && (await gamePids(install)).length > 0 ? state.world : undefined;
@@ -164,7 +195,12 @@ const worlds: CliCommand = {
 const stop: CliCommand = {
   name: "game stop",
   summary: "Stop the client and restore the options.txt keys sculkwire changed (a game sculkwire attached to keeps running: it only detaches)",
-  async run() {
+  async run(args) {
+    const { values } = parseArgs({ args, options: { help: { type: "boolean", short: "h" } } });
+    if (values.help) {
+      out(`usage: sculk game stop\n${this.summary}`);
+      return ExitCode.ok;
+    }
     const r = await bridge.stop();
     out(r.stopped ? `${r.message}${r.stopNote ? `; ${r.stopNote}` : ""}` : `not stopped: ${r.message}`);
     return r.stopped ? ExitCode.ok : ExitCode.usage;

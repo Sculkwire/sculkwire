@@ -26,6 +26,7 @@ function parseOptions(args: string[]) {
       keep: { type: "boolean" },
       json: { type: "boolean" },
       list: { type: "boolean" },
+      help: { type: "boolean", short: "h" },
     },
   });
 }
@@ -43,6 +44,10 @@ export const bench: CliCommand = {
       return ExitCode.usage;
     }
     const { values, positionals } = parsed;
+    if (values.help) {
+      out(`usage: sculk ${USAGE}`);
+      return ExitCode.ok;
+    }
     if (values.list) {
       for (const s of await loadScenarios()) out(`${s.suite}/${s.name} (${s.runs} runs): ${s.summary}`);
       return ExitCode.ok;

@@ -644,4 +644,154 @@ describe("PlayerController on the engine route", () => {
     expect(r).toMatchObject({ ok: false, message: "cancelled" });
     expect(engineLog.filter((e) => e.method === "key").map((e) => e.params)).toEqual([{ key: "q", down: true }, { key: "q", down: false }]);
   });
+
+  it("changes pitch without drifting yaw when yaw is omitted", async () => {
+    vi.useFakeTimers();
+    const { world, s } = fakeWorld(0.26, { latencyMs: 20, engine: {} });
+    s.rotation.y = 42;
+    const pc = new PlayerController(world, { clock: fakeClock, random: seededRandom(7) });
+    expect(await drive(pc.selectInput("engine"))).toBe("engine");
+    const r = await drive(pc.run({ action: "look_at", pitch: -35 }));
+    expect(r.ok).toBe(true);
+    expect(Math.abs(s.rotation.x + 35)).toBeLessThanOrEqual(2);
+    expect(s.rotation.y).toBeCloseTo(42, 6);
+  });
+
+  it("cancels an earlier jump timer when jump is held explicitly, and clears timers on hands.stop()", async () => {
+    vi.useFakeTimers();
+    const { world } = fakeWorld(0.26, { latencyMs: 20, engine: {} });
+    const pc = new PlayerController(world, { clock: fakeClock, random: seededRandom(1) });
+    expect(await drive(pc.selectInput("engine"))).toBe("engine");
+    await pc.hands.jump(100);
+    await vi.advanceTimersByTimeAsync(40);
+    await pc.hands.move({ jump: true });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(pc.hands.movement().jump).toBe(true);
+    await pc.hands.stop();
+    expect(pc.hands.movement().jump).toBe(false);
+  });
+
+  it("skips tapping the hotbar key when select_slot is already selected", async () => {
+    const { world, s, engineLog } = fakeWorld(0.26, { latencyMs: 20, engine: {} });
+    s.selectedSlot = 4;
+    const pc = new PlayerController(world);
+    await pc.selectInput("engine");
+    const r = await pc.run({ action: "select_slot", slot: 4 });
+    expect(r).toMatchObject({ ok: true, message: "selected slot 4 (empty)" });
+    expect(engineLog.filter((e) => e.method === "key")).toEqual([]);
+  });
+
+  it("resets impact tick tracking after a /reload or rejoin resets the game tick", async () => {
+    vi.useFakeTimers();
+    const zombie: EntityInfo = { id: "-9", typeId: "minecraft:zombie", location: { x: 0, y: 0, z: 6 }, health: { current: 20, max: 20 } };
+    const { world, s } = fakeWorld(0.26, { latencyMs: 20, engine: {}, entities: [zombie] });
+    s.holding = { typeId: "minecraft:snowball", amount: 16 };
+    s.tick = 10_000;
+    const impactLog: { tick: number; projectile: string; location: Vec3; entity?: { id: string; typeId: string } }[] = [];
+    const worldWithImpacts: PlayerWorld = {
+      ...world,
+      impacts: async (since) => ({ tick: s.tick, impacts: impactLog.filter((i) => i.tick > since) }),
+    };
+    const pc = new PlayerController(worldWithImpacts, { clock: fakeClock, random: seededRandom(2) });
+    expect(await drive(pc.selectInput("engine"))).toBe("engine");
+    impactLog.push({ tick: 10_004, projectile: "minecraft:snowball", location: zombie.location, entity: { id: zombie.id, typeId: zombie.typeId } });
+    const first = await drive(pc.run({ action: "shoot", entity: zombie.id, shots: 1, timeoutMs: 5000 }));
+    expect(first.ok).toBe(true);
+    // Simulate /reload or rejoin resetting game ticks back to 0, then flush the simulated stream history.
+    s.tick = 10;
+    await world.state();
+    await vi.advanceTimersByTimeAsync(100);
+    impactLog.length = 0;
+    impactLog.push({ tick: 14, projectile: "minecraft:snowball", location: zombie.location, entity: { id: zombie.id, typeId: zombie.typeId } });
+    const afterReload = await drive(pc.run({ action: "shoot", entity: zombie.id, shots: 1, timeoutMs: 5000 }));
+    expect(afterReload).toMatchObject({ ok: true });
+  });
+
+  it("backs off Follow polling when world.entity falls back to a slow query", async () => {
+    vi.useFakeTimers();
+    const zombie: EntityInfo = { id: "-10", typeId: "minecraft:zombie", location: { x: 0, y: 0, z: 6 }, health: { current: 20, max: 20 } };
+    const { world } = fakeWorld(0.26, { latencyMs: 20, engine: {}, entities: [zombie] });
+    const calls: number[] = [];
+    const slowWorld: PlayerWorld = {
+      ...world,
+      entity: async () => {
+        calls.push(fakeClock.now());
+        await fakeClock.sleep(40);
+        return zombie;
+      },
+    };
+    const pc = new PlayerController(slowWorld, { clock: fakeClock, random: seededRandom(1) });
+    const f = await drive(pc.hands.follow(zombie.id));
+    expect(f).toBeDefined();
+    await vi.advanceTimersByTimeAsync(250);
+    f?.stop();
+    await vi.advanceTimersByTimeAsync(100);
+    // Initial follow lookup + slow background polls separated by >= 90 ms (40 ms query + 50 ms backoff).
+    expect(calls.length).toBeGreaterThanOrEqual(3);
+    for (let i = 2; i < calls.length; i++) {
+      expect((calls[i] as number) - (calls[i - 1] as number)).toBeGreaterThanOrEqual(85);
+    }
+  });
+
+  it("honors optional toleranceDeg and timeoutMs on look_at", async () => {
+    vi.useFakeTimers();
+    const { world, s } = fakeWorld(0.26, { latencyMs: 20, engine: {} });
+    const pc = new PlayerController(world, { clock: fakeClock, random: seededRandom(1) });
+    expect(await drive(pc.selectInput("engine"))).toBe("engine");
+
+    // Wide tolerance accepts a view already within toleranceDeg without error.
+    s.rotation = { x: 0, y: 10 };
+    const wide = await drive(pc.run({ action: "look_at", yaw: 14, pitch: 0, toleranceDeg: 6, timeoutMs: 1000 }));
+    expect(wide.ok).toBe(true);
+
+    // Tight timeout fails promptly rather than waiting for the default 4000 ms.
+    const started = fakeClock.now();
+    const timedOut = await drive(pc.run({ action: "look_at", yaw: -170, pitch: 45, toleranceDeg: 0.1, timeoutMs: 100 }));
+    expect(timedOut.ok).toBe(false);
+    expect(timedOut.message).toMatch(/could not settle/);
+    expect(fakeClock.now() - started).toBeLessThan(500);
+  });
+
+  it("drops one item or a full stack via drop_item, selecting a slot when requested", async () => {
+    vi.useFakeTimers();
+    const { world, s, engineLog } = fakeWorld(0.26, { latencyMs: 20, engine: {} });
+    s.selectedSlot = 2;
+    const pc = new PlayerController(world, { clock: fakeClock, random: seededRandom(1) });
+    expect(await drive(pc.selectInput("engine"))).toBe("engine");
+    const keys = () => engineLog.filter((e) => e.method === "key").map((e) => e.params);
+
+    // Single drop from current slot taps q without changing slot.
+    const one = await drive(pc.run({ action: "drop_item" }));
+    expect(one).toMatchObject({ ok: true, input: "engine", message: "dropped item" });
+    expect(keys()).toEqual([{ key: "q", down: true }, { key: "q", down: false }]);
+
+    // Full stack drop from a named slot switches slot first, then holds Control_L across q.
+    engineLog.length = 0;
+    const stackDrop = await drive(pc.run({ action: "drop_item", slot: 6, all: true }));
+    expect(stackDrop).toMatchObject({ ok: true, input: "engine", message: "dropped stack from slot 6" });
+    expect(s.selectedSlot).toBe(6);
+    expect(keys()).toEqual([
+      { key: "6", down: true },
+      { key: "6", down: false },
+      { key: "Control_L", down: true },
+      { key: "q", down: true },
+      { key: "q", down: false },
+      { key: "Control_L", down: false },
+    ]);
+
+    // Invalid slot fails before pressing any key.
+    engineLog.length = 0;
+    const bad = await drive(pc.run({ action: "drop_item", slot: 10 }));
+    expect(bad).toMatchObject({ ok: false, message: "slot must be 1-9" });
+    expect(keys()).toEqual([]);
+
+    // Host keyboard route sends q and Control_L+q and leaves no key held.
+    const kb = fakeWorld(0.26);
+    const kbPc = new PlayerController(kb.world, { clock: fakeClock });
+    const kbDrop = await drive(kbPc.run({ action: "drop_item", all: true }));
+    expect(kbDrop).toMatchObject({ ok: true, input: "keyboard", message: "dropped stack" });
+    expect(kb.pressed.has("Control_L")).toBe(true);
+    expect(kb.pressed.has("q")).toBe(true);
+    expect(kb.held.size).toBe(0);
+  });
 });

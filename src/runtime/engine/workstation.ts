@@ -37,7 +37,7 @@ import { err, type CliCommand } from "../../core/cli.ts";
 import { ExitCode } from "../../core/diagnostic.ts";
 import { isPlainObject } from "../../core/json.ts";
 import { ok, type ToolResult } from "../../core/mcp.ts";
-import { failed, oneShot, parseCommandLine, printJson, stringOption, type AgentOnly } from "./cliutil.ts";
+import { failed, helpIfRequested, oneShot, parseCommandLine, parseIntArg, printJson, stringOption, type AgentOnly } from "./cliutil.ts";
 import { dimensionName, dimensionParam, dimensionSchema } from "./dimension.ts";
 import { engine, type EngineSession } from "./engine.ts";
 import { failureSchema, invalid, malformed, type EngineFailure, type EngineResult } from "./failure.ts";
@@ -968,6 +968,8 @@ const interactBlockCommand: CliCommand = {
   name: "interact block",
   summary: "Use a block like a right click and say what opened: interact block <x> <y> <z> [--face up] (needs the agent)",
   async run(args) {
+    const help = helpIfRequested(args, INTERACT_USAGE, this.summary);
+    if (help !== undefined) return help;
     return oneShot(async () => {
       const line = parseCommandLine(args, { dimension: { type: "string" }, face: { type: "string" } }, "loose");
       if (!line) return ExitCode.usage;
@@ -981,8 +983,12 @@ const interactBlockCommand: CliCommand = {
         err(INTERACT_USAGE);
         return ExitCode.usage;
       }
-      const [x, y, z] = line.positionals.map(Number) as [number, number, number];
-      const result = await interactBlock({ x, y, z, ...(dimension ? { dimension } : {}), ...(face ? { face: face as BlockFace } : {}) });
+      const x = parseIntArg(line.positionals[0] as string, "x");
+      const y = parseIntArg(line.positionals[1] as string, "y");
+      const z = parseIntArg(line.positionals[2] as string, "z");
+      const result = await engine.locked(() =>
+        interactBlock({ x, y, z, ...(dimension ? { dimension } : {}), ...(face ? { face: face as BlockFace } : {}) }),
+      );
       if (!result.ok) return failed(result, NEEDS_AGENT);
       printJson(result.value);
       err(interactText(result.value));
@@ -995,6 +1001,8 @@ const interactEntityCommand: CliCommand = {
   name: "interact entity",
   summary: "Use an entity like a right click (a villager's trades, a horse's screen, a chest boat): interact entity <id>",
   async run(args) {
+    const help = helpIfRequested(args, INTERACT_USAGE, this.summary);
+    if (help !== undefined) return help;
     return oneShot(async () => {
       const line = parseCommandLine(args, {}, "loose");
       if (!line) return ExitCode.usage;
@@ -1003,7 +1011,7 @@ const interactEntityCommand: CliCommand = {
         err(INTERACT_USAGE);
         return ExitCode.usage;
       }
-      const result = await interactEntity(id);
+      const result = await engine.locked(() => interactEntity(id));
       if (!result.ok) return failed(result, NEEDS_AGENT);
       printJson(result.value);
       err(interactText(result.value));
@@ -1019,6 +1027,8 @@ const screenStateCommand: CliCommand = {
   name: "screen state",
   summary: "The open screen: its kind, its containers and its own data (anvil, offers, furnace progress, ...) (needs the agent)",
   async run(args) {
+    const help = helpIfRequested(args, SCREEN_USAGE, this.summary);
+    if (help !== undefined) return help;
     return oneShot(async () => {
       const line = parseCommandLine(args, {}, "loose");
       if (!line) return ExitCode.usage;
@@ -1039,6 +1049,8 @@ const screenMoveCommand: CliCommand = {
   name: "screen move",
   summary: "Move items inside the open screen: screen move <container:slot> <container:slot> [--count N] (needs the agent)",
   async run(args) {
+    const help = helpIfRequested(args, SCREEN_USAGE, this.summary);
+    if (help !== undefined) return help;
     return oneShot(async () => {
       const line = parseCommandLine(args, { count: { type: "string" } }, "loose");
       if (!line) return ExitCode.usage;
@@ -1058,8 +1070,8 @@ const screenMoveCommand: CliCommand = {
         return ExitCode.usage;
       }
       const countText = stringOption(line, "count");
-      const items = countText === undefined ? undefined : Number(countText);
-      const result = await screenMove({ from, to, ...(items !== undefined ? { count: items } : {}) });
+      const items = countText === undefined ? undefined : parseIntArg(countText, "--count", { min: 1 });
+      const result = await engine.locked(() => screenMove({ from, to, ...(items !== undefined ? { count: items } : {}) }));
       if (!result.ok) return failed(result, NEEDS_AGENT);
       printJson({ ...result.value, from, to });
       err(`moved ${result.value.moved} item(s): ${from.container} ${from.slot} to ${to.container} ${to.slot}`);
@@ -1076,6 +1088,8 @@ const screenActCommand: CliCommand = {
     "The open screen's own action: screen act craft|stonecut|anvil|grindstone|smithing|loom|cartography|enchant|trade|" +
     "beacon|take_result [its parameters] (needs the agent)",
   async run(args) {
+    const help = helpIfRequested(args, SCREEN_USAGE, this.summary);
+    if (help !== undefined) return help;
     return oneShot(async () => {
       const line = parseCommandLine(args, Object.fromEntries(SCREEN_ACT_FLAGS.map((flag) => [flag, { type: "string" as const }])), "loose");
       if (!line) return ExitCode.usage;
@@ -1085,22 +1099,22 @@ const screenActCommand: CliCommand = {
         return ExitCode.usage;
       }
       const text = (name: (typeof SCREEN_ACT_FLAGS)[number]) => stringOption(line, name);
-      const number = (name: (typeof SCREEN_ACT_FLAGS)[number]): number | undefined => {
+      const intFlag = (name: (typeof SCREEN_ACT_FLAGS)[number], bounds?: { min?: number; max?: number }): number | undefined => {
         const value = text(name);
-        return value === undefined ? undefined : Number(value);
+        return value === undefined ? undefined : parseIntArg(value, `--${name}`, bounds);
       };
       const request: ScreenActRequest = {
         action: action as ScreenActAction,
         ...optional("recipe", text("recipe")),
-        ...optional("times", number("times")),
+        ...optional("times", intFlag("times", { min: 1, max: 1000 })),
         ...optional("name", text("name")),
         ...optional("pattern", text("pattern")),
-        ...optional("option", number("option")),
-        ...optional("offer", number("offer")),
+        ...optional("option", intFlag("option", { min: 0, max: 2 })),
+        ...optional("offer", intFlag("offer", { min: 0 })),
         ...optional("beaconPrimary", text("primary")),
         ...optional("beaconSecondary", text("secondary")),
       };
-      const result = await screenAct(request);
+      const result = await engine.locked(() => screenAct(request));
       if (!result.ok) return failed(result, NEEDS_AGENT);
       printJson(result.value);
       err(screenActText(result.value));
@@ -1118,6 +1132,8 @@ const screenCloseCommand: CliCommand = {
   name: "screen close",
   summary: "Close the open screen like Escape (needs the agent)",
   async run(args) {
+    const help = helpIfRequested(args, SCREEN_USAGE, this.summary);
+    if (help !== undefined) return help;
     return oneShot(async () => {
       const line = parseCommandLine(args, {}, "loose");
       if (!line) return ExitCode.usage;
@@ -1125,7 +1141,7 @@ const screenCloseCommand: CliCommand = {
         err("screen close takes no arguments");
         return ExitCode.usage;
       }
-      const result = await screenClose();
+      const result = await engine.locked(() => screenClose());
       if (!result.ok) return failed(result, NEEDS_AGENT);
       printJson(result.value);
       err(result.value.closed ? "screen closed" : "the game kept the screen open");

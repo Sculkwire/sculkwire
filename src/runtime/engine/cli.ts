@@ -4,9 +4,22 @@
  */
 import { err, type CliCommand } from "../../core/cli.ts";
 import { ExitCode } from "../../core/diagnostic.ts";
+import { UsageError } from "../../core/errors.ts";
 import { isPlainObject } from "../../core/json.ts";
 import { DIFFICULTIES, GAME_TYPES, type Difficulty, type GameType } from "../../gamefiles/worlds.ts";
-import { attempt, failed, oneShot, parseCommandLine, prerequisite, printJson, stringOption } from "./cliutil.ts";
+import {
+  attempt,
+  failed,
+  helpIfRequested,
+  oneShot,
+  parseBoolOption,
+  parseCommandLine,
+  parseIntArg,
+  parseNumberArg,
+  prerequisite,
+  printJson,
+  stringOption,
+} from "./cliutil.ts";
 import type { EngineDeps } from "./deps.ts";
 import { defaultScreenshotPath, engine, type EngineTickArgs, type SettingValue, type WorldChange } from "./engine.ts";
 import { inventoryCommands } from "./inventory.ts";
@@ -26,6 +39,8 @@ const attach: CliCommand = {
   name: "engine attach",
   summary: "Build the agent DLL, inject it into the running game and print engine status",
   async run(args) {
+    const help = helpIfRequested(args, "usage: sculk engine attach", this.summary);
+    if (help !== undefined) return help;
     return oneShot(async () => {
       const parsed = parseCommandLine(args);
       if (!parsed) return ExitCode.usage;
@@ -47,6 +62,8 @@ const status: CliCommand = {
   name: "engine status",
   summary: "Engine status of the in-game agent (connects to an agent that is already listening)",
   async run(args) {
+    const help = helpIfRequested(args, "usage: sculk engine status", this.summary);
+    if (help !== undefined) return help;
     return oneShot(async () => {
       const parsed = parseCommandLine(args);
       if (!parsed) return ExitCode.usage;
@@ -66,6 +83,8 @@ const command: CliCommand = {
   name: "engine command",
   summary: "Run a command in the game through the agent: engine command <command>",
   async run(args) {
+    const help = helpIfRequested(args, "usage: sculk engine command <command>", this.summary);
+    if (help !== undefined) return help;
     return oneShot(async () => {
       const parsed = parseCommandLine(args);
       if (!parsed) return ExitCode.usage;
@@ -86,6 +105,8 @@ const tick: CliCommand = {
   name: "engine tick",
   summary: "Pause, resume, step or rescale game time: engine tick --pause | --resume | --step N | --scale X",
   async run(args) {
+    const help = helpIfRequested(args, "usage: sculk engine tick --pause | --resume | --step N | --scale X", this.summary);
+    if (help !== undefined) return help;
     return oneShot(async () => {
       const parsed = parseCommandLine(args, { pause: { type: "boolean" }, resume: { type: "boolean" }, step: { type: "string" }, scale: { type: "string" } });
       if (!parsed) return ExitCode.usage;
@@ -107,8 +128,12 @@ const tick: CliCommand = {
       let tickArgs: EngineTickArgs;
       if (values.pause === true) tickArgs = { pause: true };
       else if (values.resume === true) tickArgs = { pause: false };
-      else if (typeof values.step === "string") tickArgs = { step: Number(values.step) };
-      else tickArgs = { scale: Number(values.scale) };
+      else if (typeof values.step === "string") tickArgs = { step: parseIntArg(values.step, "--step", { min: 1, max: 600 }) };
+      else {
+        const scale = parseNumberArg(values.scale as string, "--scale");
+        if (scale <= 0) throw new UsageError(`--scale must be a positive number, got ${scale}`);
+        tickArgs = { scale };
+      }
       const result = await engine.tick(tickArgs);
       if (!result.ok) return failed(result);
       printJson(result.value);
@@ -121,6 +146,8 @@ const screenshot: CliCommand = {
   name: "engine screenshot",
   summary: "Ask the game for a screenshot through the agent: engine screenshot [path]",
   async run(args) {
+    const help = helpIfRequested(args, "usage: sculk engine screenshot [path]", this.summary);
+    if (help !== undefined) return help;
     return oneShot(async () => {
       const parsed = parseCommandLine(args);
       if (!parsed) return ExitCode.usage;
@@ -140,6 +167,8 @@ const player: CliCommand = {
   name: "engine player",
   summary: "Local player position and rotation, read from the engine through the agent",
   async run(args) {
+    const help = helpIfRequested(args, "usage: sculk engine player", this.summary);
+    if (help !== undefined) return help;
     return oneShot(async () => {
       const parsed = parseCommandLine(args);
       if (!parsed) return ExitCode.usage;
@@ -157,17 +186,23 @@ const player: CliCommand = {
 
 const lock: CliCommand = {
   name: "game lock",
-  summary: "Input lock while the agent plays: game lock [on|off|auto] (no argument prints the state). F9 in the game toggles",
+  summary:
+    "Input lock while the agent plays: game lock [on|off|auto] [--camera-gate on|off] (no argument prints the state). F9 in the game toggles",
   async run(args) {
+    const usage = "usage: sculk game lock [on|off|auto] [--camera-gate on|off]";
+    const help = helpIfRequested(args, usage, this.summary);
+    if (help !== undefined) return help;
     return oneShot(async () => {
-      const parsed = parseCommandLine(args);
+      const parsed = parseCommandLine(args, { "camera-gate": { type: "string" } });
       if (!parsed) return ExitCode.usage;
       const [mode, ...rest] = parsed.positionals;
       if (rest.length || (mode !== undefined && !LOCK_MODES.includes(mode as LockMode))) {
-        err("usage: sculk game lock [on|off|auto]");
+        err(usage);
         return ExitCode.usage;
       }
-      const result = await engine.lock.request(mode as LockMode | undefined);
+      const cameraGateText = stringOption(parsed, "camera-gate");
+      const cameraGate = cameraGateText === undefined ? undefined : parseBoolOption(cameraGateText, "--camera-gate");
+      const result = await engine.lock.request(mode as LockMode | undefined, cameraGate !== undefined ? { cameraGate } : {});
       if (!result.ok) {
         if (result.reason === "not_attached") err(KEYBOARD_LOCK_NOTE);
         return failed(result);
@@ -183,6 +218,8 @@ const gameSettings: CliCommand = {
   name: "game settings",
   summary: "Read or change the game's options: game settings [list|get <id>|set <id> <value>] [--filter x]",
   async run(args) {
+    const help = helpIfRequested(args, "usage: sculk game settings [list|get <id>|set <id> <value>] [--filter x]", this.summary);
+    if (help !== undefined) return help;
     return oneShot(async () => {
       const parsed = parseCommandLine(args, { filter: { type: "string" } });
       if (!parsed) return ExitCode.usage;
@@ -234,6 +271,12 @@ function worldSettingsCommand(deps: EngineDeps): CliCommand {
       "Read or change the world sculkwire entered or attached to, or the saved dev world: world settings [get] [--world name] | world settings set [--world name] [--difficulty d] " +
       "[--game-type t] [--time n] [--gamerule k=v]... [--weather clear|rain|thunder]",
     async run(args) {
+      const help = helpIfRequested(
+        args,
+        "usage: sculk world settings [get] [--world name] | sculk world settings set [--world name] [--difficulty d] [--game-type t] [--time n] [--gamerule k=v]... [--weather clear|rain|thunder]",
+        this.summary,
+      );
+      if (help !== undefined) return help;
       return oneShot(async () => {
         const parsed = parseCommandLine(args, {
           world: { type: "string" },
@@ -270,13 +313,8 @@ function worldSettingsCommand(deps: EngineDeps): CliCommand {
         }
         if (gameType !== undefined) change.gameType = gameType as GameType;
         const timeText = stringOption(parsed, "time");
-        const time = timeText === undefined ? undefined : Number(timeText);
-        if (time !== undefined) {
-          if (!Number.isInteger(time) || time < 0 || time > 24000) {
-            err("--time needs whole ticks from 0 to 24000");
-            return ExitCode.usage;
-          }
-          change.time = time;
+        if (timeText !== undefined) {
+          change.time = parseIntArg(timeText, "--time", { min: 0, max: 24000 });
         }
         const raw = parsed.values.gamerule;
         const rules = Array.isArray(raw) ? raw : typeof raw === "string" ? [raw] : [];
@@ -326,10 +364,12 @@ const gameUi: CliCommand = {
     "Menus and screens through the agent: game ui [screen|controls [filter]|press <name>|key <key> [--action down|up]|" +
     "text <text>|click <x> <y> [--button right]|scroll <x> <y> <delta>]",
   async run(args) {
+    const usage =
+      "usage: sculk game ui [screen|controls [filter]|press <name>|key <key> [--action down|up]|text <text>|" +
+      "click <x> <y> [--button right]|scroll <x> <y> <delta>]";
+    const help = helpIfRequested(args, usage, this.summary);
+    if (help !== undefined) return help;
     return oneShot(async () => {
-      const usage =
-        "usage: sculk game ui [screen|controls [filter]|press <name>|key <key> [--action down|up]|text <text>|" +
-        "click <x> <y> [--button right]|scroll <x> <y> <delta>]";
       const parsed = parseCommandLine(args, { action: { type: "string" }, button: { type: "string" }, filter: { type: "string" } });
       if (!parsed) return ExitCode.usage;
       const [action = "screen", ...rest] = parsed.positionals;
@@ -359,7 +399,7 @@ const gameUi: CliCommand = {
           return ExitCode.usage;
         }
         const name = rest[0] as string;
-        const result = await attempt(() => engine.uiPress(name));
+        const result = await attempt(() => engine.locked(() => engine.uiPress(name)));
         if ("code" in result) return result.code;
         printJson({ ok: true, pressed: name });
         return ExitCode.ok;
@@ -371,9 +411,9 @@ const gameUi: CliCommand = {
           err(usage);
           return ExitCode.usage;
         }
-        const result = await attempt(() => engine.uiKey(key, keyAction as UiKeyAction | undefined));
+        const result = await attempt(() => engine.locked(() => engine.uiKey(key, keyAction as UiKeyAction | undefined)));
         if ("code" in result) return result.code;
-        printJson({ ok: true, key, ...(keyAction ? { action: keyAction } : {}), ...answer(result.value) });
+        printJson({ ok: true, key, ...(keyAction ? { keyAction } : {}), ...answer(result.value) });
         return ExitCode.ok;
       }
       if (action === "text") {
@@ -382,32 +422,37 @@ const gameUi: CliCommand = {
           err(usage);
           return ExitCode.usage;
         }
-        const result = await attempt(() => engine.uiText(text));
+        const result = await attempt(() => engine.locked(() => engine.uiText(text)));
         if ("code" in result) return result.code;
         printJson({ ok: true, typed: text.length, ...answer(result.value) });
         return ExitCode.ok;
       }
       if (action === "click") {
-        const [x, y, ...extra] = rest;
+        const [xText, yText, ...extra] = rest;
         const button = flag("button");
-        if (x === undefined || y === undefined || extra.length || (button !== undefined && !(UI_BUTTONS as readonly string[]).includes(button))) {
+        if (xText === undefined || yText === undefined || extra.length || (button !== undefined && !(UI_BUTTONS as readonly string[]).includes(button))) {
           err(usage);
           return ExitCode.usage;
         }
-        const result = await attempt(() => engine.uiClick(Number(x), Number(y), button as UiButton | undefined));
+        const x = parseNumberArg(xText, "x");
+        const y = parseNumberArg(yText, "y");
+        const result = await attempt(() => engine.locked(() => engine.uiClick(x, y, button as UiButton | undefined)));
         if ("code" in result) return result.code;
-        printJson({ ok: true, click: { x: Number(x), y: Number(y), button: button ?? "left" }, ...answer(result.value) });
+        printJson({ ok: true, click: { x, y, button: button ?? "left" }, ...answer(result.value) });
         return ExitCode.ok;
       }
       if (action === "scroll") {
-        const [x, y, delta, ...extra] = rest;
-        if (x === undefined || y === undefined || delta === undefined || extra.length) {
+        const [xText, yText, deltaText, ...extra] = rest;
+        if (xText === undefined || yText === undefined || deltaText === undefined || extra.length) {
           err(usage);
           return ExitCode.usage;
         }
-        const result = await attempt(() => engine.uiScroll(Number(x), Number(y), Number(delta)));
+        const x = parseNumberArg(xText, "x");
+        const y = parseNumberArg(yText, "y");
+        const delta = parseIntArg(deltaText, "delta");
+        const result = await attempt(() => engine.locked(() => engine.uiScroll(x, y, delta)));
         if ("code" in result) return result.code;
-        printJson({ ok: true, scroll: { x: Number(x), y: Number(y), delta: Number(delta) }, ...answer(result.value) });
+        printJson({ ok: true, scroll: { x, y, delta }, ...answer(result.value) });
         return ExitCode.ok;
       }
       err(`unknown action ${action}; ${usage}`);

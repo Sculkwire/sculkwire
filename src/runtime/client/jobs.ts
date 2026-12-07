@@ -95,6 +95,7 @@ class Job {
 export class PlayJobs {
   #next = 1;
   #jobs: Job[] = [];
+  #starting: Promise<unknown> = Promise.resolve();
 
   /** The running job, if any. */
   get current(): PlayJobInfo | undefined {
@@ -113,7 +114,13 @@ export class PlayJobs {
   }
 
   /** Start a job, stopping the running one first so the two never share the keys. */
-  async start(goal: string, runner: PlayRunner): Promise<PlayJobInfo> {
+  start(goal: string, runner: PlayRunner): Promise<PlayJobInfo> {
+    const next = this.#starting.then(() => this.#start(goal, runner));
+    this.#starting = next.catch(() => undefined);
+    return next;
+  }
+
+  async #start(goal: string, runner: PlayRunner): Promise<PlayJobInfo> {
     const previous = this.#running();
     if (previous) await this.#stop(previous, `replaced by a new play job`);
     const job = new Job(`play-${this.#next++}`, goal);
@@ -169,7 +176,7 @@ export class PlayJobs {
    */
   async wait(id: string | undefined, timeoutMs: number, opts: { signal?: AbortSignal; onStep?: (step: PlayStep) => void } = {}): Promise<PlayJobInfo> {
     const job = this.#find(id);
-    if (job.status !== "running") return job.info();
+    if (job.status !== "running" || opts.signal?.aborted) return job.info();
     if (opts.onStep) job.listeners.add(opts.onStep);
     const { promise: interrupted, resolve } = Promise.withResolvers<void>();
     const timer = setTimeout(resolve, timeoutMs);
@@ -205,6 +212,7 @@ export function pauseOnTakeover<E extends { entities(radius: number): Promise<un
   const entities = env.entities.bind(env);
   return {
     ...env,
+    takeover,
     entities: async (radius: number) => {
       await takeover.untilControl(signal);
       return entities(radius);

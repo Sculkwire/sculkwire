@@ -118,7 +118,7 @@ function loadHelper() {
       return true;
     },
   });
-  const effects = new Set<string>();
+  const effects = new Map<string, { typeId: string; amplifier: number; duration: number; showParticles: boolean }>();
   const player = {
     typeId: "minecraft:player",
     name: "Steve",
@@ -144,8 +144,12 @@ function loadHelper() {
       this.location = { ...location };
       if (options.rotation) this.rotation = { ...options.rotation };
     },
-    getEffects: () => [...effects].map((typeId) => ({ typeId, amplifier: 0, duration: 200 })),
+    getEffects: () => [...effects.values()],
     removeEffect: (typeId: string) => effects.delete(typeId),
+    addEffect: (typeId: string, duration: number, opts?: { amplifier?: number; showParticles?: boolean }) => {
+      if (typeId === "minecraft:bad_effect") throw new Error(`unknown effect ${typeId}`);
+      effects.set(typeId, { typeId, duration, amplifier: opts?.amplifier ?? 0, showParticles: opts?.showParticles !== false });
+    },
     getComponent: (id: string) => {
       if (id === "minecraft:inventory") {
         return {
@@ -179,12 +183,14 @@ function loadHelper() {
   const inBox = (at: Vec, min: Vec, size: Vec) =>
     at.x >= min.x && at.x < min.x + size.x && at.y >= min.y && at.y < min.y + size.y && at.z >= min.z && at.z < min.z + size.z;
   let weather = "Clear";
+  let loadedCheck: (at: Vec) => boolean = () => true;
+  let currentPlayer = player;
   const dim = {
     id: "minecraft:overworld",
     heightRange: { min: -64, max: 320 },
-    getBlock: (at: Vec) => ({ typeId: "minecraft:air", location: at }),
+    getBlock: (at: Vec) => (loadedCheck(at) ? { typeId: "minecraft:air", location: at } : undefined),
     getEntities: (q: { location: Vec; volume: Vec }): { typeId: string; location: Vec }[] =>
-      [...entities, player].filter((e) => !("removed" in e && e.removed) && inBox(e.location, q.location, q.volume)),
+      [...entities, currentPlayer].filter((e) => !("removed" in e && e.removed) && inBox(e.location, q.location, q.volume)),
     setWeather: (w: string) => void (weather = w),
   };
   const properties = new Map<string, unknown>();
@@ -193,7 +199,7 @@ function loadHelper() {
   const placed: { id: string; at: Vec }[] = [];
   let timeOfDay = 6000;
   const fakeWorld = {
-    getAllPlayers: () => [player],
+    getAllPlayers: () => [currentPlayer],
     getDimension: () => dim,
     getDynamicProperty: (id: string) => properties.get(id),
     setDynamicProperty: (id: string, value: unknown) => (value === undefined ? properties.delete(id) : properties.set(id, value)),
@@ -262,6 +268,9 @@ function loadHelper() {
     ask,
     query,
     player,
+    setPlayer: (p: typeof player) => void (currentPlayer = p),
+    setLoaded: (fn: (at: Vec) => boolean) => void (loadedCheck = fn),
+    structures,
     slots,
     equipment,
     attributes,
@@ -337,7 +346,7 @@ describe("helper scenes", () => {
     h.player.selectedSlotIndex = 8;
     h.attributes["minecraft:health"] = 3;
     h.attributes["minecraft:player.hunger"] = 2;
-    h.effects.add("minecraft:poison");
+    h.effects.set("minecraft:poison", { typeId: "minecraft:poison", duration: 200, amplifier: 0, showParticles: true });
     h.timeOfDay = 18000;
     h.weatherChange("Thunder");
     for (const e of h.entities) e.remove();
@@ -418,5 +427,65 @@ describe("helper scenes", () => {
     }
     expect(await h.ask({ kind: "scene_save", name: "wide", radius: 32 })).toMatchObject({ ok: false, reason: "bad_radius" });
     expect(h.properties.size).toBe(0);
+  });
+
+  it("keeps an existing scene structure intact when scene_save is called over unloaded chunks", async () => {
+    const h = loadHelper();
+    await h.query({ kind: "scene_save", name: "keep", radius: 4 });
+    expect(h.structures.has("sculkwire:scene_keep")).toBe(true);
+    // One horizontal corner is unloaded: save fails without deleting the previous structure.
+    h.setLoaded((at) => !(at.x === 4 && at.z === -4));
+    expect(await h.ask({ kind: "scene_save", name: "keep", radius: 4 })).toMatchObject({ ok: false, reason: "unloaded" });
+    expect(h.structures.has("sculkwire:scene_keep")).toBe(true);
+  });
+
+  it("scene_reset waits for all four horizontal corners and re-resolves the player handle after waiting", async () => {
+    const h = loadHelper();
+    h.weatherChange("Clear");
+    await h.query({ kind: "scene_save", name: "corners", radius: 4 });
+    let ticks = 0;
+    const freshPlayer = { ...h.player, location: { x: 99, y: 99, z: 99 } };
+    // Corner (4, *, -4) becomes loaded only after 2 ticks, and the player handle is replaced mid-wait.
+    h.setLoaded((at) => {
+      if (at.x === 4 && at.z === -4) {
+        ticks++;
+        if (ticks >= 2) h.setPlayer(freshPlayer);
+        return ticks >= 2;
+      }
+      return true;
+    });
+    const reset = await h.query({ kind: "scene_reset", name: "corners" });
+    expect(reset.notes).toEqual([]);
+    expect(ticks).toBeGreaterThanOrEqual(2);
+    // The re-resolved player handle received the post-place teleport.
+    expect(freshPlayer.location).toEqual({ x: 0.5, y: -60, z: 0.5 });
+  });
+
+  it("saves and restores player status effects across scene_reset, reporting invalid effects in notes", async () => {
+    const h = loadHelper();
+    h.weatherChange("Clear");
+    h.effects.set("minecraft:speed", { typeId: "minecraft:speed", duration: 600, amplifier: 1, showParticles: false });
+    h.effects.set("minecraft:night_vision", { typeId: "minecraft:night_vision", duration: 1200, amplifier: 0, showParticles: true });
+    await h.query({ kind: "scene_save", name: "buffed", radius: 2 });
+
+    // Clear saved effects and add an unwanted one.
+    h.effects.clear();
+    h.effects.set("minecraft:poison", { typeId: "minecraft:poison", duration: 100, amplifier: 2, showParticles: true });
+
+    const reset = await h.query({ kind: "scene_reset", name: "buffed" });
+    expect(reset.notes).toEqual([]);
+    expect(h.effects.has("minecraft:poison")).toBe(false);
+    expect([...h.effects.values()]).toEqual([
+      { typeId: "minecraft:speed", duration: 600, amplifier: 1, showParticles: false },
+      { typeId: "minecraft:night_vision", duration: 1200, amplifier: 0, showParticles: true },
+    ]);
+
+    // An effect the game no longer accepts is noted instead of aborting the reset.
+    const raw = JSON.parse(String(h.properties.get("sculkwire:scene:buffed")));
+    raw.player.effects.push({ typeId: "minecraft:bad_effect", duration: 50, amplifier: 0, showParticles: true });
+    h.properties.set("sculkwire:scene:buffed", JSON.stringify(raw));
+    const partial = await h.query({ kind: "scene_reset", name: "buffed" });
+    expect((partial.notes as string[]).some((n) => n.includes("effect minecraft:bad_effect not restored"))).toBe(true);
+    expect(h.effects.has("minecraft:speed")).toBe(true);
   });
 });

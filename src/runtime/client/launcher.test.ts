@@ -1,5 +1,9 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { defaultMode, gamescopeArgv, gamescopeBackend, gamescopeBlocker, launchArgv, muteByDefault, parseGamescopeLog, windowsMode, worldUri } from "./launcher.ts";
+import { frame, png } from "../../testing/screenshots.ts";
+import { defaultMode, gamescopeArgv, gamescopeBackend, gamescopeBlocker, launchArgv, muteByDefault, parseGamescopeLog, waitForFile, windowsMode, worldUri } from "./launcher.ts";
 
 describe("mute default", () => {
   it("mutes only a game that runs in the background, unless mute says otherwise", () => {
@@ -67,5 +71,27 @@ describe("launch modes", () => {
       "mcbe-gdk-linux",
       "launch",
     ]);
+  });
+});
+
+describe("waitForFile", () => {
+  it("returns as soon as a PNG has its IEND trailer, and waits for a partial PNG to finish", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sculkwire-waitfile-"));
+    try {
+      const complete = png(frame(4, 3, 49));
+      const file = join(dir, "shot.png");
+      await writeFile(file, complete);
+      const t0 = Date.now();
+      expect(await waitForFile(file, "test")).toEqual({ path: file, bytes: complete.length });
+      expect(Date.now() - t0).toBeLessThan(150);
+
+      // A partial PNG written in chunks resolves once the IEND chunk arrives.
+      const chunked = join(dir, "chunked.png");
+      await writeFile(chunked, complete.subarray(0, complete.length - 12));
+      setTimeout(() => void writeFile(chunked, complete), 30);
+      expect(await waitForFile(chunked, "test")).toEqual({ path: chunked, bytes: complete.length });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

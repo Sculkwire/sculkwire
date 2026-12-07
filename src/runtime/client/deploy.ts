@@ -221,29 +221,6 @@ export async function applyPackDeploy(plan: readonly PackDeploy[]): Promise<{ co
   return out;
 }
 
-export interface ManifestHeader {
-  uuid: string;
-  version: string;
-  name?: string;
-}
-
-/** Read `header.uuid` and `header.version` from a pack dir's manifest.json, with JSON comments allowed. */
-export async function readManifestHeader(dir: string): Promise<ManifestHeader | undefined> {
-  let text: string;
-  try {
-    text = await readFile(join(dir, "manifest.json"), "utf8");
-  } catch {
-    return undefined;
-  }
-  const manifest = parseJsonc(text, [], { allowTrailingComma: true }) as { header?: Record<string, unknown> } | undefined;
-  const header = manifest?.header;
-  if (!header || typeof header.uuid !== "string") return undefined;
-  const raw = header.version;
-  const version = Array.isArray(raw) ? raw.join(".") : typeof raw === "string" ? raw : undefined;
-  if (!version) return undefined;
-  return { uuid: header.uuid, version, ...(typeof header.name === "string" ? { name: header.name } : {}) };
-}
-
 /** Manifest names like `pack.name` are keys the game translates through the pack's `texts/<lang>.lang`. */
 const LANG_KEY = /^[\w-]+(?:\.[\w-]+)+$/;
 

@@ -469,6 +469,13 @@ public static class SculkNative {
         case "text":
           sent = Text(p.Length > 2 ? Encoding.UTF8.GetString(Convert.FromBase64String(p[2])) : "");
           break;
+        case "capture": {
+          string path = p.Length > 2 ? Encoding.UTF8.GetString(Convert.FromBase64String(p[2])) : "";
+          if (path.Length == 0) throw new Exception("missing argument");
+          string source = Capture(target, path);
+          Emit(id + " ok " + source);
+          return;
+        }
         case "release":
           ReleaseAll();
           break;
@@ -556,8 +563,13 @@ async function powershell(script: string, env: Record<string, string>, timeoutMs
 
 const SCREENSHOT_SCRIPT = nativeScript("[Console]::Out.WriteLine([SculkNative]::Capture([int]$env:SCULKWIRE_PID, $env:SCULKWIRE_OUT))");
 
-/** Capture a process's window into a PNG; resolves to where the pixels came from. */
-export async function windowsScreenshot(path: string, pid: number): Promise<"window" | "screen"> {
+/** Capture a process's window into a PNG; reuses an active `WindowsInputHelper` when available to avoid re-compiling C#. */
+export async function windowsScreenshot(
+  path: string,
+  pid: number,
+  helper?: Pick<WindowsInputHelper, "alive" | "capture">,
+): Promise<"window" | "screen"> {
+  if (helper?.alive) return helper.capture(path);
   const out = await powershell(SCREENSHOT_SCRIPT, { SCULKWIRE_PID: String(pid), SCULKWIRE_OUT: path });
   return out.trim() === "screen" ? "screen" : "window";
 }
@@ -667,13 +679,14 @@ export function chordKeys(chord: string): number[] {
   return parts.map(virtualKey);
 }
 
-/** One helper request line: `<id> <verb> [args]`. Text travels as base64 UTF-8 so a line never breaks. */
+/** One helper request line: `<id> <verb> [args]`. Text and paths travel as base64 UTF-8 so a line never breaks. */
 export type HelperCommand =
   | { verb: "probe" | "activate" | "release" }
   | { verb: "down" | "up"; key: number }
   | { verb: "bdown" | "bup"; button: 1 | 2 | 3 }
   | { verb: "move" | "at"; x: number; y: number }
-  | { verb: "text"; text: string };
+  | { verb: "text"; text: string }
+  | { verb: "capture"; path: string };
 
 export function encodeCommand(id: number, c: HelperCommand): string {
   switch (c.verb) {
@@ -688,13 +701,15 @@ export function encodeCommand(id: number, c: HelperCommand): string {
       return `${id} ${c.verb} ${Math.round(c.x)} ${Math.round(c.y)}`;
     case "text":
       return `${id} text ${Buffer.from(c.text, "utf8").toString("base64")}`;
+    case "capture":
+      return `${id} capture ${Buffer.from(c.path, "utf8").toString("base64")}`;
     default:
       return `${id} ${c.verb}`;
   }
 }
 
 export type HelperLine =
-  | { kind: "reply"; id: number; status: "ok" | "blocked" }
+  | { kind: "reply"; id: number; status: "ok" | "blocked"; value?: string }
   | { kind: "error"; id: number; message: string }
   | { kind: "foreground"; foreground: boolean };
 
@@ -707,7 +722,7 @@ export function parseHelperLine(line: string): HelperLine | undefined {
   if (!m) return undefined;
   const id = Number(m[1]);
   if (m[2] === "err") return { kind: "error", id, message: m[3] ?? "failed" };
-  return { kind: "reply", id, status: m[2] as "ok" | "blocked" };
+  return { kind: "reply", id, status: m[2] as "ok" | "blocked", ...(m[3] ? { value: m[3] } : {}) };
 }
 
 /** What input into a game window that is not in the foreground fails with. */
@@ -732,20 +747,22 @@ export class WindowsInputHelper {
   /** The game window is in the foreground, as the helper last reported. */
   foreground = false;
   readonly #child: ChildProcess;
-  readonly #pending = new Map<number, { resolve: (s: "ok" | "blocked") => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  readonly #pending = new Map<number, { resolve: (r: { status: "ok" | "blocked"; value?: string }) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   readonly #lost = new Set<() => void>();
   readonly #gained = new Set<() => void>();
   #nextId = 0;
   #alive = true;
   #stderr = "";
 
-  constructor(pid: number) {
+  constructor(pid: number, spawnChild?: () => ChildProcess) {
     this.pid = pid;
-    this.#child = spawn("powershell.exe", [...POWERSHELL_ARGS, encode(INPUT_SCRIPT)], {
-      env: { ...process.env, SCULKWIRE_CS: NATIVE_CS, SCULKWIRE_PID: String(pid) },
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
+    this.#child =
+      spawnChild?.() ??
+      spawn("powershell.exe", [...POWERSHELL_ARGS, encode(INPUT_SCRIPT)], {
+        env: { ...process.env, SCULKWIRE_CS: NATIVE_CS, SCULKWIRE_PID: String(pid) },
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
     const child = this.#child;
     child.on("error", (e) => this.#die(`the input helper could not start: ${e.message}`));
     child.on("exit", () => this.#die(`the input helper exited${this.#stderr.trim() ? `: ${this.#stderr.trim().split(/\r?\n/).pop()}` : ""}`));
@@ -786,9 +803,20 @@ export class WindowsInputHelper {
 
   /** Send one command; resolves "ok" or "blocked" (the game window is not in the foreground), rejects on errors. */
   request(c: HelperCommand, timeoutMs = 10_000 + (c.verb === "text" ? c.text.length * 50 : 0)): Promise<"ok" | "blocked"> {
+    return this.#send(c, timeoutMs).then((r) => r.status);
+  }
+
+  /** Capture the target process's window into a PNG using the already-compiled C# helper. */
+  async capture(path: string, timeoutMs = 30_000): Promise<"window" | "screen"> {
+    await this.ready;
+    const r = await this.#send({ verb: "capture", path }, timeoutMs);
+    return r.value === "screen" ? "screen" : "window";
+  }
+
+  #send(c: HelperCommand, timeoutMs: number): Promise<{ status: "ok" | "blocked"; value?: string }> {
     if (!this.#alive || !this.#child.stdin?.writable) return Promise.reject(new Error("the input helper is not running"));
     const id = ++this.#nextId;
-    const { promise, resolve, reject } = Promise.withResolvers<"ok" | "blocked">();
+    const { promise, resolve, reject } = Promise.withResolvers<{ status: "ok" | "blocked"; value?: string }>();
     const timer = setTimeout(() => this.#settle(id, new Error(`the input helper did not answer ${c.verb} within ${timeoutMs} ms`)), timeoutMs);
     if (this.#pending.size === 0) this.#ref();
     this.#pending.set(id, { resolve, reject, timer });
@@ -816,10 +844,10 @@ export class WindowsInputHelper {
       if (was !== parsed.foreground) for (const l of [...(parsed.foreground ? this.#gained : this.#lost)]) l();
       return;
     }
-    this.#settle(parsed.id, parsed.kind === "error" ? new Error(parsed.message) : parsed.status);
+    this.#settle(parsed.id, parsed.kind === "error" ? new Error(parsed.message) : { status: parsed.status, ...(parsed.value ? { value: parsed.value } : {}) });
   }
 
-  #settle(id: number, outcome: "ok" | "blocked" | Error): void {
+  #settle(id: number, outcome: { status: "ok" | "blocked"; value?: string } | Error): void {
     const p = this.#pending.get(id);
     if (!p) return;
     this.#pending.delete(id);

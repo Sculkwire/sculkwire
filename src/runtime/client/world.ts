@@ -8,15 +8,16 @@
  * in every level.dat key left out on first load.
  */
 import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readLevelDat, TAG, tagNumber, writeLevelDat } from "../../gamefiles/nbt.ts";
 import type { NbtCompound, NbtTag } from "../../gamefiles/nbt.ts";
 import { parseGameVersion } from "../../core/version.ts";
 import type { ClientInstall } from "../../gamefiles/install.ts";
 import { DIFFICULTIES, difficultyOf, hasCheats, levelIdFor, setCheats, setSinglePlayer, WORLD_PREFIX, worldName, type Difficulty } from "../../gamefiles/worlds.ts";
-import { exists, readJsonOr, writeFileAtomic } from "../../core/fs.ts";
+import { exists, readJsonOr, sameFiles, writeFileAtomic } from "../../core/fs.ts";
 import { dataDir } from "../../core/paths.ts";
+import { gamePids } from "./launcher.ts";
 import { findWorld } from "./worldstore.ts";
 
 export const HELPER_PACK_DIR = join(dirname(fileURLToPath(import.meta.url)), "helper-pack");
@@ -114,11 +115,13 @@ async function helperManifest(): Promise<{ header: { uuid: string; version: numb
   return JSON.parse(await readFile(join(HELPER_PACK_DIR, "manifest.json"), "utf8")) as { header: { uuid: string; version: number[] } };
 }
 
-/** Copy the helper pack into development_behavior_packs (replacing an older copy). */
+/** Copy the helper pack into development_behavior_packs (skipping when the deployed copy already matches). */
 export async function installHelperPack(install: ClientInstall): Promise<PackRef> {
   const dest = join(install.sharedComMojang, "development_behavior_packs", HELPER_PACK_FOLDER);
-  await rm(dest, { recursive: true, force: true });
-  await cp(HELPER_PACK_DIR, dest, { recursive: true });
+  if (!(await sameFiles(HELPER_PACK_DIR, dest))) {
+    await rm(dest, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await cp(HELPER_PACK_DIR, dest, { recursive: true });
+  }
   const m = await helperManifest();
   return { uuid: m.header.uuid, version: m.header.version, kind: "behavior" };
 }
@@ -128,10 +131,12 @@ type PackEntry = { pack_id: string; version: number[] };
 /** Put `entries` first in a world's pack list (helper first); other packs stay, a same `pack_id` is replaced. */
 async function mergePackList(file: string, entries: PackEntry[]): Promise<void> {
   const current = await readJsonOr<unknown>(file);
-  const ids = new Set(entries.map((e) => e.pack_id));
-  const others = (Array.isArray(current) ? current : []).filter(
-    (e: unknown) => typeof e === "object" && e !== null && !ids.has((e as { pack_id?: unknown }).pack_id as string),
-  );
+  const ids = new Set(entries.map((e) => e.pack_id.toLowerCase()));
+  const others = (Array.isArray(current) ? current : []).filter((e: unknown) => {
+    if (typeof e !== "object" || e === null) return false;
+    const id = (e as { pack_id?: unknown }).pack_id;
+    return typeof id !== "string" || !ids.has(id.toLowerCase());
+  });
   await writeFileAtomic(file, `${JSON.stringify([...entries, ...others], null, 2)}\n`);
 }
 
@@ -243,4 +248,114 @@ export async function enterUserWorld(install: ClientInstall, opts: UserWorldOpti
   if (changed) await writeFileAtomic(join(dir, "level.dat"), writeLevelDat(level));
   await activatePacks(install, dir, opts, false);
   return { world: { levelId, name, dir, how: "user", backup }, notes };
+}
+
+export interface WorldBackupInfo {
+  levelId: string;
+  /** Timestamp folder name under `<backupRoot>/<levelId>/`. */
+  backup: string;
+  path: string;
+  /** Files present in this backup from `USER_WORLD_FILES`. */
+  files: string[];
+}
+
+export interface RestoredWorldBackup {
+  levelId: string;
+  backup: string;
+  path: string;
+  /** Files restored into the world folder. */
+  restored: string[];
+}
+
+export interface RestoreBackupOptions {
+  backupRoot?: string;
+  /** Override running-game detection (default: checks `gamePids(install)` when `install.appData` is set). */
+  isRunning?: () => Promise<boolean>;
+}
+
+/** Reject empty names, path separators, `.`/`..`, null bytes, or any traversal segment. */
+function safePathSegment(segment: string, label: string): string {
+  if (!segment || segment === "." || segment === ".." || /[/\\\0]/.test(segment) || segment.includes("..")) {
+    throw new Error(`invalid ${label}: ${JSON.stringify(segment)}`);
+  }
+  return segment;
+}
+
+/** Resolve one direct child segment under `root`, refusing anything that escapes `root`. */
+function safeChild(root: string, segment: string, label: string): string {
+  safePathSegment(segment, label);
+  const base = resolve(root);
+  const target = resolve(base, segment);
+  if (target === base || !target.startsWith(`${base}${sep}`)) {
+    throw new Error(`invalid ${label}: ${JSON.stringify(segment)}`);
+  }
+  return target;
+}
+
+/**
+ * List saved world backups under `backupRoot` (default `dataDir("world-backups")`), newest first per world.
+ * When `levelId` is given, lists only that world's backups (validated against path traversal).
+ */
+export async function listWorldBackups(levelId?: string, backupRoot: string = dataDir("world-backups")): Promise<WorldBackupInfo[]> {
+  if (levelId !== undefined) safePathSegment(levelId, "levelId");
+  const levelIds =
+    levelId !== undefined
+      ? [levelId]
+      : await readdir(backupRoot, { withFileTypes: true }).then(
+          (entries) => entries.filter((e) => e.isDirectory()).map((e) => e.name).sort(),
+          () => [] as string[],
+        );
+  const allowed = new Set<string>(USER_WORLD_FILES);
+  const out: WorldBackupInfo[] = [];
+  for (const id of levelIds) {
+    const worldDir = safeChild(backupRoot, id, "levelId");
+    const stamps = await readdir(worldDir, { withFileTypes: true }).then(
+      (entries) => entries.filter((e) => e.isDirectory()).map((e) => e.name).sort().reverse(),
+      () => [] as string[],
+    );
+    for (const stamp of stamps) {
+      const dir = safeChild(worldDir, stamp, "backup");
+      const files = await readdir(dir, { withFileTypes: true }).then(
+        (entries) => entries.filter((e) => e.isFile() && allowed.has(e.name)).map((e) => e.name).sort(),
+        () => [] as string[],
+      );
+      if (files.length === 0) continue;
+      out.push({ levelId: id, backup: stamp, path: dir, files });
+    }
+  }
+  return out;
+}
+
+/**
+ * Restore a world's backed-up small files (`USER_WORLD_FILES`) atomically from `backup` (or the latest backup when
+ * omitted). Refuses while the game is running and rejects any path traversal in `levelId` or `backup`.
+ */
+export async function restoreWorldBackup(
+  install: ClientInstall,
+  levelId: string,
+  backup?: string,
+  opts: RestoreBackupOptions = {},
+): Promise<RestoredWorldBackup> {
+  safePathSegment(levelId, "levelId");
+  if (backup !== undefined) safePathSegment(backup, "backup");
+  const running = opts.isRunning ? await opts.isRunning() : install.appData ? (await gamePids(install)).length > 0 : false;
+  if (running) throw new Error("cannot restore a world backup while the game is running; stop the game first");
+  const worldsRoot = join(install.userComMojang, "minecraftWorlds");
+  const worldDir = safeChild(worldsRoot, levelId, "levelId");
+  if (!(await exists(worldDir))) throw new Error(`world folder ${levelId} does not exist in ${install.label ?? "this install"}`);
+  const backupRoot = opts.backupRoot ?? dataDir("world-backups");
+  const backups = await listWorldBackups(levelId, backupRoot);
+  if (backups.length === 0) throw new Error(`no backups found for world ${levelId}`);
+  const chosen = backup !== undefined ? backups.find((b) => b.backup === backup) : backups[0];
+  if (!chosen) {
+    throw new Error(`no backup ${JSON.stringify(backup)} found for world ${levelId}; available: ${backups.map((b) => b.backup).join(", ")}`);
+  }
+  const restored: string[] = [];
+  for (const file of USER_WORLD_FILES) {
+    const src = join(chosen.path, file);
+    if (!(await exists(src))) continue;
+    await writeFileAtomic(join(worldDir, file), await readFile(src));
+    restored.push(file);
+  }
+  return { levelId, backup: chosen.backup, path: chosen.path, restored };
 }

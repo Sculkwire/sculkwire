@@ -44,9 +44,12 @@ export async function engineQuery(kind: string, params: QueryParams, session: En
       session,
     );
   }
+  if (kind === "block" && at.x !== undefined && at.y !== undefined && at.z !== undefined) {
+    return worldBlock({ x: Math.floor(at.x), y: Math.floor(at.y), z: Math.floor(at.z), dimension: dimensionOf(params) }, session);
+  }
   const state = await session.playerState();
+  if (!state.ok) return state;
   if (kind === "player") {
-    if (!state.ok) return state;
     const [x, y, z] = state.value.position;
     const [pitch, yaw] = state.value.rotation;
     const dimension = state.value.dimension;
@@ -61,14 +64,11 @@ export async function engineQuery(kind: string, params: QueryParams, session: En
       ],
     };
   }
-  // `block` at the given point, else at the player's feet, as the helper anchors it.
-  if (at.x !== undefined && at.y !== undefined && at.z !== undefined) {
-    return worldBlock({ x: Math.floor(at.x), y: Math.floor(at.y), z: Math.floor(at.z), dimension: dimensionOf(params) }, session);
-  }
-  if (!state.ok) return state;
+  // `block` at the player's feet, as the helper anchors it.
   const [x, y, z] = state.value.position;
   if (x === null || y === null || z === null) return { ok: false, code: -32001, reason: "anchor_missing", anchor: "player.position", message: "the player's position is not readable" };
-  return worldBlock({ x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) }, session);
+  const dimension = dimensionOf(params);
+  return worldBlock({ x: Math.floor(x), y: Math.floor(y), z: Math.floor(z), ...(dimension !== undefined ? { dimension } : {}) }, session);
 }
 
 /** The agent's content-log entries as log entries the content-log mapper reads (info dropped, noise removed). */
@@ -116,11 +116,29 @@ export class EngineLogReader {
     this.#session = session;
   }
 
-  async read(file: FileLog, packs: readonly IndexedPack[]): Promise<ClientLog> {
+  /** Forget the cursor and source choice (a new game session starts its own ring at 0). */
+  reset(): void {
+    this.#since = 0;
+    this.#engine = false;
+  }
+
+  /** Advance the cursor to the current end of the agent's ring without changing the source choice. */
+  async mark(): Promise<void> {
     const page = await contentLog(this.#since, undefined, this.#session);
+    if (page.ok) this.#since = page.value.next;
+  }
+
+  async read(file: FileLog, packs: readonly IndexedPack[]): Promise<ClientLog> {
+    let page = await contentLog(this.#since, undefined, this.#session);
     if (!page.ok) {
       this.#engine = false;
       return { diagnostics: file.diagnostics, text: file.text, source: "file" };
+    }
+    // A restarted game / freshly loaded agent resets its ring sequence to 0: re-read from 0 so entries aren't skipped.
+    if (page.value.next < this.#since) {
+      this.#since = 0;
+      const reread = await contentLog(0, undefined, this.#session);
+      if (reread.ok) page = reread;
     }
     // Always follow the ring, so a later switch never reports messages older than the call that switched.
     this.#since = page.value.next;

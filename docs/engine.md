@@ -188,7 +188,7 @@ Every value sculkwire changes is recorded in `<data>/client/engine-settings-rest
 
 A field the engine cannot read is `null`, never a guess. In `level.dat` mode only the game rules the file stores by name are reported (the boolean switches and the integer rules), a weather change is written with a five-day timer so it holds through a test session, and education edition and the dimension are left `null` because the file does not store them.
 
-World changes need no restore: a test world is disposable and the next launch replaces it. Any other world is refused by name.
+World changes stay in your world; set back anything a test changed. Any other world is refused by name.
 
 ## Menus and Screens
 
@@ -214,7 +214,7 @@ A slot is `null` when empty, else `{item, count, data?, name?, durability?: {dam
 
 `craft.match` goes through the game's recipe lookup, so the answer is what the crafting table would show: `result` (a slot, or `null` when nothing matches) and `recipe` (`id`, `type`, and `tag` when it has one). A grid is padded to 3x3, and item ids may be written without `minecraft:`. A craft is a screen action, so the `craft` tool's `run` action is the thin alias of `screen act craft`: the game's own crafting request through the screen the player has open — ingredients leave the inventory, the result enters it — and a 3x3 recipe needs a crafting table open, like the player.
 
-Without an attached agent, `player_inventory` and `container get` fall back to the helper pack's Script API queries (`inventory` and `container` in `helper-pack/scripts/main.js`), and `source` says `script`. The Script API exposes the inventory, equippable and block inventory components, so that route has no item aux value, no bundle contents and no cursor stack, and only the attributes the running game exposes as components; a block without a container is `invalid_params` there too, the helper's `no_container` reason mapped to it. `container open`, both `craft` actions and everything below need the agent and fail saying so. Setting up inventories and containers stays on commands (`/give`, `/clear`, `/replaceitem`, `/setblock`) through `engine_command`.
+Without an attached agent, `player_inventory` and `container get` fall back to the helper pack's Script API queries (`inventory` and `container` in `helper-pack/scripts/main.js`), and `player_inventory` reports `source: "script"`. The Script API exposes the inventory, equippable and block inventory components, so that route has no item aux value, no bundle contents and no cursor stack, and only the attributes the running game exposes as components; a block without a container is `invalid_params` there too, the helper's `no_container` reason mapped to it. `container open`, both `craft` actions and everything below need the agent and fail saying so. Setting up inventories and containers stays on commands (`/give`, `/clear`, `/replaceitem`, `/setblock`) through `engine_command`.
 
 ## Interactable Blocks, Entities and Screens
 
@@ -239,7 +239,7 @@ Without the agent these kinds need the helper pack and the content-log file, as 
 ## Rules
 
 - **Only local worlds.** Every agent method that acts on the game answers `not_in_world` (`-32002`) unless the loaded world is hosted by this game process: single player, with the in-process server present. The agent never drives a client connected to a remote server.
-- **Only `sculkwire-*` worlds are changed.** World settings through the engine refuse a loaded level whose name does not carry the prefix, and the `level.dat` route refuses a folder that does not.
+- **Only the allowed world is changed.** World settings through the engine refuse a loaded level whose name does not match the world sculkwire entered or attached to (or the saved dev world), and the `level.dat` route edits only the saved dev world while the game is closed.
 - **One driver at a time, options restored.** `AGENTS.md` lists the live game rules for sculkwire as a whole; the two above are the part the agent enforces inside the game.
 
 ## Protocol

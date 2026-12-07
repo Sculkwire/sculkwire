@@ -438,7 +438,7 @@ function state() {
   return playerState(p);
 }
 
-/** Hotbar slots 1-9 (null when empty) and the food level, which the streamed state leaves out to stay small. */
+/** Hotbar slots 1-9 (null when empty), total arrows across slots 0-35, and the food level, which the streamed state leaves out to stay small. */
 function loadout() {
   const p = thePlayer();
   if (!p) throw new Error("no player in the world");
@@ -448,12 +448,18 @@ function loadout() {
     const item = container?.getItem(i);
     hotbar.push(item ? { typeId: item.typeId, amount: item.amount } : null);
   }
-  const out = { hotbar };
-  const hunger = p.getComponent("minecraft:player.hunger");
+  let arrows = 0;
+  const slots = Math.min(container?.size ?? 36, 36);
+  for (let i = 0; i < slots; i++) {
+    const item = container?.getItem(i);
+    if (item?.typeId === "minecraft:arrow") arrows += item.amount;
+  }
+  const out = { hotbar, arrows };
+  const hunger = componentOf(p, "minecraft:player.hunger");
   if (hunger) out.hunger = hunger.currentValue;
-  const saturation = p.getComponent("minecraft:player.saturation");
+  const saturation = componentOf(p, "minecraft:player.saturation");
   if (saturation) out.saturation = saturation.currentValue;
-  const equippable = p.getComponent("minecraft:equippable");
+  const equippable = componentOf(p, "minecraft:equippable");
   if (equippable) {
     const armor = [];
     for (const slot of ["Head", "Chest", "Legs", "Feet", "Offhand"]) {
@@ -983,10 +989,13 @@ const CONDITIONS = {
     let since = c.since === undefined ? eventSeq : Math.max(0, Math.floor(Number(c.since)) || 0);
     if (since > eventSeq) since = 0;
     return () => {
-      for (const e of EVENTS) {
-        if (e.seq <= since) continue;
-        if (e.kind !== name && !(e.kind === "scriptevent" && e.id === name)) continue;
-        if (match.every(([k, v]) => e[k] === v)) return { met: true, observed: e };
+      if (eventSeq > since) {
+        for (const e of EVENTS) {
+          if (e.seq <= since) continue;
+          if (e.kind !== name && !(e.kind === "scriptevent" && e.id === name)) continue;
+          if (match.every(([k, v]) => e[k] === v)) return { met: true, observed: e };
+        }
+        since = eventSeq;
       }
       return { met: false, observed: { next: eventSeq } };
     };
@@ -1274,6 +1283,7 @@ function scores(q) {
       rows++;
     }
     out.push({ id: o.id, displayName: o.displayName, criteria: "dummy", scores: list });
+    if (truncated) break;
   }
   return truncated ? { objectives: out, truncated } : { objectives: out };
 }
@@ -1346,6 +1356,8 @@ function entityProperties(q) {
 
 /** The Script API's registries, by the `/connect` data kind they stand in for (`mob` lists every entity type). */
 const REGISTRIES = { block: () => BlockTypes.getAll(), item: () => ItemTypes.getAll(), mob: () => EntityTypes.getAll() };
+/** Cached sorted id lists per registry kind (static for the lifetime of the script runtime). */
+const REGISTRY_CACHE = new Map();
 /** Ids per `registry` reply, so one print stays a few kilobytes; the bridge asks page after page. */
 const REGISTRY_PAGE = 400;
 
@@ -1353,12 +1365,48 @@ const REGISTRY_PAGE = 400;
 function registry(q) {
   const all = REGISTRIES[q.registry];
   if (!all) throw new Error(`registry must be one of ${Object.keys(REGISTRIES).join(", ")}`);
-  const ids = Array.from(all(), (t) => t.id).sort();
+  let ids = REGISTRY_CACHE.get(q.registry);
+  if (!ids) {
+    ids = Array.from(all(), (t) => t.id).sort();
+    REGISTRY_CACHE.set(q.registry, ids);
+  }
   const offset = Math.max(0, Math.floor(Number(q.offset ?? 0)) || 0);
   return { total: ids.length, offset, ids: ids.slice(offset, offset + REGISTRY_PAGE) };
 }
 
-const HANDLERS = { ping: () => "pong", registry, entities, entity, blocks, block, grid, player, state, stream, impacts, deaths, hurts, loadout, inventory, container: containerAt, components, dynamic_properties: dynamicProperties, scores, raycast, entity_properties: entityProperties, events, wait };
+const MAX_BATCH_QUERIES = 20;
+
+/** Run 1 to 20 sub-queries in a single server tick (nested `batch` and async handlers are refused). */
+function batch(q) {
+  if (!Array.isArray(q.queries) || q.queries.length < 1 || q.queries.length > MAX_BATCH_QUERIES) {
+    throw queryError("bad_batch", `batch needs queries: 1 to ${MAX_BATCH_QUERIES} sub-queries`);
+  }
+  for (const sub of q.queries) {
+    if (!sub || typeof sub !== "object" || typeof sub.kind !== "string") {
+      throw queryError("bad_batch", "each sub-query in batch needs a string kind");
+    }
+    if (sub.kind === "batch") throw queryError("nested_batch", "nested batch queries are not allowed");
+  }
+  const results = [];
+  for (const sub of q.queries) {
+    const kind = sub.kind;
+    try {
+      const handler = HANDLERS[kind];
+      if (!handler) throw new Error(`unknown kind ${kind}; one of ${Object.keys(HANDLERS).join(", ")}`);
+      const result = handler(sub);
+      if (result instanceof Promise) {
+        result.catch(() => {});
+        throw queryError("async_in_batch", `async query ${kind} cannot run inside a single-tick batch`);
+      }
+      results.push({ kind, ok: true, result });
+    } catch (e) {
+      results.push({ kind, ok: false, error: String(e), ...(e && e.reason ? { reason: e.reason } : {}) });
+    }
+  }
+  return { results };
+}
+
+const HANDLERS = { ping: () => "pong", registry, entities, entity, blocks, block, grid, player, state, stream, impacts, deaths, hurts, loadout, inventory, container: containerAt, components, dynamic_properties: dynamicProperties, scores, raycast, entity_properties: entityProperties, events, wait, batch };
 
 function sendReply(reply) {
   console.log(`[sculkwire:reply] ${JSON.stringify(reply)}`);
@@ -1515,6 +1563,17 @@ const SCENE_ATTRIBUTES = [
   ["saturation", "minecraft:player.saturation"],
 ];
 
+/** Whether all four horizontal corners of `box` are in loaded chunks. */
+function boxLoaded(dim, box) {
+  const { min, max } = box;
+  return Boolean(
+    blockAt(dim, min.x, min.y, min.z) &&
+      blockAt(dim, max.x, min.y, min.z) &&
+      blockAt(dim, min.x, min.y, max.z) &&
+      blockAt(dim, max.x, max.y, max.z),
+  );
+}
+
 function sceneSave(q) {
   const name = sceneName(q);
   const radius = q.radius ?? 8;
@@ -1525,6 +1584,9 @@ function sceneSave(q) {
   if (!p) throw new Error("no player in the world");
   const { dim, at } = anchor(q);
   const box = sceneBox(dim, at, radius);
+  if (!boxLoaded(dim, box)) {
+    throw queryError("unloaded", `some chunks of the box (${box.min.x},${box.min.y},${box.min.z} to ${box.max.x},${box.max.y},${box.max.z}) are not loaded; move closer or use a smaller radius`);
+  }
   const notes = [];
   const structureId = sceneStructure(name);
   const manager = world.structureManager;
@@ -1538,6 +1600,12 @@ function sceneSave(q) {
   for (let i = 0; i < (container?.size ?? 0); i++) slots.push(sceneItem(container.getItem(i)));
   const equipment = {};
   for (const slot of EQUIPMENT_SLOTS) equipment[slot] = sceneItem(equippable?.getEquipment(slot));
+  const effects = p.getEffects().map((fx) => ({
+    typeId: fx.typeId,
+    duration: fx.duration,
+    amplifier: fx.amplifier,
+    showParticles: fx.showParticles !== false,
+  }));
   const saved = {
     location: p.location,
     rotation: p.getRotation(),
@@ -1546,6 +1614,7 @@ function sceneSave(q) {
     selectedSlot: p.selectedSlotIndex,
     slots,
     equipment,
+    effects,
   };
   for (const [key, id] of SCENE_ATTRIBUTES) {
     const attribute = componentOf(p, id);
@@ -1576,20 +1645,22 @@ async function sceneReset(q) {
   const name = sceneName(q);
   const scene = readScene(name);
   if (!scene) throw queryError("no_scene", `no scene named ${name} in this world; scene_list lists the saved ones`);
-  const p = thePlayer();
+  let p = thePlayer();
   if (!p) throw new Error("no player in the world");
   const notes = [];
   const restored = [];
   const s = scene.player;
   const boxDim = world.getDimension(scene.dimension);
   const playerDim = world.getDimension(s.dimension);
-  const teleport = () => p.teleport(s.location, { dimension: playerDim, rotation: s.rotation, keepVelocity: false });
+  const teleport = (player) => player.teleport(s.location, { dimension: playerDim, rotation: s.rotation, keepVelocity: false });
   // Teleport first so the box's chunks load, then wait for them before placing the structure.
-  teleport();
-  const { min, max } = scene.box;
-  for (let t = 0; t < SCENE_LOAD_TICKS && !(blockAt(boxDim, min.x, min.y, min.z) && blockAt(boxDim, max.x, max.y, max.z)); t++) {
+  teleport(p);
+  const { min } = scene.box;
+  for (let t = 0; t < SCENE_LOAD_TICKS && !boxLoaded(boxDim, scene.box); t++) {
     await nextTick();
   }
+  p = thePlayer();
+  if (!p) throw new Error("no player in the world");
   let removedEntities = 0;
   try {
     for (const e of entitiesInBox(boxDim, scene.box)) {
@@ -1607,7 +1678,7 @@ async function sceneReset(q) {
     notes.push(`blocks and entities not restored (${e})`);
   }
   // Again after placing, so the player stands where the scene says and not where a placed block pushed it.
-  teleport();
+  teleport(p);
   restored.push("position", "rotation", "dimension");
   const container = componentOf(p, "minecraft:inventory")?.container;
   if (container) {
@@ -1635,6 +1706,16 @@ async function sceneReset(q) {
     } else notes.push(`${key} not restored (no ${id} component)`);
   }
   for (const effect of p.getEffects()) p.removeEffect(effect.typeId);
+  for (const fx of s.effects ?? []) {
+    try {
+      p.addEffect(fx.typeId, fx.duration, {
+        amplifier: fx.amplifier ?? 0,
+        showParticles: fx.showParticles !== false,
+      });
+    } catch (e) {
+      notes.push(`effect ${fx.typeId} not restored (${e})`);
+    }
+  }
   restored.push("effects");
   world.setTimeOfDay(scene.timeOfDay);
   restored.push("timeOfDay");

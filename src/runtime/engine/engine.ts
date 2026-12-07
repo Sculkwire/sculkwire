@@ -550,11 +550,11 @@ export interface EngineSessionOptions {
 }
 
 /** Opens a socket, retrying while the DLL's listener thread starts. */
-async function connectWithRetry(port: number, timeoutMs = 5000): Promise<AgentClient> {
+async function connectWithRetry(port: number, callTimeoutMs: number, retryTimeoutMs = 5000): Promise<AgentClient> {
   const start = Date.now();
   let last: unknown;
   for (;;) {
-    const client = new AgentClient({ port });
+    const client = new AgentClient({ port, timeoutMs: callTimeoutMs });
     try {
       await client.connect(1000);
       return client;
@@ -562,7 +562,7 @@ async function connectWithRetry(port: number, timeoutMs = 5000): Promise<AgentCl
       last = err;
       client.close();
     }
-    if (Date.now() - start >= timeoutMs) throw last;
+    if (Date.now() - start >= retryTimeoutMs) throw last;
     await sleep(100);
   }
 }
@@ -572,9 +572,11 @@ export class EngineSession {
   readonly timeoutMs: number;
   #client: AgentClient | undefined;
   #connecting: Promise<AgentClient> | undefined;
+  #epoch = 0;
   #attaching: Promise<EngineStatus> | undefined;
   #preparing: Promise<void> | undefined;
   #everAttached = false;
+  #screenshotNamed: boolean | undefined;
   #install: ClientInstall | undefined;
   #paused = false;
   #tickListeners = new Set<EngineTickListener>();
@@ -692,7 +694,13 @@ export class EngineSession {
       // A bare `status` can have connected without attaching. Replace that socket rather than leaking it.
       this.#client?.close();
       this.#client = undefined;
-      this.#client = this.#adopt(await connectWithRetry(this.port));
+      const epoch = this.#epoch;
+      const connected = await connectWithRetry(this.port, this.timeoutMs);
+      if (this.#epoch !== epoch) {
+        connected.close();
+        throw new AgentClientError("closed", "agent session closed");
+      }
+      this.#client = this.#adopt(connected);
     } catch (err) {
       throw new EngineAttachError(
         "connect",
@@ -909,12 +917,19 @@ export class EngineSession {
     const requested = join(dirname(unix), `${name}.png`);
     const install = this.#install ?? (await findInstall().catch(() => undefined));
     const searched = install ? galleries(install) : [];
+    const startedAt = Date.now();
     // Every gallery picture that exists before the request is an older shot, however recent its mtime.
-    const before = await galleryPictures(searched);
+    // Once this connection has answered `named: true`, skip the upfront gallery walk (still falling back to `startedAt`
+    // if an agent ever switches to `named: false`).
+    const before = this.#screenshotNamed === true ? undefined : await galleryPictures(searched);
     const result = await this.#call<{ named?: unknown } | undefined>("screenshot", { path: gamePath(requested) });
     if (!result.ok) return result;
     const named = result.value?.named !== false;
-    const written = await findScreenshot(requested, searched, named ? undefined : before);
+    this.#screenshotNamed = named;
+    const written =
+      named && (await pictureComplete(requested, "png"))
+        ? { file: requested, format: "png" as const }
+        : await findScreenshot(requested, searched, named ? undefined : before, named ? undefined : startedAt);
     if (!written) {
       return {
         ok: false,
@@ -1075,9 +1090,12 @@ export class EngineSession {
 
   /** Closes the socket and forgets the attach, so the next call starts from the default port again. */
   close(): void {
+    this.#epoch++;
+    this.#connecting = undefined;
     this.#client?.close();
     this.#client = undefined;
     this.#everAttached = false;
+    this.#screenshotNamed = undefined;
     this.#paused = false;
     this.#subscribed?.off();
     this.#subscribed = undefined;
@@ -1089,7 +1107,9 @@ export class EngineSession {
 
   async #ensureClient(): Promise<AgentClient> {
     if (this.#client?.connected) return this.#client;
-    this.#connecting ??= (async () => {
+    if (this.#connecting) return this.#connecting;
+    const epoch = this.#epoch;
+    const job = (async () => {
       const client = new AgentClient({ port: this.port, timeoutMs: this.timeoutMs });
       try {
         await client.connect(1500);
@@ -1097,12 +1117,17 @@ export class EngineSession {
         client.close();
         throw err;
       }
+      if (this.#epoch !== epoch) {
+        client.close();
+        throw new AgentClientError("closed", "agent session closed");
+      }
       this.#client = this.#adopt(client);
       return client;
     })().finally(() => {
-      this.#connecting = undefined;
+      if (this.#connecting === job) this.#connecting = undefined;
     });
-    return this.#connecting;
+    this.#connecting = job;
+    return job;
   }
 
   /**
@@ -1142,6 +1167,7 @@ export class EngineSession {
    * otherwise leave the game unlocked for the rest of the session.
    */
   #adopt(client: AgentClient): AgentClient {
+    this.#screenshotNamed = undefined;
     client.on("lock", (params) => {
       const state = parseLockState(params);
       if (state) this.lock.update(state);
@@ -1442,24 +1468,30 @@ async function findScreenshot(
   direct: string,
   galleries: string[],
   before?: Set<string>,
+  sinceMs?: number,
 ): Promise<{ file: string; format: PictureFormat } | undefined> {
   const fileName = basename(direct);
+  const directFormat = pictureFormat(direct);
   const deadline = Date.now() + SCREENSHOT_FILE_WAIT_MS;
   for (;;) {
-    const candidates = [direct];
+    if (directFormat && (await pictureComplete(direct, directFormat))) return { file: direct, format: directFormat };
+    const candidates: string[] = [];
     const fresh: { file: string; at: number }[] = [];
+    const byName = before === undefined && sinceMs === undefined;
     for (const gallery of galleries) {
       const entries = await readdir(gallery, { recursive: true }).catch(() => [] as string[]);
-      if (before === undefined) {
+      if (byName) {
         for (const entry of entries) if (basename(entry) === fileName) candidates.push(join(gallery, entry));
         continue;
       }
       for (const entry of entries) {
         if (!pictureFormat(entry)) continue;
         const file = join(gallery, entry);
-        if (before.has(file)) continue;
+        if (before?.has(file)) continue;
         const at = (await stat(file).catch(() => undefined))?.mtimeMs;
-        if (at !== undefined) fresh.push({ file, at });
+        if (at !== undefined && (sinceMs === undefined || before !== undefined || at >= sinceMs - 1000)) {
+          fresh.push({ file, at });
+        }
       }
     }
     fresh.sort((a, b) => b.at - a.at);

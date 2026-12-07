@@ -79,7 +79,6 @@ export function meleeReach(info: MobInfo, dx: number, dz: number): number {
  * second), so the reach the footwork keeps out of is 3.35.
  */
 export const SPEAR_HIT_DIST = 3.35;
-export const SPEAR_MIN_CLOSING = 0.92;
 // A spear mob charges from 7 blocks and backs off to 9 to 11 after a hit (`reposition`, `cooldown_distance`).
 /** Mob types the vanilla files can give a spear (behavior pack 1.26.60.5, entity equipment tables). */
 export const SPEAR_CARRIERS: ReadonlySet<string> = new Set([
@@ -116,11 +115,14 @@ export const MOBS: Record<string, MobInfo> = {
   husk: melee(2.3, 3, { width: 0.6 }),
   drowned: melee(2.3, 3, { width: 0.6 }),
   zombie_villager: melee(2.3, 3, { width: 0.6 }),
+  zombie_villager_v2: melee(2.3, 3, { width: 0.6 }),
   zombie_pigman: { kind: "neutral", hostile: false, speed: 2.3, range: 2, damage: 5 },
   zombified_piglin: { kind: "neutral", hostile: false, speed: 2.3, range: 2, damage: 5 },
   skeleton: ranged(2.5, 15, 3),
   stray: ranged(2.5, 15, 3),
   bogged: ranged(2.5, 15, 3),
+  parched: ranged(2.5, 15, 3),
+  wither_skeleton: melee(2.5, 8, { width: 0.7 }),
   pillager: ranged(7, 8, 4),
   witch: ranged(5, 10, 6),
   blaze: ranged(4.6, 16, 5),
@@ -132,17 +134,22 @@ export const MOBS: Record<string, MobInfo> = {
   enderman: { kind: "neutral", hostile: false, speed: 9, range: 2, damage: 7 },
   vindicator: melee(3.5, 13, { width: 0.6, axe: true }),
   evoker: ranged(5, 12, 6),
+  evocation_illager: ranged(5, 12, 6),
   ravager: melee(6, 12),
   slime: melee(4, 4),
   magma_cube: melee(4, 6),
   phantom: melee(9, 6),
   silverfish: melee(2.5, 1, { width: 0.4 }),
   endermite: melee(2.5, 2, { width: 0.4 }),
+  piglin: melee(3.5, 5, { width: 0.6 }),
   piglin_brute: melee(3.5, 13, { width: 0.6, axe: true }),
   hoglin: melee(3.6, 8, { width: 0.6, cooldownMs: 750 }),
   zoglin: melee(2.9, 8, { width: 1.4 }),
   warden: melee(3.6, 30, { width: 0.9 }),
+  creaking: melee(3.8, 3, { width: 0.9 }),
   guardian: ranged(4, 8, 6),
+  elder_guardian: ranged(3, 14, 8),
+  shulker: ranged(0, 16, 4),
   vex: melee(10, 9),
   breeze: ranged(6, 16, 4),
   wolf: { kind: "neutral", hostile: false, speed: 6, range: 2, damage: 4 },

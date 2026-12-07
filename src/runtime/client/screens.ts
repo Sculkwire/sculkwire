@@ -568,12 +568,17 @@ async function pressControl(ui: UiRecovery, labels: readonly string[]): Promise<
  * `ui.click` in the pixels of the last screenshot, which is why the frame is read here. Without the agent the keys and
  * the background mouse are what they always were.
  */
-function touchRoute(io: RecoveryIO, route: () => UiRecovery | undefined, frame: () => { width: number; height: number } | undefined): Touch {
+function touchRoute(
+  io: RecoveryIO,
+  route: () => UiRecovery | undefined,
+  frame: () => { width: number; height: number } | undefined,
+  ensureFrame?: () => Promise<{ width: number; height: number } | undefined>,
+): Touch {
   const click = (label: string, at: { x: number; y: number }, count = 1, patienceMs?: number): Press => ({
     label: `${label} (click ${at.x.toFixed(3)},${at.y.toFixed(3)})`,
     run: async () => {
       const ui = route();
-      const size = frame();
+      const size = ui ? (frame() ?? (await ensureFrame?.())) : undefined;
       if (ui && size) {
         await ui.click(Math.round(size.width * at.x), Math.round(size.height * at.y), count);
         return;
@@ -669,12 +674,20 @@ export async function recoverJoin(io: RecoveryIO, opts: RecoveryOptions): Promis
   let lastOpened = screens.opened;
   const seen: string[] = [];
   const uiRoute = (): UiRecovery | undefined => (uiDown ? undefined : io.ui?.(io.sleep));
-  const touches = touchRoute(io, uiRoute, () => frame);
   const shoot = async (label: string) => {
     const shot = await io.screenshot(label).catch(() => undefined);
     if (shot) frame = pngSize(shot.png) ?? frame;
     return shot;
   };
+  const touches = touchRoute(
+    io,
+    uiRoute,
+    () => frame,
+    async () => {
+      await shoot("frame");
+      return frame;
+    },
+  );
   const done = (recovered: boolean, reason?: string, needsUser = false, stuck?: RecoveryResult["stuck"]): RecoveryResult => ({
     recovered,
     steps,
@@ -752,7 +765,7 @@ export async function recoverJoin(io: RecoveryIO, opts: RecoveryOptions): Promis
     }
     if (showing !== "play") list = { looks: 0, scrolls: 0, worldsTab: 0, nudges: 0 };
     if (io.now() > deadline) return done(false, `the world did not come back within ${Math.round((opts.timeoutMs ?? 180_000) / 1000)} s`);
-    if (evidence === undefined) evidence = (await shoot("join-error"))?.path ?? "";
+    if (evidence === undefined && join.failed) evidence = (await shoot("join-error"))?.path ?? "";
 
     if (screens.changes !== seenChanges) {
       seenChanges = screens.changes;
@@ -903,7 +916,12 @@ export async function recoverJoin(io: RecoveryIO, opts: RecoveryOptions): Promis
       steps.push(`${known}: ${press.label} failed: ${errorMessage(e)}`);
       // A game that reads its mouse too seldom refuses the tile click outright: no point waiting for another one, the
       // keyboard focus is walked to the tile next.
-      if (tileClick && press === tilePress && /not reading the mouse/.test(errorMessage(e))) tileClick.count = MAX_TILE_CLICKS;
+      if (tileClick && press === tilePress && /not reading the mouse/.test(errorMessage(e))) {
+        tileClick.count = MAX_TILE_CLICKS;
+        clickedAt = undefined;
+        pressed = undefined;
+        continue;
+      }
     }
     pressed = { changes: screens.changes, at: io.now(), patienceMs: press.patienceMs ?? PATIENCE_MS };
   }
@@ -1143,15 +1161,23 @@ export async function leaveWorld(io: RecoveryIO, opts: LeaveOptions = {}): Promi
     if (kind === "death") return done(false, "the player is dead (the death screen is up): respawn first, then Save & Quit");
     if (io.now() > deadline) return done(false, `the game did not leave the world within ${Math.round(timeoutMs / 1000)} s (last screen: ${kind})`);
     if (screens.changes !== seenChanges) {
+      const initial = seenChanges === -1;
       seenChanges = screens.changes;
-      since = io.now();
+      // Already in the world when Save & Quit starts: press Escape without waiting SETTLE_MS.world.
+      since = initial && kind === "world" ? Number.NEGATIVE_INFINITY : io.now();
       pressed = undefined;
+    }
+    let settleMs = kind === "unknown" ? 1000 : SETTLE_MS[kind];
+    // Pressing Save & Quit by its control name through the agent invokes the button handler directly and cannot
+    // mis-click Resume Game, so it does not need the 4 s coordinate-click settle once the control is listed.
+    if (kind === "pause" && ui && failedQuits === 0 && namedQuits === 0 && io.now() - since < settleMs) {
+      if ((await findControl(ui, SAVE_AND_QUIT)) !== undefined) settleMs = 0;
     }
     const waiting =
       kind === "loading" ||
       kind === "start" ||
       kind === "play" ||
-      io.now() - since < (kind === "unknown" ? 1000 : SETTLE_MS[kind]) ||
+      io.now() - since < settleMs ||
       (pressed !== undefined && io.now() - pressed.at < pressed.patienceMs);
     if (waiting) {
       await io.sleep(300);
@@ -1257,8 +1283,8 @@ export async function respawn(io: RecoveryIO, opts: RespawnOptions): Promise<Res
   let wasDead = false;
   let uiFailures = 0;
   let uiDown = false;
-  let seenChanges = -1;
-  let since = io.now();
+  let seenChanges = screens.changes;
+  let since = Number.NEGATIVE_INFINITY;
   let pressed: number | undefined;
   /** Presses by name that did not take: the next press is a click at RESPAWN's place. */
   let namedTries = 0;

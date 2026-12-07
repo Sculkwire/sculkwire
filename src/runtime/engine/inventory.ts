@@ -21,7 +21,7 @@ import { ExitCode } from "../../core/diagnostic.ts";
 import { errorMessage } from "../../core/errors.ts";
 import { isPlainObject } from "../../core/json.ts";
 import { ok } from "../../core/mcp.ts";
-import { failed, oneShot, printJson } from "./cliutil.ts";
+import { failed, helpIfRequested, oneShot, printJson } from "./cliutil.ts";
 import type { ScriptRoute } from "./deps.ts";
 import { dimensionName, dimensionParam, dimensionSchema } from "./dimension.ts";
 import { engine, type EngineSession } from "./engine.ts";
@@ -552,7 +552,7 @@ export function registerInventoryTools(server: McpServer, script: ScriptRoute): 
         "furnace family, brewing stand, crafter, ...), by block position, with every slot's item. open: the container " +
         "screen the player has open right now, with its slots and the player's inventory beside it. Through the agent " +
         "it is the game's own container. Without the agent, get falls back to the helper pack's block inventory " +
-        "component (source: script); a block without a container is an invalid_params error.",
+        "component; a block without a container is an invalid_params error.",
       inputSchema: {
         action: z.enum(["get", "open"]).describe("get a block's container, or the container screen the player has open"),
         x: z.number().int().optional().describe("get: block x"),
@@ -696,6 +696,8 @@ export function inventoryCommands(script: ScriptRoute): CliCommand[] {
     name: "player inventory",
     summary: "Player attributes and full inventory, through the agent or the helper pack's Script API fallback",
     async run(args) {
+      const help = helpIfRequested(args, "usage: sculk player inventory", this.summary);
+      if (help !== undefined) return help;
       return oneShot(async () => {
         if (args.length) {
           err("player inventory takes no arguments");
@@ -714,6 +716,8 @@ export function inventoryCommands(script: ScriptRoute): CliCommand[] {
     name: "container get",
     summary: "What a block's container holds: container get <x> <y> <z> [--dimension overworld|nether|the_end]",
     async run(args) {
+      const help = helpIfRequested(args, CONTAINER_USAGE, this.summary);
+      if (help !== undefined) return help;
       return oneShot(async () => {
         const parsed = containerArgs(args);
         if (typeof parsed === "string") {
@@ -735,6 +739,8 @@ export function inventoryCommands(script: ScriptRoute): CliCommand[] {
       "Match or run a crafting recipe through the game's own recipe lookup (craft run is screen act craft): " +
       "craft match|run (needs the agent)",
     async run(args) {
+      const help = helpIfRequested(args, CRAFT_USAGE, this.summary);
+      if (help !== undefined) return help;
       return oneShot(async () => {
         const [action, ...rest] = args;
         if (action === "match") {
@@ -755,7 +761,7 @@ export function inventoryCommands(script: ScriptRoute): CliCommand[] {
             err(parsed);
             return ExitCode.usage;
           }
-          const result = await craftRun(parsed.recipe, parsed.times);
+          const result = await engine.locked(() => craftRun(parsed.recipe, parsed.times));
           if (!result.ok) {
             if (result.reason === "not_attached") err("crafting needs the agent: run sculk engine attach first");
             return failed(result);

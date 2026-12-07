@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { drive, fakeClock } from "../../../testing/faketime.ts";
 import { fakeTaskWorld, FakeWorld, furnaceRecipe as furnace, runFakeStep as run, shapedRecipe as shaped, stack } from "../../../testing/fakeworld.ts";
+import { parseRecipe, RecipeIndex, type Recipe } from "./recipes.ts";
+import { Run } from "./run.ts";
 import { runTaskStep, taskStepDone } from "./steps.ts";
 
 const FIXTURES = [
@@ -238,6 +240,92 @@ describe("equip and reach", () => {
     const sword = await run(w, { kind: "equip", item: "iron sword" });
     expect(sword.ok).toBe(true);
     expect(w.inventory.hotbar[w.inventory.selectedSlot - 1]?.item).toBe("minecraft:iron_sword");
+  });
+
+  it("equips from main inventory when all 9 hotbar slots are full, vacating a non-combat/non-food slot first", async () => {
+    const w = world();
+    w.inventory.hotbar = [
+      stack("diamond_sword", 1),
+      stack("bow", 1),
+      stack("shield", 1),
+      stack("cooked_beef", 16),
+      stack("cobblestone", 32),
+      stack("iron_axe", 1),
+      stack("bread", 8),
+      stack("golden_apple", 2),
+      stack("cooked_porkchop", 12),
+    ];
+    w.inventory.inventory[0] = stack("iron_pickaxe", 1);
+    const result = await run(w, { kind: "equip", item: "iron_pickaxe" });
+    expect(result.ok).toBe(true);
+    expect(result.gained).toEqual({});
+    expect(w.screen).toBeNull();
+    // Displaced cobblestone (slot 5) instead of weapons, shield or food, and selected slot 5.
+    expect(w.inventory.selectedSlot).toBe(5);
+    expect(w.inventory.hotbar[4]?.item).toBe("minecraft:iron_pickaxe");
+    expect(w.inventory.hotbar[0]?.item).toBe("minecraft:diamond_sword");
+    expect(w.inventory.hotbar[8]?.item).toBe("minecraft:cooked_porkchop");
+    expect(w.inventory.inventory.some((s) => s?.item === "minecraft:cobblestone" && s.count === 32)).toBe(true);
+  });
+
+  it("falls back to the last hotbar slot when every hotbar slot holds combat gear or food", async () => {
+    const w = world();
+    w.inventory.hotbar = [
+      stack("diamond_sword", 1),
+      stack("bow", 1),
+      stack("shield", 1),
+      stack("cooked_beef", 16),
+      stack("iron_sword", 1),
+      stack("iron_axe", 1),
+      stack("bread", 8),
+      stack("golden_apple", 2),
+      stack("apple", 4),
+    ];
+    w.inventory.inventory[0] = stack("iron_pickaxe", 1);
+    const result = await run(w, { kind: "equip", item: "iron_pickaxe" });
+    expect(result.ok).toBe(true);
+    expect(w.inventory.selectedSlot).toBe(9);
+    expect(w.inventory.hotbar[8]?.item).toBe("minecraft:iron_pickaxe");
+    expect(w.inventory.inventory.some((s) => s?.item === "minecraft:apple" && s.count === 4)).toBe(true);
+  });
+
+  it("fails clearly when both hotbar and main inventory are completely full and swap is refused", async () => {
+    const w = world();
+    w.inventory.hotbar = Array.from({ length: 9 }, (_, i) => stack(i === 8 ? "dirt" : "cobblestone", 1));
+    w.inventory.inventory = Array.from({ length: 27 }, (_, i) => stack(i === 0 ? "iron_pickaxe" : "stone", 1));
+    const result = await run(w, { kind: "equip", item: "iron_pickaxe" });
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe("refused");
+    expect(result.message).toContain("hotbar and inventory are full");
+    expect(w.screen).toBeNull();
+  });
+
+  it("succeeds via direct swap when hotbar and main inventory are full and the engine supports swapping", async () => {
+    const w = world();
+    w.inventory.hotbar = Array.from({ length: 9 }, (_, i) => stack(i === 8 ? "dirt" : "cobblestone", 1));
+    w.inventory.inventory = Array.from({ length: 27 }, (_, i) => stack(i === 0 ? "iron_pickaxe" : "stone", 1));
+    const base = w.env();
+    const env = {
+      ...base,
+      engine: {
+        ...base.engine,
+        screenMove: async (req: { from: { container: string; slot: number }; to: { container: string; slot: number }; count?: number }) => {
+          if (req.from.container === "inventory_items" && req.to.container === "hotbar_items") {
+            const fromSlot = w.inventory.inventory[req.from.slot] ?? null;
+            const toSlot = w.inventory.hotbar[req.to.slot] ?? null;
+            w.inventory.hotbar[req.to.slot] = fromSlot;
+            w.inventory.inventory[req.from.slot] = toSlot;
+            return { ok: true as const, value: { moved: fromSlot?.count ?? 0 } };
+          }
+          return base.engine.screenMove(req);
+        },
+      },
+    };
+    const result = await drive(runTaskStep({ kind: "equip", item: "iron_pickaxe" }, env), 100, 300_000);
+    expect(result.ok).toBe(true);
+    expect(w.inventory.selectedSlot).toBe(9);
+    expect(w.inventory.hotbar[8]?.item).toBe("minecraft:iron_pickaxe");
+    expect(w.inventory.inventory[0]?.item).toBe("minecraft:dirt");
   });
 
   it("stands next to the nearest block of a type", async () => {
@@ -576,5 +664,138 @@ describe("taskStepDone", () => {
     expect(taskStepDone({ kind: "equip", item: "shield" }, {}, {}, { offhand: "minecraft:shield" })).toBe(true);
     expect(taskStepDone({ kind: "reach_block", block: "chest" }, {}, {}, { distance: 1.2 })).toBe(true);
     expect(taskStepDone({ kind: "reach_entity", type: "cow" }, {}, {}, {})).toBe(false);
+  });
+});
+
+describe("task correctness and efficiency fixes", () => {
+  it("does not read inventory for empty or non-matching slots when fetching from a large chest", async () => {
+    const w = world();
+    const slots = Array.from({ length: 54 }, (_, i) => (i === 50 ? stack("diamond", 3) : i % 2 === 0 ? stack("dirt", 64) : null));
+    w.place("chest", { x: 3, y: 64, z: 0 }, slots);
+    const env = w.env();
+    let reads = 0;
+    const origRead = env.engine.readInventory;
+    env.engine.readInventory = async () => {
+      reads++;
+      return origRead();
+    };
+    const result = await drive(runTaskStep({ kind: "fetch", item: "diamond", count: 3 }, env), 100, 300_000);
+    expect(result.ok).toBe(true);
+    expect(result.gained).toEqual({ "minecraft:diamond": 3 });
+    // Before the fix, 50 non-matching/empty slots triggered 50+ redundant readInventory calls.
+    expect(reads).toBeLessThan(12);
+  });
+
+  it("feasible() deducts shared materials across sibling inputs and checks total fuel >= count", async () => {
+    const w = world();
+    const runner = new Run(w.env());
+    // wooden_pickaxe needs 3 planks + 2 sticks (2 more planks -> 5 planks total): 3 planks is NOT enough.
+    expect(await runner.feasible("minecraft:wooden_pickaxe", 1, 0, { "minecraft:oak_planks": 3 }, new Set())).toBeUndefined();
+    expect(await runner.feasible("minecraft:wooden_pickaxe", 1, 0, { "minecraft:oak_planks": 5 }, new Set())).toBeDefined();
+    // 2 oak logs = 8 planks -> enough (1st log gives 4 planks, 3 used + 1 surplus; 2nd log + surplus covers sticks).
+    expect(await runner.feasible("minecraft:wooden_pickaxe", 1, 0, { "minecraft:oak_log": 1 }, new Set())).toBeUndefined();
+    expect(await runner.feasible("minecraft:wooden_pickaxe", 1, 0, { "minecraft:oak_log": 2 }, new Set())).toBeDefined();
+    // Furnace feasibility requires total fuel value >= count (1 stick = 0.5 < 1 smelt; 2 sticks = 1.0 >= 1 smelt).
+    expect(await runner.feasible("minecraft:iron_ingot", 1, 0, { "minecraft:raw_iron": 1, "minecraft:stick": 1 }, new Set())).toBeUndefined();
+    expect(await runner.feasible("minecraft:iron_ingot", 1, 0, { "minecraft:raw_iron": 1, "minecraft:stick": 2 }, new Set())).toBeDefined();
+  });
+
+  it("refuses a furnace blocked by incompatible insufficient fuel and uses another furnace", async () => {
+    const w = world();
+    w.give("raw_iron", 2);
+    w.give("coal", 1);
+    // Closer furnace holds 1 stick (0.5 smelts) in its fuel slot; farther furnace is empty.
+    w.place("furnace", { x: 2, y: 64, z: 0 }, [null, stack("stick", 1), null]);
+    w.place("furnace", { x: -4, y: 64, z: 0 });
+    const result = await run(w, { kind: "smelt", item: "iron_ingot", count: 2 });
+    expect(result.ok).toBe(true);
+    expect(result.gained).toEqual({ "minecraft:iron_ingot": 2, "minecraft:raw_iron": -2, "minecraft:coal": -1 });
+    expect(result.actions.some((line) => line.includes("the furnace at 2 64 0 refused: its fuel slot holds 1 stick"))).toBe(true);
+  });
+
+  it("crafts count items at a smithing table instead of stopping after 1", async () => {
+    const smithingJson = JSON.stringify({
+      format_version: "1.20.10",
+      "minecraft:recipe_smithing_transform": {
+        description: { identifier: "test:netherite_sword" },
+        tags: ["smithing_table"],
+        template: "minecraft:netherite_upgrade_smithing_template",
+        base: "minecraft:diamond_sword",
+        addition: "minecraft:netherite_ingot",
+        result: "minecraft:netherite_sword",
+      },
+    });
+    const recipe = parseRecipe(smithingJson, "vanilla") as Recipe;
+    const w = new FakeWorld(fakeClock, new RecipeIndex([recipe], "test"));
+    w.give("netherite_upgrade_smithing_template", 2);
+    w.give("diamond_sword", 1);
+    w.give("diamond_sword", 1);
+    w.give("netherite_ingot", 2);
+    w.place("smithing_table", { x: 3, y: 64, z: 0 });
+    const base = w.env();
+    let smithActs = 0;
+    const env = {
+      ...base,
+      engine: {
+        ...base.engine,
+        interactBlock: async () => ({ ok: true as const, value: { target: "block" as const, screen: "smithing_table_screen", changed: true } }),
+        containerOpen: async () => ({ ok: true as const, value: { screen: "smithing_table_screen", kind: "smithing_table" as const, position: { x: 3, y: 64, z: 0 }, block: "minecraft:smithing_table", slots: [], playerSlots: [] } }),
+        screenState: async () => ({
+          ok: true as const,
+          value: {
+            screen: "smithing_table_screen",
+            kind: "smithing_table" as const,
+            data: null,
+            containers: {
+              hotbar_items: w.inventory.hotbar,
+              inventory_items: w.inventory.inventory,
+              smithing_table_template_items: [null],
+              smithing_table_input_items: [null],
+              smithing_table_material_items: [null],
+            },
+          },
+        }),
+        screenMove: async (req: { from: { container: string; slot: number }; to: { container: string; slot: number }; count: number }) => {
+          const list = req.from.container === "hotbar_items" ? w.inventory.hotbar : w.inventory.inventory;
+          const slot = list[req.from.slot];
+          if (!slot || slot.count < req.count) return { ok: false as const, code: -32602, reason: "invalid_params" as const, message: "empty" };
+          slot.count -= req.count;
+          if (slot.count <= 0) list[req.from.slot] = null;
+          return { ok: true as const, value: { moved: req.count } };
+        },
+        screenAct: async (req: { action: string }) => {
+          if (req.action === "smithing") {
+            smithActs++;
+            w.give("netherite_sword", 1);
+            return { ok: true as const, value: { done: true, result: stack("netherite_sword", 1), consumed: [] } };
+          }
+          return { ok: false as const, code: -32602, reason: "invalid_params" as const, message: "bad act" };
+        },
+      },
+    };
+    const result = await drive(runTaskStep({ kind: "craft", item: "netherite_sword", count: 2 }, env), 100, 300_000);
+    expect(result.ok).toBe(true);
+    expect(smithActs).toBe(2);
+    expect(result.gained["minecraft:netherite_sword"]).toBe(2);
+  });
+
+  it("tries remaining traders on missing_ingredient and splits purchases across traders hitting maxUses", async () => {
+    // Trader 1 wants wheat (player has none); trader 2 wants carrots (player has 20).
+    const w1 = world();
+    w1.give("carrot", 20);
+    w1.villager("-1", { x: 4, y: 64, z: 0 }, [{ buyA: stack("wheat", 20), buyB: null, sell: stack("emerald", 1), uses: 0, maxUses: 16 }]);
+    w1.villager("-2", { x: 8, y: 64, z: 0 }, [{ buyA: stack("carrot", 20), buyB: null, sell: stack("emerald", 1), uses: 0, maxUses: 16 }]);
+    const r1 = await run(w1, { kind: "trade", item: "emerald", count: 1 });
+    expect(r1.ok).toBe(true);
+    expect(r1.gained).toEqual({ "minecraft:emerald": 1, "minecraft:carrot": -20 });
+
+    // Trader 1 only has 2 uses left; trader 2 supplies the remaining 2 emeralds.
+    const w2 = world();
+    w2.give("wheat", 40);
+    w2.villager("-3", { x: 4, y: 64, z: 0 }, [{ buyA: stack("wheat", 10), buyB: null, sell: stack("emerald", 1), uses: 14, maxUses: 16 }]);
+    w2.villager("-4", { x: 8, y: 64, z: 0 }, [{ buyA: stack("wheat", 10), buyB: null, sell: stack("emerald", 1), uses: 0, maxUses: 16 }]);
+    const r2 = await run(w2, { kind: "trade", item: "emerald", count: 4 });
+    expect(r2.ok).toBe(true);
+    expect(r2.gained).toEqual({ "minecraft:emerald": 4, "minecraft:wheat": -40 });
   });
 });

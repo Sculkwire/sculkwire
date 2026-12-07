@@ -546,7 +546,9 @@ export class Run {
     const skipped = new Set<string>();
     for (let attempt = 0; moved < count && attempt < 16; attempt++) {
       const state = await this.state();
-      const sources = carriedStacks(state, await this.inventory())
+      let stacks = carriedStacks(state);
+      if (stacks.length === 0) stacks = carriedStacks(state, await this.inventory());
+      const sources = stacks
         .filter((stack): stack is CarriedStack & { slot: NonNullable<Slot> } => !!stack.slot && wanted(stack.slot.item) && !skipped.has(refText(stack.ref)))
         .sort((a, b) => b.slot.count - a.slot.count);
       const source = sources[0];
@@ -581,14 +583,20 @@ export class Run {
     const skipped = new Set<string>();
     for (let attempt = 0; moved < count && attempt < 16; attempt++) {
       const state = await this.state();
-      const targets = carriedStacks(state, await this.inventory()).filter((stack) => !stack.slot && !skipped.has(refText(stack.ref)) && (!hotbarOnly || stack.hotbar !== undefined));
+      let inv: PlayerInventory | undefined;
+      let stacks = carriedStacks(state);
+      if (stacks.length === 0) {
+        inv = await this.inventory();
+        stacks = carriedStacks(state, inv);
+      }
+      const targets = stacks.filter((stack) => !stack.slot && !skipped.has(refText(stack.ref)) && (!hotbarOnly || stack.hotbar !== undefined));
       const target = targets[0];
       if (!target) {
         if (moved > 0) break;
         throw new StepFail("refused", `no empty ${hotbarOnly ? "hotbar" : "inventory"} slot to take ${bareId(item)} into`);
       }
       const n = Math.min(count - moved, STACK);
-      const had = (await this.counts())[item] ?? 0;
+      const had = (inv ? countsOf(inv) : await this.counts())[item] ?? 0;
       const result = await this.env.engine.screenMove({ from, to: target.ref, count: n });
       this.check();
       if (result.ok) {
@@ -666,28 +674,32 @@ export class Run {
   async fetch(ingredient: Ingredient, count: number, all = false): Promise<number> {
     const before = countOf(await this.counts(), ingredient);
     const got = async () => countOf(await this.counts(), ingredient) - before;
+    let taken = 0;
     for (let round = 0; round < FETCH_ROUNDS; round++) {
-      const start = await got();
-      const want = () => (all ? Number.POSITIVE_INFINITY : count);
+      const start = taken;
+      const want = all ? Number.POSITIVE_INFINITY : count;
       for (const container of await this.containers()) {
-        if ((await got()) >= want()) break;
+        if (taken >= want) break;
         if (!container.slots.some((slot) => slot && matches(ingredient, slot.item))) continue;
         await this.fromContainer(container, async (state, key) => {
           for (const [index, slot] of slotsOf(state, key).entries()) {
-            const left = want() - (await got());
+            const left = want - taken;
             if (left <= 0) break;
-            if (slot && matches(ingredient, slot.item)) await this.moveOut({ container: key, slot: index }, slot.item, Math.min(left, slot.count));
+            if (!slot || !matches(ingredient, slot.item)) continue;
+            const out = await this.moveOut({ container: key, slot: index }, slot.item, Math.min(left, slot.count));
+            taken = all ? taken + out.moved : await got();
           }
         });
       }
       for (const container of await this.containers()) {
-        if ((await got()) >= want()) break;
+        if (taken >= want) break;
         const boxIndex = container.slots.findIndex((slot) => slot && isShulkerBox(slot.item) && (slot.contents ?? []).some((inner) => inner && matches(ingredient, inner.item)));
         if (boxIndex < 0) continue;
-        await this.fromShulker(container, boxIndex, ingredient, all ? STACK * 27 : count - (await got()));
+        await this.fromShulker(container, boxIndex, ingredient, all ? STACK * 27 : count - taken);
+        taken = await got();
       }
       this.#containers = undefined;
-      const taken = await got();
+      taken = await got();
       if (!all && taken >= count) break;
       // What a fresh read shows still there: a nested box's contents read once may have been short, or a move was
       // applied after the screen closed. Nothing left, or a round that took nothing, ends it.
@@ -696,7 +708,6 @@ export class Run {
       this.actions.push(`the containers still hold ${left} ${ingredientText(ingredient)}: another round`);
     }
     this.#containers = undefined;
-    const taken = await got();
     if (taken > 0) this.notes.push(`fetched ${taken} ${ingredientText(ingredient)}`);
     return taken;
   }
@@ -843,18 +854,32 @@ export class Run {
 
   /** Whether `count` of `item` can be made from the stock (inventory and containers near), `depth` levels down. */
   async feasible(item: string, count: number, depth: number, stock: InventoryCounts, seen: Set<string>): Promise<Recipe | undefined> {
+    return this.#feasible(item, count, depth, { ...stock }, seen);
+  }
+
+  async #feasible(item: string, count: number, depth: number, stock: InventoryCounts, seen: Set<string>): Promise<Recipe | undefined> {
     if (depth > MAX_DEPTH || seen.has(item)) return undefined;
     const below = new Set([...seen, item]);
     for (const recipe of this.recipes(item)) {
+      const trial: InventoryCounts = { ...stock };
       const crafts = Math.ceil(count / recipe.result.count);
       let ok = true;
       for (const input of recipe.inputs) {
-        const need = input.count * crafts;
-        const have = countOf(stock, input.ingredient);
-        if (have >= need) continue;
+        let left = input.count * crafts;
+        for (const id of Object.keys(trial)) {
+          if (left <= 0) break;
+          const have = trial[id] ?? 0;
+          if (have <= 0 || !matches(input.ingredient, id)) continue;
+          const take = Math.min(have, left);
+          trial[id] = have - take;
+          left -= take;
+        }
+        if (left <= 0) continue;
         let made = false;
-        for (const candidate of await this.candidates(input.ingredient, stock)) {
-          if (await this.feasible(candidate, need - have, depth + 1, stock, below)) {
+        for (const candidate of await this.candidates(input.ingredient, trial)) {
+          const sub: InventoryCounts = { ...trial };
+          if (await this.#feasible(candidate, left, depth + 1, sub, below)) {
+            Object.assign(trial, sub);
             made = true;
             break;
           }
@@ -864,8 +889,27 @@ export class Run {
           break;
         }
       }
-      if (ok && recipe.kind === "furnace" && !Object.keys(stock).some((id) => fuelValue(id) !== undefined && !matches(recipe.inputs[0]?.ingredient ?? { item: "" }, id))) ok = false;
-      if (ok) return recipe;
+      if (ok && recipe.kind === "furnace") {
+        const inputIng = recipe.inputs[0]?.ingredient;
+        let fuelLeft = count;
+        for (const id of Object.keys(trial).sort((a, b) => fuelRank(a) - fuelRank(b))) {
+          if (fuelLeft <= 0) break;
+          const have = trial[id] ?? 0;
+          const value = fuelValue(id);
+          if (have <= 0 || value === undefined || (inputIng && matches(inputIng, id))) continue;
+          const take = Math.min(have, Math.ceil(fuelLeft / value));
+          trial[id] = have - take;
+          fuelLeft -= take * value;
+        }
+        if (fuelLeft > 0) ok = false;
+      }
+      if (ok) {
+        const surplus = crafts * recipe.result.count - count;
+        if (surplus > 0) trial[item] = (trial[item] ?? 0) + surplus;
+        for (const key of Object.keys(stock)) if (!(key in trial)) delete stock[key];
+        Object.assign(stock, trial);
+        return recipe;
+      }
     }
     return undefined;
   }
@@ -918,7 +962,7 @@ export class Run {
       const recipe = await this.chooseRecipe(item, count, recipes, depth);
       const before = (await this.counts())[item] ?? 0;
       if (recipe.kind === "furnace") await this.smelt(recipe, item, count, depth, fixedInput);
-      else if (recipe.kind === "smithing") await this.smith(recipe, item, depth);
+      else if (recipe.kind === "smithing") await this.smith(recipe, item, count, depth);
       else if (recipe.stations.includes("crafting_table")) await this.craft(recipe, item, count, depth);
       else if (recipe.stations.includes("stonecutter")) await this.stonecut(recipe, item, count, depth);
       else throw new StepFail("no_station", `${recipe.id} needs a ${recipe.stations.join(" or ")}, which the steps do not use`);
@@ -1066,23 +1110,39 @@ export class Run {
       if (output && output.item !== item) throw new StationRefused(`its output holds ${output.count} ${bareId(output.item)}`);
       const outBefore = output?.count ?? 0;
       const queued = busy?.count ?? 0;
+      const planned = Math.min(count, STACK - queued) + queued;
+      const initialFuel = slotsOf(state, fuelKey)[0];
+      if (initialFuel) {
+        const value = fuelValue(initialFuel.item) ?? 0;
+        const avail = initialFuel.count * value + ((state.data?.burn ?? 0) > 0 ? 1 : 0) + ((await this.counts())[initialFuel.item] ?? 0) * value;
+        if (avail < planned) {
+          throw new StationRefused(`its fuel slot holds ${initialFuel.count} ${bareId(initialFuel.item)}, not enough for ${planned} smelt${planned === 1 ? "" : "s"}`);
+        }
+      }
       const moved = await this.moveIn((id) => id === source, bareId(source), { container: inKey, slot: 0 }, Math.min(count, STACK - queued), ingredient);
       if (moved === 0 && queued === 0) throw new StationRefused(`no ${bareId(source)} could be put in`);
       const smelts = moved + queued;
       // Fuel: what the slot holds counts; more of the same fuel tops it up (a slot holds one kind).
-      const inSlot = slotsOf(await this.state(), fuelKey)[0];
+      const fresh = await this.state();
+      const inSlot = slotsOf(fresh, fuelKey)[0];
       const loaded = inSlot ? inSlot.count * (fuelValue(inSlot.item) ?? 0) : 0;
-      const burning = (state.data?.burn ?? 0) > 0 ? 1 : 0;
+      const burning = (fresh.data?.burn ?? 0) > 0 ? 1 : 0;
       if (loaded + burning < smelts) {
         const fuels = Run.fuels(await this.counts(), source).filter((id) => !inSlot || id === inSlot.item);
         let missing = smelts - loaded - burning;
+        let slotFuel = inSlot?.item;
         for (const fuel of fuels) {
           if (missing <= 0) break;
+          if (slotFuel && fuel !== slotFuel) continue;
           const value = fuelValue(fuel) ?? 1;
           const put = await this.moveIn((id) => id === fuel, bareId(fuel), { container: fuelKey, slot: 0 }, Math.ceil(missing / value), { item: fuel });
-          missing -= put * value;
+          if (put > 0) {
+            slotFuel ??= fuel;
+            missing -= put * value;
+          }
         }
-        if (missing > 0 && !inSlot && !burning) throw new StepFail("missing_ingredient", `needs fuel for ${missing} more smelts at the furnace`);
+        if (missing > 0 && inSlot) throw new StationRefused(`its fuel slot holds ${inSlot.count} ${bareId(inSlot.item)}, not enough for ${smelts} smelt${smelts === 1 ? "" : "s"}`);
+        if (missing > 0 && !slotFuel && !burning) throw new StepFail("missing_ingredient", `needs fuel for ${missing} more smelts at the furnace`);
       }
       const waitMs = smelts * (SMELT_MS[state.kind] ?? SMELT_MS.furnace) * 1.5 + 5_000;
       const deadline = this.env.clock.now() + waitMs;
@@ -1132,19 +1192,22 @@ export class Run {
     });
   }
 
-  async smith(recipe: Recipe, item: string, depth: number): Promise<void> {
+  async smith(recipe: Recipe, item: string, count: number, depth: number): Promise<void> {
     const parts = recipe.smithing;
     if (!parts) throw new StepFail("not_found", `${recipe.id} has no smithing parts`);
-    for (const id of [parts.template, parts.base, parts.addition]) await this.ensure({ item: id }, 1, depth);
+    const crafts = Math.ceil(count / recipe.result.count);
+    for (const id of [parts.template, parts.base, parts.addition]) await this.ensure({ item: id }, crafts, depth);
     await this.atStation("smithing table", STATION_BLOCKS.smithing_table, ["smithing_table"], async (state) => {
       const slots: [string, RegExp, string][] = [
         [parts.template, /template/i, "SmithingTableTemplateContainer"],
         [parts.base, /input|base|equipment/i, "SmithingTableInputContainer"],
         [parts.addition, /material|addition/i, "SmithingTableMaterialContainer"],
       ];
-      for (const [id, pattern, fallback] of slots) await this.moveIn((candidate) => candidate === id, bareId(id), { container: stationKey(state, pattern, fallback), slot: 0 }, 1, { item: id });
-      await this.act(`upgrading to ${bareId(item)}`, { action: "smithing" });
-      this.actions.push(`made ${bareId(item)} at the smithing table`);
+      for (let done = 0; done < crafts; done++) {
+        for (const [id, pattern, fallback] of slots) await this.moveIn((candidate) => candidate === id, bareId(id), { container: stationKey(state, pattern, fallback), slot: 0 }, 1, { item: id });
+        await this.act(`upgrading to ${bareId(item)}`, { action: "smithing" });
+      }
+      this.actions.push(`made ${crafts > 1 ? `${crafts} ` : ""}${bareId(item)} at the smithing table`);
     });
   }
 
@@ -1155,9 +1218,11 @@ export class Run {
     if (!traders.length) throw nothingFound("no_station", "villager or wandering trader", search, TRADERS);
     const sells: string[] = [];
     const tried: string[] = [];
-    let fetched = false;
+    const fetchedFor = new Set<string>();
     let reached = 0;
-    for (let i = 0; i < Math.min(traders.length, 4); i++) {
+    let remaining = count;
+    let missingError: StepFail | undefined;
+    for (let i = 0; i < Math.min(traders.length, 4) && remaining > 0; i++) {
       const trader = traders[i] as (typeof traders)[number];
       const who = `the ${bareId(trader.typeId).replace(/_v2$/, "")} at ${xyz(trader.location)}`;
       const walk = await this.env.controller.walkTo({ entity: trader.id }, STATION_RADIUS, this.signal);
@@ -1182,19 +1247,27 @@ export class Run {
           continue;
         }
         const left = offer.uses !== null && offer.maxUses !== null ? offer.maxUses - offer.uses : Number.POSITIVE_INFINITY;
-        const times = Math.min(Math.ceil(count / offer.sell.count), left);
+        const times = Math.min(Math.ceil(remaining / offer.sell.count), left);
         const pay = [offer.buyA, offer.buyB].filter((slot): slot is NonNullable<Slot> => !!slot);
         const counts = await this.counts();
         const short = pay.find((slot) => (counts[slot.item] ?? 0) < slot.count * times);
         if (short) {
-          if (fetched) throw new StepFail("missing_ingredient", `${who} sells ${offer.sell.count} ${bareId(item)} for ${pay.map((slot) => `${slot.count} ${bareId(slot.item)}`).join(" + ")}; needs ${short.count * times - (counts[short.item] ?? 0)} more ${bareId(short.item)} (has ${counts[short.item] ?? 0})`);
+          if (fetchedFor.has(trader.id)) {
+            const msg = `${who} sells ${offer.sell.count} ${bareId(item)} for ${pay.map((slot) => `${slot.count} ${bareId(slot.item)}`).join(" + ")}; needs ${short.count * times - (counts[short.item] ?? 0)} more ${bareId(short.item)} (has ${counts[short.item] ?? 0})`;
+            missingError ??= new StepFail("missing_ingredient", msg);
+            tried.push(msg);
+            continue;
+          }
           await this.close();
-          fetched = true;
+          fetchedFor.add(trader.id);
           try {
             for (const slot of pay) await this.ensure({ item: slot.item }, slot.count * times, 1);
           } catch (err) {
             if (err instanceof StepFail && err.reason === "missing_ingredient") {
-              throw new StepFail("missing_ingredient", `${who} sells ${offer.sell.count} ${bareId(item)} for ${pay.map((slot) => `${slot.count} ${bareId(slot.item)}`).join(" + ")}; ${err.message}`);
+              const msg = `${who} sells ${offer.sell.count} ${bareId(item)} for ${pay.map((slot) => `${slot.count} ${bareId(slot.item)}`).join(" + ")}; ${err.message}`;
+              missingError ??= new StepFail("missing_ingredient", msg);
+              tried.push(msg);
+              continue;
             }
             throw err;
           }
@@ -1213,7 +1286,9 @@ export class Run {
           done += per;
           this.actions.push(`traded ${per} time${per === 1 ? "" : "s"}: ${pay.map((slot) => `${slot.count * per} ${bareId(slot.item)}`).join(" + ")} for ${offer.sell.count * per} ${bareId(item)}`);
         }
-        return;
+        remaining -= done * offer.sell.count;
+        if (remaining <= 0) return;
+        tried.push(`${who} ran out of uses after selling ${done * offer.sell.count} ${bareId(item)}`);
       } catch (err) {
         if (!(err instanceof StationRefused)) throw err;
         tried.push(`${who}: ${err.message}`);
@@ -1221,6 +1296,7 @@ export class Run {
         await this.close();
       }
     }
+    if (missingError) throw missingError;
     if (sells.length && tried.every((line) => / does not sell /.test(line))) {
       throw new StepFail("no_offer", `no trader within ${this.radius} blocks sells ${bareId(item)} (they sell ${[...new Set(sells)].join(", ")})`);
     }

@@ -215,9 +215,18 @@ export class HostFocus {
     })();
     try {
       await this.#deps.writeFile(file, kwinScript(pid, tag));
+      if (this.#stopped) return;
       const id = /-?\d+/.exec(await kwin("loadScript", file, plugin))?.[0];
       if (id === undefined || Number(id) < 0) throw new Error(`KWin did not load the focus script (loadScript answered ${id ?? "nothing"})`);
+      if (this.#stopped) {
+        await kwin("unloadScript", plugin).catch(() => undefined);
+        return;
+      }
       await kwin("start");
+      if (this.#stopped) {
+        await kwin("unloadScript", plugin).catch(() => undefined);
+        return;
+      }
     } finally {
       await this.#deps.removeFile(dir).catch(() => undefined);
     }

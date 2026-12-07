@@ -6,15 +6,24 @@ const WEAPON_DAMAGE: Record<string, number> = {
   wooden_sword: 4,
   golden_sword: 4,
   stone_sword: 5,
+  copper_sword: 5,
   iron_sword: 6,
   diamond_sword: 7,
   netherite_sword: 8,
   wooden_axe: 3,
   golden_axe: 3,
   stone_axe: 4,
+  copper_axe: 4,
   iron_axe: 5,
   diamond_axe: 6,
   netherite_axe: 7,
+  wooden_spear: 2,
+  golden_spear: 2,
+  stone_spear: 3,
+  copper_spear: 3,
+  iron_spear: 4,
+  diamond_spear: 5,
+  netherite_spear: 6,
   trident: 8,
   mace: 6,
 };
@@ -31,6 +40,7 @@ export const FOOD: Record<string, { nutrition: number; risky?: boolean; always?:
   golden_carrot: { nutrition: 6 },
   mushroom_stew: { nutrition: 6 },
   beetroot_soup: { nutrition: 6 },
+  honey_bottle: { nutrition: 6, always: true },
   bread: { nutrition: 5 },
   baked_potato: { nutrition: 5 },
   cooked_cod: { nutrition: 5 },
@@ -46,7 +56,10 @@ export const FOOD: Record<string, { nutrition: number; risky?: boolean; always?:
   cookie: { nutrition: 2 },
   melon_slice: { nutrition: 2 },
   sweet_berries: { nutrition: 2 },
+  glow_berries: { nutrition: 2 },
   potato: { nutrition: 1 },
+  dried_kelp: { nutrition: 1 },
+  beetroot: { nutrition: 1 },
   chicken: { nutrition: 2, risky: true },
   rotten_flesh: { nutrition: 4, risky: true },
   spider_eye: { nutrition: 2, risky: true },
@@ -55,6 +68,7 @@ export const FOOD: Record<string, { nutrition: number; risky?: boolean; always?:
 const ARMOR_POINTS: Record<string, readonly [number, number, number, number]> = {
   // helmet, chestplate, leggings, boots
   leather: [1, 3, 2, 1],
+  copper: [2, 4, 3, 1],
   golden: [2, 5, 3, 1],
   chainmail: [2, 5, 4, 1],
   iron: [2, 6, 5, 2],
@@ -117,9 +131,18 @@ export function bestFoodSlot(hotbar: readonly HotbarItem[], hunger = 0): { slot:
   return best ? { slot: best.slot, typeId: best.typeId, nutrition: best.nutrition } : undefined;
 }
 
-/** The hotbar slot (1-9) of a bow with arrows in the hotbar to shoot, or undefined. */
-export function bowSlot(hotbar: readonly HotbarItem[]): { slot: number; arrows: number } | undefined {
-  const arrows = hotbar.reduce((n, it) => n + (it && shortType(it.typeId) === "arrow" ? it.amount : 0), 0);
+/**
+ * The hotbar slot (1-9) of a bow with arrows to shoot, or undefined. Accepts a `Loadout` (using `loadout.arrows` across
+ * slots 0-35 when reported, else arrows in `hotbar`) or a hotbar array with an optional total arrow count.
+ */
+export function bowSlot(
+  source: readonly HotbarItem[] | { hotbar: readonly HotbarItem[]; arrows?: number },
+  totalArrows?: number,
+): { slot: number; arrows: number } | undefined {
+  const hotbar = "hotbar" in source ? source.hotbar : source;
+  const reported = "hotbar" in source ? source.arrows : totalArrows;
+  const hotbarArrows = hotbar.reduce((n, it) => n + (it && shortType(it.typeId) === "arrow" ? it.amount : 0), 0);
+  const arrows = reported ?? hotbarArrows;
   const i = hotbar.findIndex((it) => it !== null && shortType(it.typeId) === "bow");
   return i >= 0 && arrows > 0 ? { slot: i + 1, arrows } : undefined;
 }

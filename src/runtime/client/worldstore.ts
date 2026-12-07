@@ -125,13 +125,15 @@ export function listAllWorlds(install: ClientInstall, size = true): Promise<Worl
  * last first.
  */
 export async function worldsWithPacks(install: ClientInstall, uuids: readonly string[]): Promise<WorldInfo[]> {
-  const wanted = new Set(uuids);
+  const wanted = new Set(uuids.map((u) => u.toLowerCase()));
+  if (wanted.size === 0) return [];
   const out: WorldInfo[] = [];
   for (const world of await scanWorlds(install, false)) {
     if (world.sculkwire) continue;
     for (const kind of ["behavior", "resource"]) {
       const list = await readJsonOr<unknown>(join(world.dir, `world_${kind}_packs.json`));
-      const usesPack = (e: unknown) => typeof e === "object" && e !== null && "pack_id" in e && typeof e.pack_id === "string" && wanted.has(e.pack_id);
+      const usesPack = (e: unknown) =>
+        typeof e === "object" && e !== null && "pack_id" in e && typeof e.pack_id === "string" && wanted.has(e.pack_id.toLowerCase());
       if (Array.isArray(list) && list.some(usesPack)) {
         out.push(world);
         break;

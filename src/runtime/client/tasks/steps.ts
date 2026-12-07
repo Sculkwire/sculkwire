@@ -8,10 +8,11 @@ import { errorMessage } from "../../../core/errors.ts";
 import type { PlayerInventory } from "../../engine/inventory.ts";
 import { resolveName } from "./names.ts";
 import { blockCenter, distance, xyz } from "../geometry.ts";
+import { FOOD, weaponDamage } from "../skills/items.ts";
 import { armorSlotOf, bareId, namespaced } from "./ids.ts";
 import { nothingFound, Run, StepFail, STATION_RADIUS } from "./run.ts";
 import { findEntities } from "./search.ts";
-import { carriedStacks, countsOf, gainedBetween } from "./stock.ts";
+import { carriedStacks, countsOf, gainedBetween, refText, type CarriedStack } from "./stock.ts";
 import type { InventoryCounts, TaskEnv, TaskProbe, TaskStep, TaskStepResult } from "./types.ts";
 
 /** Standing within this many blocks (horizontally) of a block's center or an entity counts as next to it. */
@@ -192,6 +193,22 @@ function probeOf(inventory: PlayerInventory, item: string): TaskProbe {
   return { item, held: inventory.hotbar[inventory.selectedSlot - 1]?.item ?? null, armor, offhand: inventory.offhand?.item ?? null };
 }
 
+function isProtectedHotbarItem(itemId: string): boolean {
+  const id = bareId(itemId);
+  return weaponDamage(itemId) > 1 || id === "bow" || id === "crossbow" || id === "shield" || id in FOOD;
+}
+
+function pickDisposableHotbarSlot(
+  hotbarStacks: readonly CarriedStack[],
+  wantedItem: string,
+): (CarriedStack & { slot: NonNullable<CarriedStack["slot"]>; hotbar: number }) | undefined {
+  const candidates = hotbarStacks.filter(
+    (stack): stack is CarriedStack & { slot: NonNullable<CarriedStack["slot"]>; hotbar: number } =>
+      !!stack.slot && stack.hotbar !== undefined && stack.slot.item !== wantedItem,
+  );
+  return [...candidates].reverse().find((stack) => !isProtectedHotbarItem(stack.slot.item)) ?? candidates.at(-1);
+}
+
 async function equip(run: Run, step: Extract<TaskStep, { kind: "equip" }>): Promise<Outcome> {
   const { id: item } = await resolveItem(run, step.item, "the item to hold or wear");
   const where = wornAt(item);
@@ -208,10 +225,51 @@ async function equip(run: Run, step: Extract<TaskStep, { kind: "equip" }>): Prom
       const state = await run.openInventory();
       if (!state) throw new StepFail("refused", `${bareId(item)} is in the main inventory and the inventory screen did not open to move it to the hotbar`);
       try {
-        const target = carriedStacks(state, inventory).find((stack) => stack.hotbar !== undefined && !stack.slot);
-        if (!target?.hotbar) throw new StepFail("refused", `no empty hotbar slot to move ${bareId(item)} into`);
-        if ((await run.moveIn((id) => id === item, bareId(item), target.ref, 1)) < 1) throw new StepFail("refused", `${bareId(item)} could not be moved to the hotbar`);
-        slot = target.hotbar;
+        const stacks = carriedStacks(state, inventory);
+        const hotbarStacks = stacks.filter((stack) => stack.hotbar !== undefined);
+        const mainStacks = stacks.filter((stack) => stack.hotbar === undefined);
+        let target = hotbarStacks.find((stack) => !stack.slot);
+        if (!target?.hotbar) {
+          const victim = pickDisposableHotbarSlot(hotbarStacks, item);
+          if (!victim) throw new StepFail("refused", `no empty hotbar slot to move ${bareId(item)} into`);
+          const emptyMains = mainStacks.filter((stack) => !stack.slot);
+          let cleared = false;
+          for (const emptyMain of emptyMains) {
+            const movedOut = await run.env.engine.screenMove({ from: victim.ref, to: emptyMain.ref, count: victim.slot.count });
+            run.check();
+            if (movedOut.ok && movedOut.value.moved >= victim.slot.count) {
+              run.actions.push(`moved ${movedOut.value.moved} ${bareId(victim.slot.item)} from ${refText(victim.ref)} to ${refText(emptyMain.ref)}`);
+              cleared = true;
+              break;
+            }
+            if (!movedOut.ok && movedOut.reason !== "invalid_params") {
+              await run.call(`moving ${bareId(victim.slot.item)} out of hotbar slot ${victim.hotbar}`, Promise.resolve(movedOut));
+            }
+          }
+          if (cleared) {
+            target = victim;
+          } else if (emptyMains.length === 0) {
+            // Hotbar and main inventory are both full: attempt a direct swap if the engine supports it.
+            const source = mainStacks.find((stack) => stack.slot?.item === item);
+            if (source?.slot) {
+              const swapped = await run.env.engine.screenMove({ from: source.ref, to: victim.ref, count: source.slot.count });
+              run.check();
+              if (swapped.ok && swapped.value.moved >= 1) {
+                run.actions.push(`swapped ${bareId(item)} from ${refText(source.ref)} with ${bareId(victim.slot.item)} in ${refText(victim.ref)}`);
+                slot = victim.hotbar;
+              } else if (!swapped.ok && swapped.reason !== "invalid_params") {
+                await run.call(`swapping ${bareId(item)} into hotbar slot ${victim.hotbar}`, Promise.resolve(swapped));
+              }
+            }
+            if (slot === 0) throw new StepFail("refused", `hotbar and inventory are full; could not move ${bareId(item)} to the hotbar`);
+          } else {
+            throw new StepFail("refused", `could not vacate hotbar slot ${victim.hotbar} (${bareId(victim.slot.item)}) to move ${bareId(item)} into`);
+          }
+        }
+        if (slot === 0 && target?.hotbar) {
+          if ((await run.moveIn((id) => id === item, bareId(item), target.ref, 1)) < 1) throw new StepFail("refused", `${bareId(item)} could not be moved to the hotbar`);
+          slot = target.hotbar;
+        }
       } finally {
         await run.close();
       }

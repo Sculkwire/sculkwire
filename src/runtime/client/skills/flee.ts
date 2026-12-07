@@ -67,8 +67,8 @@ export async function flee(pc: PlayerController, args: FleeArgs, signal?: AbortS
         // Free again: drift back toward the straight escape line.
         detour *= 0.9;
         turns = 0;
-      } else if (now - moved.at > 350 && s.onGround) {
-        await h.jump(120);
+      } else if (now - moved.at > 350) {
+        await h.jump(s.onGround ? 120 : 250);
         if (now - moved.at > 900) {
           detour = detour <= 0 ? Math.min(120, -detour + 50) : -detour;
           moved = { at: now, x: s.location.x, z: s.location.z };

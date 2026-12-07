@@ -139,7 +139,7 @@ describe("worldsWithPacks", () => {
     await packs(test, "behavior", ["project-bp"]);
     const before = await hashes(join(target.userComMojang, "minecraftWorlds"));
     expect((await worldsWithPacks(target, ["project-bp", "project-rp"])).map((w) => w.name)).toEqual(["Redstone Lab", "My Base"]);
-    expect((await worldsWithPacks(target, ["project-bp"])).map((w) => w.name)).toEqual(["My Base"]);
+    expect((await worldsWithPacks(target, ["PROJECT-BP"])).map((w) => w.name)).toEqual(["My Base"]);
     expect(await worldsWithPacks(target, ["nothing"])).toEqual([]);
     expect(await worldsWithPacks(target, [])).toEqual([]);
     expect(await hashes(join(target.userComMojang, "minecraftWorlds"))).toEqual(before);

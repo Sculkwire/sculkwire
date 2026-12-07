@@ -182,7 +182,6 @@ export function schemas() {
     typed: z.number().optional(),
     click: z.object({ x: z.number(), y: z.number(), button: z.enum(UI_BUTTONS) }).optional(),
     scroll: z.object({ x: z.number(), y: z.number(), delta: z.number() }).optional(),
-    done: z.boolean().optional(),
     route: z.enum(["window", "gameinput"]).optional(),
     via: z.enum(["child", "class"]).optional(),
     pending: z.boolean().optional(),

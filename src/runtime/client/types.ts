@@ -110,9 +110,11 @@ export interface HurtLog {
   hurts: { tick: number; damage: number; cause?: string; damager?: string; damagerId?: string }[];
 }
 
-/** Hotbar slots 1-9 (null when empty), the food level and worn armor (the helper's `loadout` query). */
+/** Hotbar slots 1-9 (null when empty), total arrows across the inventory (when reported), the food level and worn armor (the helper's `loadout` query). */
 export interface Loadout {
   hotbar: ({ typeId: string; amount: number } | null)[];
+  /** Total arrows across slots 0-35 (hotbar and main inventory), when the helper reports it. */
+  arrows?: number;
   hunger?: number;
   saturation?: number;
   armor?: { slot: string; typeId: string }[];
@@ -121,12 +123,13 @@ export interface Loadout {
 export type PlayerAction =
   | { action: "move_to"; x: number; z: number; y?: number; radius?: number; sprint?: boolean; timeoutMs?: number; look?: string }
   | { action: "goto"; x?: number; y?: number; z?: number; entity?: string; radius?: number; sprint?: boolean; timeoutMs?: number; look?: string }
-  | { action: "look_at"; x?: number; y?: number; z?: number; entity?: string; yaw?: number; pitch?: number }
+  | { action: "look_at"; x?: number; y?: number; z?: number; entity?: string; yaw?: number; pitch?: number; toleranceDeg?: number; timeoutMs?: number }
   | { action: "attack"; entity?: string; type?: string; hits?: number; timeoutMs?: number }
   | { action: "use_item"; holdMs?: number }
   | { action: "shoot"; entity?: string; type?: string; projectile?: ProjectileKind; holdMs?: number; shots?: number; timeoutMs?: number }
   | { action: "mine"; holdMs?: number }
   | { action: "select_slot"; slot: number }
+  | { action: "drop_item"; slot?: number; all?: boolean }
   | { action: "jump" }
   | { action: "sneak"; on: boolean }
   | { action: "hold"; keys: string[]; ms: number }

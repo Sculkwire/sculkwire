@@ -59,7 +59,9 @@ export class AgentClient {
   readonly port: number;
   readonly timeoutMs: number;
   #socket: Socket | undefined;
-  #buffer = "";
+  #connecting: Promise<this> | undefined;
+  #connectingSocket: Socket | undefined;
+  #buffer: Buffer = Buffer.alloc(0);
   #pending = new Map<number, Pending>();
   #nextId = 1;
   #closed = false;
@@ -78,30 +80,57 @@ export class AgentClient {
     return this.#socket !== undefined && !this.#closed;
   }
 
-  /** Opens the TCP connection; rejects on error or timeout. */
+  /** Opens the TCP connection; rejects on error or timeout. Concurrent callers share one connection attempt. */
   async connect(timeoutMs = 3000): Promise<this> {
     if (this.connected) return this;
+    if (this.#connecting) return this.#connecting;
+    this.#buffer = Buffer.alloc(0);
     const { promise, resolve: done, reject } = Promise.withResolvers<this>();
     const socket = createConnection({ host: this.host, port: this.port });
-    const timer = setTimeout(() => {
+    let settled = false;
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       socket.destroy();
-      reject(new AgentClientError("timeout", `agent did not accept a connection on ${this.host}:${this.port} within ${timeoutMs} ms`));
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      fail(new AgentClientError("timeout", `agent did not accept a connection on ${this.host}:${this.port} within ${timeoutMs} ms`));
     }, timeoutMs);
     socket.setNoDelay(true);
+    this.#connectingSocket = socket;
     socket.once("connect", () => {
+      if (settled) {
+        socket.destroy();
+        return;
+      }
+      settled = true;
       clearTimeout(timer);
+      this.#connectingSocket = undefined;
       this.#socket = socket;
+      this.#buffer = Buffer.alloc(0);
       this.#closed = false;
-      socket.on("data", (chunk: Buffer) => this.#onData(chunk));
-      socket.on("error", (err) => this.#onClose(err.message));
-      socket.on("close", () => this.#onClose("agent closed the connection"));
+      socket.on("data", (chunk: Buffer) => {
+        if (this.#socket !== socket) return;
+        this.#onData(socket, chunk);
+      });
+      socket.on("error", (err) => this.#onClose(socket, err.message));
+      socket.on("close", () => this.#onClose(socket, "agent closed the connection"));
       done(this);
     });
     socket.once("error", (err) => {
-      clearTimeout(timer);
-      reject(new AgentClientError("closed", `cannot connect to agent on ${this.host}:${this.port}: ${err.message}`));
+      fail(new AgentClientError("closed", `cannot connect to agent on ${this.host}:${this.port}: ${err.message}`));
     });
-    return promise;
+    socket.once("close", () => {
+      fail(new AgentClientError("closed", `agent closed the connection on ${this.host}:${this.port}`));
+    });
+    const job = promise.finally(() => {
+      if (this.#connectingSocket === socket) this.#connectingSocket = undefined;
+      if (this.#connecting === job) this.#connecting = undefined;
+    });
+    this.#connecting = job;
+    return job;
   }
 
   /** Sends one request and resolves with its result. Ids are assigned in order and matched on the way back. */
@@ -156,19 +185,29 @@ export class AgentClient {
 
   close(): void {
     this.#closed = true;
-    this.#socket?.destroy();
+    const socket = this.#socket;
     this.#socket = undefined;
+    this.#buffer = Buffer.alloc(0);
+    socket?.destroy();
+    const connecting = this.#connectingSocket;
+    this.#connectingSocket = undefined;
+    connecting?.destroy();
     this.#rejectPending(new AgentClientError("closed", "agent client closed"));
   }
 
-  #onData(chunk: Buffer): void {
-    this.#buffer += chunk.toString("utf8");
+  #onData(socket: Socket, chunk: Buffer): void {
+    this.#buffer = this.#buffer.length === 0 ? chunk : Buffer.concat([this.#buffer, chunk]);
+    let start = 0;
     for (;;) {
-      const nl = this.#buffer.indexOf("\n");
-      if (nl < 0) return;
-      const line = this.#buffer.slice(0, nl).trim();
-      this.#buffer = this.#buffer.slice(nl + 1);
+      const nl = this.#buffer.indexOf(0x0a, start);
+      if (nl < 0) break;
+      const line = this.#buffer.toString("utf8", start, nl).trim();
+      start = nl + 1;
       if (line) this.#onLine(line);
+      if (this.#socket !== socket) return;
+    }
+    if (start > 0) {
+      this.#buffer = start < this.#buffer.length ? Buffer.from(this.#buffer.subarray(start)) : Buffer.alloc(0);
     }
   }
 
@@ -212,10 +251,11 @@ export class AgentClient {
     }
   }
 
-  #onClose(reason: string): void {
-    if (this.#closed && this.#socket === undefined) return;
+  #onClose(socket: Socket, reason: string): void {
+    if (this.#socket !== socket) return;
     this.#closed = true;
     this.#socket = undefined;
+    this.#buffer = Buffer.alloc(0);
     this.#rejectPending(new AgentClientError("closed", reason));
   }
 

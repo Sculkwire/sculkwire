@@ -56,6 +56,24 @@ describe("game_log's source", () => {
     const file = fileLog("12:00:00[Scripting][error]-x\n");
     expect(await new EngineLogReader(session).read(file, [])).toEqual({ diagnostics: [], text: file.text, source: "file" });
   });
+
+  it("resets its cursor on reset() and re-reads from 0 when the agent ring restarts at a lower sequence", async () => {
+    const { session, cursors } = ringSession([
+      page([error(5, "old")], 5),
+      // New game session: ring restarted at sequence 2; first read with since=5 sees next=2 < 5, re-reads from 0.
+      page([], 2),
+      page([error(1, "after restart"), error(2, "second")], 2),
+      page([error(1, "after reset")], 1),
+    ]);
+    const reader = new EngineLogReader(session);
+    expect((await reader.read(fileLog("", false), [])).diagnostics.map((d) => d.message)).toEqual([expect.stringContaining("old")]);
+    const recovered = await reader.read(fileLog("", false), []);
+    expect(recovered.diagnostics.map((d) => d.message)).toEqual([expect.stringContaining("after restart"), expect.stringContaining("second")]);
+    reader.reset();
+    const fresh = await reader.read(fileLog("", false), []);
+    expect(fresh.diagnostics.map((d) => d.message)).toEqual([expect.stringContaining("after reset")]);
+    expect(cursors).toEqual([0, 5, 0, 0]);
+  });
 });
 
 describe("the agent's content-log entries", () => {
@@ -84,16 +102,28 @@ describe("game_query through the agent", () => {
     });
   });
 
-  it("reads the block under the player's feet when no point is given", async () => {
+  it("reads the block under the player's feet when no point is given, forwarding dimension, and skips playerState when x/y/z are given", async () => {
     const session = new EngineSession({ port: 9, timeoutMs: 100 });
-    session.playerState = async () => ({ ok: true, value: { position: [1.5, 64, -0.5], rotation: [0, 0], dimension: 0 } });
+    let stateCalls = 0;
+    session.playerState = async () => {
+      stateCalls++;
+      return { ok: true, value: { position: [1.5, 64, -0.5], rotation: [0, 0], dimension: 0 } };
+    };
     const sent: unknown[] = [];
     session.call = async <T>(method: string, params?: unknown): Promise<EngineResult<T>> => {
       sent.push({ method, params });
       return { ok: true, value: null as T };
     };
+    expect(await engineQuery("block", { x: 10.9, y: 5, z: -2.1, dimension: "nether" }, session)).toEqual({ ok: true, value: null });
+    expect(stateCalls).toBe(0);
     expect(await engineQuery("block", {}, session)).toEqual({ ok: true, value: null });
-    expect(sent).toEqual([{ method: "world.block", params: { x: 1, y: 64, z: -1 } }]);
+    expect(await engineQuery("block", { dimension: "the_end" }, session)).toEqual({ ok: true, value: null });
+    expect(stateCalls).toBe(2);
+    expect(sent).toEqual([
+      { method: "world.block", params: { x: 10, y: 5, z: -3, dimension: "nether" } },
+      { method: "world.block", params: { x: 1, y: 64, z: -1 } },
+      { method: "world.block", params: { x: 1, y: 64, z: -1, dimension: "the_end" } },
+    ]);
   });
 
   it("leaves the kinds only the helper pack answers to it", async () => {

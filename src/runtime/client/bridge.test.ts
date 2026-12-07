@@ -3,8 +3,9 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { encodeFrame, FrameDecoder } from "../debugger/framing.ts";
+import { engine } from "../engine/engine.ts";
 import { ClientBridge, connectView } from "./bridge.ts";
 import type { ClientInstall } from "../../gamefiles/install.ts";
 import type { LaunchState } from "./launcher.ts";
@@ -165,6 +166,8 @@ describe("game_reload over the script debugger", () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
+    Reflect.deleteProperty(engine, "attached");
     bridge.closeDebugger();
     game.close();
     delete process.env.SCULKWIRE_DATA;
@@ -248,5 +251,130 @@ describe("game_reload over the script debugger", () => {
     expect(r.command).toMatchObject({ via: "debugger", ok: true, output: ["Function and script files have been reloaded."] });
     expect(r.diagnostics).toEqual([]);
     expect(game.commands.filter((c) => c.startsWith("script debugger connect"))).toEqual([]);
+  });
+
+  it("dead() fast-paths to false on a fresh streamed state with health > 0 without querying the helper", async () => {
+    const before = game.commands.length;
+    const sock = game.sockets[0]!;
+    game.print(
+      sock,
+      `[sculkwire:state] ${JSON.stringify({
+        tick: 10,
+        name: "Steve",
+        location: { x: 0, y: 64, z: 0 },
+        velocity: { x: 0, y: 0, z: 0 },
+        rotation: { x: 0, y: 0 },
+        dimension: "minecraft:overworld",
+        onGround: true,
+        sneaking: false,
+        sprinting: false,
+        gameMode: "Creative",
+        selectedSlot: 1,
+        health: 20,
+      })}`,
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(await bridge.dead()).toBe(false);
+    expect(game.commands.length).toBe(before);
+  });
+
+  it("routes bridge.command through engine.command when attached without /connect, and falls back to the debugger when unprimed or over limit", async () => {
+    Object.defineProperty(engine, "attached", { get: () => true, configurable: true });
+    const spy = vi.spyOn(engine, "command");
+
+    // Fast path: engine.command succeeds without touching the debugger.
+    spy.mockResolvedValueOnce({ ok: true, value: { success: true, message: "Set the time to 6000" } });
+    const before = game.commands.length;
+    const t0 = Date.now();
+    const fastOk = await bridge.command("/time set noon");
+    expect(Date.now() - t0).toBeLessThan(200);
+    expect(fastOk).toEqual({ command: "time set noon", via: "engine", ok: true, output: ["Set the time to 6000"] });
+    expect(game.commands.length).toBe(before);
+
+    // Explicit game command failure stays on engine without falling back to the debugger.
+    spy.mockResolvedValueOnce({ ok: true, value: { success: false, message: "No targets matched selector" } });
+    expect(await bridge.command("tp @e[type=nobody] 0 0 0")).toEqual({
+      command: "tp @e[type=nobody] 0 0 0",
+      via: "engine",
+      ok: false,
+      output: ["No targets matched selector"],
+    });
+    expect(game.commands.length).toBe(before);
+
+    // Unprimed origin / anchor_missing falls back seamlessly to the script debugger.
+    spy.mockResolvedValueOnce({ ok: false, code: -32001, reason: "anchor_missing", anchor: "command.origin", message: "no player command seen yet" });
+    game.onCommand = (cmd, sock) => {
+      if (cmd !== "say fallback") return false;
+      game.print(sock, "[Server] fallback");
+      return true;
+    };
+    const fellBack = await bridge.command("say fallback");
+    expect(fellBack).toMatchObject({ command: "say fallback", via: "debugger", ok: true, output: ["[Server] fallback"] });
+
+    // Commands over 1000 chars or explicit via: "debugger" bypass engine.command.
+    spy.mockClear();
+    const longCmd = `say ${"a".repeat(1005)}`;
+    game.onCommand = (cmd, sock) => {
+      if (cmd !== longCmd) return false;
+      game.print(sock, "[Server] long");
+      return true;
+    };
+    expect(await bridge.command(longCmd)).toMatchObject({ via: "debugger", ok: true, output: ["[Server] long"] });
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("pipelines debugger command batches with a single trailing quiet wait and slices output between echo markers", async () => {
+    game.onCommand = (cmd, sock) => {
+      if (cmd === "time set noon") {
+        game.print(sock, "Set the time to 6000");
+        // Interleaved helper traffic must be ignored.
+        game.print(sock, "[Scripting] Executing command [scriptevent sculkwire:query {}]");
+        game.print(sock, "[sculkwire:reply] {}");
+        return true;
+      }
+      if (cmd === "badcmd") {
+        game.print(sock, "Unknown command: badcmd");
+        return true;
+      }
+      if (cmd === "weather clear") {
+        game.print(sock, "Changing to clear weather");
+        return true;
+      }
+      return false;
+    };
+    const t0 = Date.now();
+    const batch = await bridge.commands(["time set noon", "badcmd", "weather clear"], "debugger", { quietMs: 120, extendMs: 80, maxQuietMs: 1000 });
+    // One trailing quiet wait (~120 ms) rather than three separate waits.
+    expect(Date.now() - t0).toBeLessThan(450);
+    expect(batch.structured).toEqual({
+      ok: false,
+      succeeded: 2,
+      failed: 1,
+      results: [
+        { command: "time set noon", via: "debugger", ok: true, output: ["Set the time to 6000"] },
+        { command: "badcmd", via: "debugger", ok: false, output: ["Unknown command: badcmd"] },
+        { command: "weather clear", via: "debugger", ok: true, output: ["Changing to clear weather"] },
+      ],
+    });
+  });
+
+  it("falls back to sequential execution when pipelined debugger markers do not align cleanly", async () => {
+    let seenFirst = false;
+    game.onCommand = (cmd, sock) => {
+      if (cmd === "say one" && !seenFirst) {
+        seenFirst = true;
+        // Inject an unexpected non-helper command echo so pipelined markers misalign.
+        game.print(sock, "[Scripting] Executing command [unexpected_other]");
+        return true;
+      }
+      game.print(sock, `ran ${cmd}`);
+      return true;
+    };
+    const batch = await bridge.commands(["say one", "say two"], "debugger", { echoTimeoutMs: 300, quietMs: 100, extendMs: 50, maxQuietMs: 500 });
+    expect(batch.structured.ok).toBe(true);
+    expect(batch.structured.results).toEqual([
+      { command: "say one", via: "debugger", ok: true, output: ["ran say one"] },
+      { command: "say two", via: "debugger", ok: true, output: ["ran say two"] },
+    ]);
   });
 });

@@ -77,13 +77,16 @@ describe("GameMute", () => {
     expect(pactl.callsOf("unload-module")).toEqual([]);
   });
 
-  it("reads the text form when pactl has no -f json", async () => {
+  it("reads the text form when pactl has no -f json, and remembers that across sweeps", async () => {
     const pactl = withStreams();
     pactl.noJson = true;
     const mute = new GameMute(pactl.run, async () => [GAME]);
     await mute.sweep();
     expect(pactl.sinkOf(7)).toBe(MUTE_SINK);
     expect(pactl.sinkOf(8)).toBe("speakers");
+    await mute.sweep();
+    await mute.sweep();
+    expect(pactl.calls.filter((c) => c[0] === "-f")).toHaveLength(1);
     await mute.stop({ restore: false });
   });
 

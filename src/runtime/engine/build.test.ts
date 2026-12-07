@@ -133,6 +133,28 @@ describe("release archive", () => {
     expect(again).toMatchObject({ cached: true, source: "prebuilt" });
   });
 
+  it("deduplicates concurrent prebuilt downloads for the same cache directory", async () => {
+    const root = await tempRoot();
+    const zip = releaseZip();
+    const gate = Promise.withResolvers<void>();
+    let downloads = 0;
+    const fetchBytes = async (url: string): Promise<Uint8Array> => {
+      if (!url.endsWith(".sha256")) {
+        downloads++;
+        await gate.promise;
+        return zip;
+      }
+      return new TextEncoder().encode(`${sha256Hex(zip)}  asset\n`);
+    };
+    const cacheRoot = join(root, "cache");
+    const a = fetchPrebuiltAgent({ cacheRoot, fetchBytes });
+    const b = fetchPrebuiltAgent({ cacheRoot, fetchBytes });
+    gate.resolve();
+    const [first, second] = await Promise.all([a, b]);
+    expect(downloads).toBe(1);
+    expect(first).toEqual(second);
+  });
+
   it("refuses a corrupt archive and leaves nothing behind", async () => {
     const root = await tempRoot();
     const cacheRoot = join(root, "cache");

@@ -41,6 +41,9 @@ describe("tactic scores", () => {
 
   it("walks to a reach goal, uses the item on goal targets not hit yet, and idles otherwise", () => {
     expect(chooseTactic(scoreTactics(mapOf([]), parseGoal("go to 10 64 -20"))).kind).toBe("goto");
+    // Horizontally at the goal, but vertically more than 1.5 blocks away: still offers goto.
+    expect(chooseTactic(scoreTactics(mapOf([]), parseGoal("go to 0 10 0"))).kind).toBe("goto");
+    expect(chooseTactic(scoreTactics(mapOf([]), parseGoal("go to 0 1 0"))).kind).toBe("idle");
     const cows = mapOf([mob("a", "cow", 0, 4), mob("b", "cow", 0, 8)]);
     const goal = parseGoal("hit every cow near you once with the held item");
     const first = chooseTactic(scoreTactics(cows, goal));

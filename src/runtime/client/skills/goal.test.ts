@@ -24,6 +24,8 @@ describe("goals", () => {
     expect(checkGoal(killHostiles, { map: zombieLeft, kills, usedOn: none })).toMatchObject({ done: false, progress: "2 hostile killed, 1 left within 24 blocks" });
     expect(checkGoal(killHostiles, { map: mapOf([mob("c", "cow", 0, 3)]), kills, usedOn: none }).done).toBe(true);
     expect(checkGoal(parseGoal("go to 1 1"), { map: zombieLeft, kills, usedOn: none }).done).toBe(true);
+    expect(checkGoal(parseGoal("go to 1 10 1"), { map: zombieLeft, kills, usedOn: none }).done).toBe(false);
+    expect(checkGoal(parseGoal("go to 1 1 1"), { map: zombieLeft, kills, usedOn: none }).done).toBe(true);
     const cows = mapOf([mob("a", "cow", 0, 3), mob("b", "cow", 0, 6)]);
     const hitCows = parseGoal("hit each cow once");
     expect(checkGoal(hitCows, { map: cows, kills, usedOn: new Map([["a", "minecraft:cow"]]) }).done).toBe(false);

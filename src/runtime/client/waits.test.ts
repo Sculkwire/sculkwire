@@ -52,6 +52,49 @@ describe("wait_until log", () => {
   it("refuses a pattern that is not a regular expression", async () => {
     await expect(waitUntil(fakeDeps([]), { kind: "log", pattern: "(" })).rejects.toThrow(/not a valid regular expression/);
   });
+
+  it("stops polling immediately when aborted via signal", async () => {
+    const abort = new AbortController();
+    let polls = 0;
+    const deps: WaitDeps = {
+      status: () => ({ running: true, ready: true, manualSteps: [] }),
+      query: async () => new Promise(() => {}),
+      logMark: async () => ({ log: { file: "Debug_Log.txt", offset: 0 }, printSeq: 0 }),
+      logs: async (cursor) => {
+        polls++;
+        if (polls === 2) abort.abort();
+        return { diagnostics: [], text: "", cursor };
+      },
+      now: () => polls * 250,
+      sleep: async (_ms, signal) => {
+        signal?.throwIfAborted();
+      },
+    };
+    await expect(waitUntil(deps, { kind: "log", pattern: "never" }, 10_000, abort.signal)).rejects.toThrow();
+    expect(polls).toBe(2);
+  });
+
+  it("falls back to engineLog when the content-log file is silent, ignoring entries before mark()", async () => {
+    let marked = false;
+    let reads = 0;
+    const deps: WaitDeps = {
+      ...fakeDeps([]),
+      logMark: async () => ({ printSeq: 0 }),
+      logs: async (cursor) => ({ diagnostics: [], text: "", cursor }),
+      engineLog: () => ({
+        mark: async () => {
+          marked = true;
+        },
+        read: async () => {
+          reads++;
+          return reads === 1 ? { diagnostics: [], text: "" } : { diagnostics: [scriptError], text: "TypeError: foo" };
+        },
+      }),
+    };
+    const r = await waitUntil(deps, { kind: "log", pattern: "TypeError" }, 5_000);
+    expect(marked).toBe(true);
+    expect(r).toMatchObject({ met: true, timedOut: false, observed: { diagnostic: scriptError } });
+  });
 });
 
 describe("helper refusals", () => {

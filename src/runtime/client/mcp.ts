@@ -1,5 +1,5 @@
 import { mkdir, readFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
@@ -25,13 +25,14 @@ import { liveTaskEnv } from "./tasks/live.ts";
 import { pauseOnTakeover, playJobs, runActions, stepText, type PlayJobInfo } from "./jobs.ts";
 import { DIFFICULTIES, type Difficulty } from "../../gamefiles/worlds.ts";
 import { findInstall } from "../../gamefiles/install.ts";
-import { deleteWorld, listAllWorlds, STALE_WORLD_DAYS, worldLine } from "./worldstore.ts";
+import { deleteWorld, findWorld, listAllWorlds, STALE_WORLD_DAYS, worldLine } from "./worldstore.ts";
+import { listWorldBackups, restoreWorldBackup } from "./world.ts";
 import { readDevWorld, useDevWorld } from "./devworld.ts";
 import { FOREGROUND_MESSAGE } from "./windows.ts";
 import { deleteScene, listScenes, resetScene, saveScene, SCENE_DEFAULT_RADIUS, SCENE_MAX_RADIUS, SCENE_NAME } from "./scenes.ts";
 import type { InputRoute } from "./input.ts";
-import { COMPARE_OPS, readEvents, WAIT_DEFAULT_MS, WAIT_MAX_MS, waitUntil } from "./waits.ts";
-import { QUERY_RADIUS_MAX, QUERY_TEXT_MAX, queryAnswer, runCommandBatch } from "./answers.ts";
+import { COMPARE_OPS, readEvents, WAIT_DEFAULT_MS, WAIT_MAX_MS, waitUntil, type WaitDeps } from "./waits.ts";
+import { pruneDir, QUERY_RADIUS_MAX, QUERY_TEXT_MAX, queryAnswer } from "./answers.ts";
 
 const statusSchema = {
   running: z.boolean(),
@@ -88,7 +89,7 @@ const statusSchema = {
 };
 const commandSchema = {
   command: z.string(),
-  via: z.enum(["connect", "debugger"]),
+  via: z.enum(["connect", "debugger", "engine"]),
   ok: z.boolean(),
   output: z.array(z.string()),
   statusCode: z.number().optional(),
@@ -112,8 +113,8 @@ const commandBatchSchema = {
 /** True when `A` and `B` accept the same values. */
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 // The output schemas restate the bridge's result types field for field: these fail to compile when the two drift.
-// `deployDiagnostics` is left out: the shared `diagnosticSchema` has no `related` field, which `Diagnostic` has.
 true satisfies Same<Omit<z.infer<z.ZodObject<typeof statusSchema>>, "deployDiagnostics">, Omit<BridgeStatus, "deployDiagnostics">>;
+true satisfies BridgeStatus extends z.infer<z.ZodObject<typeof statusSchema>> ? true : false;
 true satisfies Same<z.infer<z.ZodObject<typeof commandSchema>>, CommandOutput>;
 
 /**
@@ -278,6 +279,21 @@ function jobText(j: PlayJobInfo): string {
 let shutdownHooked = false;
 /** `game_log`'s choice between the log files and the agent's content-log ring, kept across calls (one MCP process). */
 const engineLog = new EngineLogReader();
+/** Monotonic suffix so concurrent or same-millisecond default screenshot paths never collide. */
+let shotSeq = 0;
+const waitDeps: WaitDeps = {
+  status: () => bridge.status(),
+  query: (kind, params, timeoutMs) => bridge.query(kind, params, timeoutMs),
+  logMark: () => bridge.logMark(),
+  logs: (cursor, advance) => bridge.logs(cursor, advance),
+  engineLog: () => {
+    const reader = new EngineLogReader();
+    return {
+      mark: () => reader.mark(),
+      read: (file) => reader.read(file, bridge.indexedPacks),
+    };
+  },
+};
 
 export function register(server: McpServer): void {
   if (!shutdownHooked) {
@@ -390,8 +406,11 @@ export function register(server: McpServer): void {
     async (a) => {
       try {
         await playJobs.stopAll("game_launch restarts the game");
-        // The agent's build (a cached file, or a cargo build or download the first time) runs while the game starts.
-        const prepared = a.attach ? engine.prepare().then(() => undefined, (e: unknown) => errorMessage(e)) : undefined;
+        engineLog.reset();
+        // The agent's build (a cached file, or a cargo build or download the first time) runs while the game starts,
+        // both for explicit `attach` and for the default input lock (which attaches through the input provider).
+        const wantPrepare = a.attach === true || (inputProvider() !== undefined && a.inputLock !== "off");
+        const prepared = wantPrepare ? engine.prepare().then(() => undefined, (e: unknown) => errorMessage(e)) : undefined;
         const s = await bridge.start({
           ...(a.project ? { project: a.project } : {}),
           ...(a.deploy !== undefined ? { deploy: a.deploy } : {}),
@@ -408,8 +427,8 @@ export function register(server: McpServer): void {
           inputLock: a.inputLock ?? "auto",
           ...(a.connect ? { connect: true } : {}),
         });
-        if (!prepared) return ok(statusText(s), s);
-        const agent = await attachAfterLaunch(s.running, prepared);
+        if (!a.attach) return ok(statusText(s), s);
+        const agent = await attachAfterLaunch(s.running, prepared ?? Promise.resolve(undefined));
         return ok(`${statusText(s)}\n${agentText(agent)}`, { ...s, agent });
       } catch (err) {
         return fail(err);
@@ -441,24 +460,26 @@ export function register(server: McpServer): void {
   server.registerTool(
     "game_worlds",
     {
-      title: "List, choose or delete worlds",
+      title: "List, choose, back up or delete worlds",
       description:
         "List every world of the active game user (the user's own, and `sculkwire-` worlds earlier versions or sculk bench " +
-        "made; `default` marks the saved dev world), choose the user's default dev world (action use), or delete one " +
-        "sculkwire- world. Needs no running game and never starts one. use saves one of the user's worlds as the world " +
-        "game_launch enters by default (per game user; world null or clear: true forgets it): ONLY the world the user " +
-        "names, so list the worlds, ask the user which one, and never pick one yourself. sculkwire changes only the world " +
-        "the user chose or opened (its pack lists and cheats flags, and experiments and difficulty on request, after a " +
-        "backup) and never deletes one of the user's worlds. sculkwire- worlds not played for " +
-        `${STALE_WORLD_DAYS} days are removed by the next game_launch unless kept (kept or copied ones can hold the user's work).`,
+        "made; `default` marks the saved dev world), choose the user's default dev world (action use), delete one " +
+        "sculkwire- world, list saved world backups (action backups), or restore a world's level.dat and pack lists from " +
+        "a backup (action restore_backup, refused while the game runs). Needs no running game and never starts one. use " +
+        "saves one of the user's worlds as the world game_launch enters by default (per game user; world null or clear: " +
+        "true forgets it): ONLY the world the user names, so list the worlds, ask the user which one, and never pick one " +
+        "yourself. sculkwire changes only the world the user chose or opened (its pack lists and cheats flags, and " +
+        "experiments and difficulty on request, after a backup) and never deletes one of the user's worlds. sculkwire- " +
+        `worlds not played for ${STALE_WORLD_DAYS} days are removed by the next game_launch unless kept (kept or copied ones can hold the user's work).`,
       inputSchema: {
-        action: z.enum(["list", "use", "delete"]).optional().describe("list (default), use or delete"),
+        action: z.enum(["list", "use", "delete", "backups", "restore_backup"]).optional().describe("list (default), use, delete, backups or restore_backup"),
         world: z
           .string()
           .nullable()
           .optional()
-          .describe("use: the user's world to save as the default dev world, level name or level id (a name several worlds share is refused: pass the level id); null forgets the saved one. delete: the sculkwire world's name, with or without the sculkwire- prefix"),
+          .describe("use: the user's world to save as the default dev world, level name or level id (a name several worlds share is refused: pass the level id); null forgets the saved one. delete: the sculkwire world's name, with or without the sculkwire- prefix. backups: optional world name or level id filter. restore_backup: level id or world name to restore"),
         clear: z.boolean().optional().describe("use: forget the saved default dev world"),
+        backup: z.string().optional().describe("restore_backup: backup timestamp folder name to restore (default the latest backup for that world)"),
       },
       outputSchema: {
         worlds: z
@@ -479,12 +500,18 @@ export function register(server: McpServer): void {
           .optional(),
         deleted: z.object({ world: z.string(), existed: z.boolean(), levelIds: z.array(z.string()) }).optional(),
         defaultWorld: z.object({ levelId: z.string(), name: z.string() }).nullable().optional(),
+        backups: z
+          .array(z.object({ levelId: z.string(), backup: z.string(), path: z.string(), files: z.array(z.string()) }))
+          .optional(),
+        restoredBackup: z
+          .object({ levelId: z.string(), backup: z.string(), path: z.string(), restored: z.array(z.string()) })
+          .optional(),
       },
     },
-    async ({ action, world, clear }) => {
+    async ({ action, world, clear, backup }) => {
       try {
         const install = bridge.install ?? (await findInstall());
-        const loaded = bridge.running ? bridge.world?.levelId : undefined;
+        const loaded = bridge.running ? (bridge.world?.levelId ?? bridge.launchState?.world) : undefined;
         if (action === "use") {
           if (!clear && world === undefined) throw new Error("use needs world (the user's world to save as the default dev world), or world null / clear: true to forget it");
           const saved = await useDevWorld(install, clear || world === null ? undefined : world);
@@ -499,6 +526,38 @@ export function register(server: McpServer): void {
           if (!world) throw new Error("delete needs world: the sculkwire world's name");
           const deleted = await deleteWorld(install, world, loaded !== undefined ? { loaded } : {});
           return ok(deleted.existed ? `deleted ${deleted.world} (${deleted.levelIds.join(", ")})` : `no world ${deleted.world}`, { deleted });
+        }
+        if (action === "backups") {
+          let levelId: string | undefined;
+          if (world) {
+            try {
+              levelId = (await findWorld(install, world)).levelId;
+            } catch (e) {
+              if (/^\d+ worlds are named /.test(errorMessage(e))) throw e;
+              levelId = world;
+            }
+          }
+          const backups = await listWorldBackups(levelId);
+          const text = backups.length
+            ? backups.map((b) => `${b.levelId}/${b.backup}: ${b.files.join(", ")}`).join("\n")
+            : `no world backups found${levelId ? ` for ${levelId}` : ""}`;
+          return ok(text, { backups });
+        }
+        if (action === "restore_backup") {
+          if (bridge.running) throw new Error("cannot restore a world backup while the game is running; call game_stop first");
+          if (!world) throw new Error("restore_backup needs world (level id or world name)");
+          let levelId: string;
+          try {
+            levelId = (await findWorld(install, world)).levelId;
+          } catch (e) {
+            if (/^\d+ worlds are named /.test(errorMessage(e))) throw e;
+            levelId = world;
+          }
+          const restoredBackup = await restoreWorldBackup(install, levelId, backup);
+          return ok(
+            `restored ${restoredBackup.levelId} from backup ${restoredBackup.backup}: ${restoredBackup.restored.join(", ")}`,
+            { restoredBackup },
+          );
         }
         const devWorld = (await readDevWorld(install))?.levelId;
         const all = await listAllWorlds(install);
@@ -527,14 +586,16 @@ export function register(server: McpServer): void {
       title: "Run a game command",
       description:
         "Run a slash command in the running client. Uses /connect when attached (structured status and body), else the " +
-        "script debugger (server commands; output from the game's prints, `ok` false when a line is one of the game's " +
-        "failure messages such as `No targets matched selector`). `commands` runs several in order in one call (a " +
-        "failed one does not stop the rest): `results` holds one result per command and `ok` is true when all " +
+        "attached in-game agent's command dispatcher when the line fits (fast, falling back seamlessly to the script " +
+        "debugger when unprimed or unavailable), else the script debugger (server commands; output from the game's " +
+        "prints, `ok` false when a line is one of the game's failure messages such as `No targets matched selector`). " +
+        "`commands` runs several in order in one call (a failed one does not stop the rest; pipelined over the script " +
+        "debugger with a single trailing quiet wait): `results` holds one result per command and `ok` is true when all " +
         "succeeded; the text has one line per command (`ok via debugger: <output>` or `failed: <output>`).",
       inputSchema: {
         command: z.string().optional().describe("Command line, with or without the leading slash"),
         commands: commandsInput,
-        via: z.enum(["auto", "connect", "debugger"]).optional(),
+        via: z.enum(["auto", "connect", "debugger", "engine"]).optional(),
       },
       outputSchema: commandBatchSchema,
     },
@@ -546,7 +607,7 @@ export function register(server: McpServer): void {
           const r = await bridge.command(command, via ?? "auto");
           return ok(`${r.ok ? "ok" : "failed"} via ${r.via}: ${r.output.join("\n") || "(no output)"}`, r);
         }
-        const batch = await runCommandBatch(list, (line) => bridge.command(line, via ?? "auto"));
+        const batch = await bridge.commands(list, via ?? "auto");
         return ok(batch.text, batch.structured);
       } catch (err) {
         return fail(err);
@@ -699,9 +760,9 @@ export function register(server: McpServer): void {
       },
       outputSchema: { met: z.boolean(), timedOut: z.boolean(), elapsedMs: z.number(), ticks: z.number().optional(), observed: z.unknown() },
     },
-    async ({ condition, timeoutMs }) => {
+    async ({ condition, timeoutMs }, extra) => {
       try {
-        const r = await waitUntil(bridge, condition, timeoutMs);
+        const r = await waitUntil(waitDeps, condition, timeoutMs, extra?.signal);
         const ticks = r.ticks === undefined ? "" : `, ${r.ticks} ticks`;
         const head = r.met ? `met after ${r.elapsedMs} ms${ticks}` : `timed out after ${r.elapsedMs} ms${ticks}`;
         return ok(`${head}; observed ${JSON.stringify(r.observed)}`, r);
@@ -760,9 +821,11 @@ export function register(server: McpServer): void {
     },
     async ({ path }) => {
       try {
-        const out = path ?? dataDir("client", "screenshots", `shot-${Date.now()}.png`);
+        const autoDir = path === undefined ? dataDir("client", "screenshots") : undefined;
+        const out = path ?? join(autoDir!, `shot-${Date.now()}-${++shotSeq}.png`);
         await mkdir(dirname(out), { recursive: true });
         const r = await bridge.screenshot(out);
+        if (autoDir) void pruneDir(autoDir);
         const data = (await readFile(r.path)).toString("base64");
         return { content: [{ type: "image", data, mimeType: "image/png" }, { type: "text", text: r.path }], structuredContent: { ...r } };
       } catch (err) {
@@ -770,6 +833,35 @@ export function register(server: McpServer): void {
       }
     },
   );
+
+  const queryKind = z.enum(["player", "entities", "blocks", "block", "ping", "components", "dynamic_properties", "scores", "raycast", "entity_properties"]);
+  const queryParams = {
+    type: z.string().optional().describe("Filter by entity/block type id; components, dynamic_properties, entity_properties: the nearest entity of this type"),
+    types: z.array(z.string()).optional().describe("blocks: keep any of these block type ids (one scan for several types)"),
+    radius: z
+      .number()
+      .min(0)
+      .max(QUERY_RADIUS_MAX)
+      .optional()
+      .describe(`entities: up to ${QUERY_RADIUS_MAX} blocks (default 16; the in-game agent's route reads at most 256); blocks: at most 16 (default 4); the nearest entity of \`type\`: at most 256 (default 64)`),
+    limit: z.number().int().min(1).max(1000).optional().describe("entities: at most 200 (default 50); scores: rows (default 100); dynamic_properties: ids (default 500)"),
+    x: z.number().optional(),
+    y: z.number().optional(),
+    z: z.number().optional(),
+    dimension: z.string().optional(),
+    entity: z.string().optional().describe("components, dynamic_properties, entity_properties: entity id from `entities`"),
+    target: z.enum(["world", "player", "entity"]).optional().describe("dynamic_properties: whose (default world, or entity when `entity`/`type` is given); others: player or entity"),
+    ids: z.array(z.string()).optional().describe("components: only these component ids; entity_properties: property ids (default those the project's entity file declares)"),
+    prefix: z.string().optional().describe("dynamic_properties: only ids starting with this"),
+    objective: z.string().optional().describe("scores: only this objective id"),
+    participant: z.string().optional().describe("scores: only this player name, fake player name or entity id"),
+    direction: z.object({ x: z.number(), y: z.number(), z: z.number() }).optional().describe("raycast: ray direction (default the player's view)"),
+    to: z.object({ x: z.number(), y: z.number(), z: z.number() }).optional().describe("raycast: cast toward this point instead of `direction`"),
+    maxDistance: z.number().min(0).max(64).optional().describe("raycast: ray length (default 16, or the distance to `to`)"),
+    includeLiquidBlocks: z.boolean().optional().describe("raycast: water and lava stop the ray (default false)"),
+    includePassableBlocks: z.boolean().optional().describe("raycast: passable blocks such as grass stop the ray (default false)"),
+  };
+  type BatchQueryResult = { kind: string; ok: boolean; result?: unknown; error?: string; reason?: string };
 
   server.registerTool(
     "game_query",
@@ -782,58 +874,114 @@ export function register(server: McpServer): void {
         "with their readable values), `dynamic_properties` (world, player or entity, with total bytes), `scores` " +
         "(scoreboard objectives and scores), `raycast` (first block and the entities along a ray), `entity_properties` " +
         "(values of the properties an entity file declares). `entity` picks an entity by id, else `type` the nearest one, " +
-        "else the player. When the helper pack does not answer (a world without it), `player`, `entities`, `block` and " +
-        "`blocks` are read from the game's memory through the in-game agent instead: `source` is `engine` and `note` says " +
-        "why; that route has no tags, effects, name tags or game mode. The other kinds need the helper pack.",
+        "else the player. Pass `queries` (1 to 20 sub-queries) instead of `kind` to run several queries in a single server " +
+        "tick (`results` holds `{ kind, ok, result | error }` per sub-query). When the helper pack does not answer (a world " +
+        "without it), `player`, `entities`, `block` and `blocks` are read from the game's memory through the in-game agent " +
+        "instead: `source` is `engine` and `note` says why; that route has no tags, effects, name tags or game mode. The " +
+        "other kinds need the helper pack.",
       inputSchema: {
-        kind: z.enum(["player", "entities", "blocks", "block", "ping", "components", "dynamic_properties", "scores", "raycast", "entity_properties"]),
-        type: z.string().optional().describe("Filter by entity/block type id; components, dynamic_properties, entity_properties: the nearest entity of this type"),
-        types: z.array(z.string()).optional().describe("blocks: keep any of these block type ids (one scan for several types)"),
-        radius: z
-          .number()
-          .min(0)
-          .max(QUERY_RADIUS_MAX)
+        kind: queryKind.optional().describe("Single query kind. Give exactly one of kind or queries"),
+        ...queryParams,
+        queries: z
+          .array(z.object({ kind: queryKind, ...queryParams }))
+          .min(1)
+          .max(20)
           .optional()
-          .describe(`entities: up to ${QUERY_RADIUS_MAX} blocks (default 16; the in-game agent's route reads at most 256); blocks: at most 16 (default 4); the nearest entity of \`type\`: at most 256 (default 64)`),
-        limit: z.number().int().min(1).max(1000).optional().describe("entities: at most 200 (default 50); scores: rows (default 100); dynamic_properties: ids (default 500)"),
-        x: z.number().optional(),
-        y: z.number().optional(),
-        z: z.number().optional(),
-        dimension: z.string().optional(),
-        entity: z.string().optional().describe("components, dynamic_properties, entity_properties: entity id from `entities`"),
-        target: z.enum(["world", "player", "entity"]).optional().describe("dynamic_properties: whose (default world, or entity when `entity`/`type` is given); others: player or entity"),
-        ids: z.array(z.string()).optional().describe("components: only these component ids; entity_properties: property ids (default those the project's entity file declares)"),
-        prefix: z.string().optional().describe("dynamic_properties: only ids starting with this"),
-        objective: z.string().optional().describe("scores: only this objective id"),
-        participant: z.string().optional().describe("scores: only this player name, fake player name or entity id"),
-        direction: z.object({ x: z.number(), y: z.number(), z: z.number() }).optional().describe("raycast: ray direction (default the player's view)"),
-        to: z.object({ x: z.number(), y: z.number(), z: z.number() }).optional().describe("raycast: cast toward this point instead of `direction`"),
-        maxDistance: z.number().min(0).max(64).optional().describe("raycast: ray length (default 16, or the distance to `to`)"),
-        includeLiquidBlocks: z.boolean().optional().describe("raycast: water and lava stop the ray (default false)"),
-        includePassableBlocks: z.boolean().optional().describe("raycast: passable blocks such as grass stop the ray (default false)"),
+          .describe("Several queries executed in a single server tick (1 to 20), instead of kind"),
       },
       outputSchema: {
-        result: z.unknown(),
+        result: z.unknown().optional(),
+        results: z
+          .array(
+            z.object({
+              kind: z.string(),
+              ok: z.boolean(),
+              result: z.unknown().optional(),
+              error: z.string().optional(),
+              reason: z.string().optional(),
+            }),
+          )
+          .optional()
+          .describe("queries: one result per sub-query, in order"),
         source: z.enum(["script", "engine"]),
         note: z.string().optional(),
         file: z.string().optional().describe(`Set when the answer is over ${QUERY_TEXT_MAX} characters: the file holding the whole answer as JSON (the text then only summarises it)`),
       },
     },
-    async ({ kind, ...input }) => {
+    async ({ kind, queries, ...input }) => {
+      if ((kind === undefined) === (queries === undefined)) {
+        return fail(new Error("give exactly one of kind (one query) or queries (a list of 1 to 20 queries)"));
+      }
+      if (queries !== undefined) {
+        let helperError: unknown;
+        let batchResults: BatchQueryResult[] | undefined;
+        try {
+          const prepared = await Promise.all(
+            queries.map(async (q) => {
+              const { kind: subKind, ...subInput } = q;
+              const subParams: Record<string, unknown> = Object.fromEntries(Object.entries(subInput).filter(([, v]) => v !== undefined));
+              if (subKind === "entity_properties" && !subInput.ids?.length) {
+                subParams.ids = await entityPropertyIdsFor(subInput, { query: (k, p) => bridge.query(k, p), declared: (t) => bridge.entityPropertyIds(t) });
+              }
+              return { kind: subKind, ...subParams };
+            }),
+          );
+          const raw = (await bridge.query("batch", { queries: prepared })) as { results: BatchQueryResult[] };
+          batchResults = raw.results;
+        } catch (err) {
+          helperError = err;
+        }
+        if (batchResults) {
+          try {
+            const shown = await queryAnswer("batch", batchResults);
+            return ok(shown.text, { results: batchResults, source: "script", ...(shown.file ? { file: shown.file } : {}) });
+          } catch (err) {
+            return fail(err);
+          }
+        }
+        if (helperError instanceof HelperQueryError) return fail(helperError);
+        const why = errorMessage(helperError);
+        try {
+          const results: BatchQueryResult[] = [];
+          let anyOk = false;
+          for (const q of queries) {
+            const { kind: subKind, ...subInput } = q;
+            const subParams: Record<string, unknown> = Object.fromEntries(Object.entries(subInput).filter(([, v]) => v !== undefined));
+            const answer = await engineQuery(subKind, subParams);
+            if (!answer) {
+              results.push({ kind: subKind, ok: false, error: `${subKind} needs the helper pack (the in-game agent answers only player, entities, block and blocks)` });
+            } else if (!answer.ok) {
+              results.push({ kind: subKind, ok: false, error: answer.message, reason: answer.reason });
+            } else {
+              anyOk = true;
+              results.push({ kind: subKind, ok: true, result: answer.value });
+            }
+          }
+          if (!anyOk) {
+            return fail(new Error(`${why}; the in-game agent did not answer any query in the batch: ${results.map((r) => `${r.kind}: ${r.error}`).join("; ")}`));
+          }
+          const note = `the helper pack did not answer (${why}); read from the game's memory through the in-game agent`;
+          const shown = await queryAnswer("batch", results);
+          return ok(`${shown.text}\n${note}`, { results, source: "engine", note, ...(shown.file ? { file: shown.file } : {}) });
+        } catch (err) {
+          return fail(err);
+        }
+      }
+      const singleKind = kind!;
       const params: Record<string, unknown> = Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined));
       let helperError: unknown;
       let answered: { result: unknown } | undefined;
       try {
-        if (kind === "entity_properties" && !input.ids?.length) {
+        if (singleKind === "entity_properties" && !input.ids?.length) {
           params.ids = await entityPropertyIdsFor(input, { query: (k, p) => bridge.query(k, p), declared: (t) => bridge.entityPropertyIds(t) });
         }
-        answered = { result: await bridge.query(kind, params) };
+        answered = { result: await bridge.query(singleKind, params) };
       } catch (err) {
         helperError = err;
       }
       if (answered) {
         try {
-          const shown = await queryAnswer(kind, answered.result);
+          const shown = await queryAnswer(singleKind, answered.result);
           return ok(shown.text, { result: answered.result, source: "script", ...(shown.file ? { file: shown.file } : {}) });
         } catch (err) {
           return fail(err);
@@ -843,11 +991,11 @@ export function register(server: McpServer): void {
       if (helperError instanceof HelperQueryError) return fail(helperError);
       const why = errorMessage(helperError);
       try {
-        const answer = await engineQuery(kind, params);
-        if (!answer) return fail(new Error(`${why}; ${kind} needs the helper pack (the in-game agent answers only player, entities, block and blocks)`));
+        const answer = await engineQuery(singleKind, params);
+        if (!answer) return fail(new Error(`${why}; ${singleKind} needs the helper pack (the in-game agent answers only player, entities, block and blocks)`));
         if (!answer.ok) return fail(new Error(`${why}; the in-game agent did not answer either: ${answer.message}`));
         const note = `the helper pack did not answer (${why}); read from the game's memory through the in-game agent`;
-        const shown = await queryAnswer(kind, answer.value);
+        const shown = await queryAnswer(singleKind, answer.value);
         return ok(`${shown.text}\n${note}`, { result: answer.value, source: "engine", note, ...(shown.file ? { file: shown.file } : {}) });
       } catch (err) {
         return fail(err);
@@ -966,6 +1114,8 @@ export function register(server: McpServer): void {
       entity: z.string().optional().describe("Entity id from game_query"),
       yaw: z.number().optional().describe("0 = south (+Z), 90 = west (-X)"),
       pitch: z.number().optional().describe("-90 up to 90 down"),
+      toleranceDeg: z.number().min(0.1).max(45).optional().describe("Stop within this many degrees of the target (default 2)"),
+      timeoutMs: z.number().int().min(100).max(60_000).optional().describe("Give up turning after this long (default 4000)"),
     }),
     z.object({
       action: z.literal("attack"),
@@ -989,6 +1139,11 @@ export function register(server: McpServer): void {
     z.object({ action: z.literal("use_item"), holdMs: z.number().int().min(0).max(30_000).optional().describe("Hold right click (bows, food)") }),
     z.object({ action: z.literal("mine"), holdMs: z.number().int().min(0).max(30_000).optional().describe("Hold left click (default 1000)") }),
     z.object({ action: z.literal("select_slot"), slot: z.number().int().min(1).max(9) }),
+    z.object({
+      action: z.literal("drop_item"),
+      slot: z.number().int().min(1).max(9).optional().describe("Hotbar slot to select before dropping (default current slot)"),
+      all: z.boolean().optional().describe("Drop the whole stack with ctrl+q instead of one item (default false)"),
+    }),
     z.object({ action: z.literal("jump") }),
     z.object({
       action: z.literal("sneak"),
@@ -1319,8 +1474,8 @@ export function register(server: McpServer): void {
       description:
         "Save a named test start in the running world: the blocks and entities in a box around x/y/z (default the " +
         "player) as a world structure, and the player's position, rotation, dimension, game mode, health, hunger, " +
-        "saturation, selected slot and whole inventory with armour and off hand (amounts, name tags, lore, " +
-        "enchantments, durability damage), plus the time of day and the weather. A scene of the same name is " +
+        "saturation, active status effects, selected slot and whole inventory with armour and off hand (amounts, name " +
+        "tags, lore, enchantments, durability damage), plus the time of day and the weather. A scene of the same name is " +
         "overwritten. scene_reset puts it all back. " +
         scenesLast,
       inputSchema: {
@@ -1364,12 +1519,13 @@ export function register(server: McpServer): void {
     {
       title: "Reset to a scene",
       description:
-        "Put the world back to a scene saved with scene_save: removes the non-player entities in its box, places its " +
-        "blocks and entities back, clears and refills the player's inventory, armour and off hand, teleports the " +
-        "player with rotation and dimension, sets game mode, health, hunger, saturation and selected slot, clears " +
-        "effects, and restores the time of day and the weather. `restored` lists what was put back; `notes` says what " +
-        "could not be (an item or enchantment this game no longer accepts, weather that was unknown at save). Fails " +
-        "with \"no scene named <name> in this world\" when there is none.",
+        "Put the world back to a scene saved with scene_save (stopping any running play job first): removes the " +
+        "non-player entities in its box, places its blocks and entities back, clears and refills the player's inventory, " +
+        "armour and off hand, teleports the player with rotation and dimension, sets game mode, health, hunger, " +
+        "saturation and selected slot, clears and re-applies saved status effects, and restores the time of day and the " +
+        "weather. `restored` lists what was put back; `notes` says what could not be (an item, enchantment or effect " +
+        "this game no longer accepts, weather that was unknown at save). Fails with \"no scene named <name> in this " +
+        "world\" when there is none.",
       inputSchema: { name: sceneName },
       outputSchema: {
         name: z.string(),
@@ -1382,6 +1538,8 @@ export function register(server: McpServer): void {
     },
     async ({ name }) => {
       try {
+        const active = playJobs.current;
+        if (active) await playJobs.stop(active.id, "scene_reset");
         const r = await resetScene(name);
         const notes = r.notes.length ? `; not restored: ${r.notes.join("; ")}` : "";
         return ok(`reset to scene ${r.name}: ${r.restored.join(", ")}; removed ${r.removedEntities} entities${notes}`, r);
@@ -1436,8 +1594,8 @@ export function register(server: McpServer): void {
         "Quit the game, close the bridge and restore the options.txt keys and game settings sculkwire changed " +
         "(settings live while the game still runs, both in options.txt). In the user's dev world (worldMode user) it first " +
         "tries Save & Quit through the pause menu (up to 45 s; savedAndQuit says whether it worked, stopNote what was " +
-        "lost otherwise), puts the world's own icon back, and keeps the helper pack and the project's packs in its pack " +
-        "lists and their development pack folders (keptPackFolders). In test worlds the game is ended without Save & Quit. " +
+        "lost otherwise), and keeps the helper pack and the project's packs in its pack lists and their development " +
+        "pack folders (keptPackFolders). " +
         "A game game_launch attached to (one the user opened) is never closed: game_stop only detaches (detached: true), " +
         "putting back the settings it turned on live and the options.txt keys, closing the listeners and keeping the " +
         "pack folders the open world uses; the in-game agent stays loaded in the game.",
@@ -1457,6 +1615,7 @@ export function register(server: McpServer): void {
       try {
         await playJobs.stopAll("game_stop");
         const r = await bridge.stop();
+        engineLog.reset();
         const stopNote = r.stopNote ? `; ${r.stopNote}` : "";
         return ok(r.stopped ? `${r.message}${stopNote}` : `not stopped: ${r.message}${stopNote}`, r);
       } catch (err) {

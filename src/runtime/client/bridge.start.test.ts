@@ -396,6 +396,29 @@ describe("client bridge start", () => {
     await expect(failed).rejects.toThrow(/no world to launch into: .*none of your worlds lists the project's packs\. Your worlds, played last first: "Survival" \[Zz9==\] last played 2023-11-14\. Ask the user which world/);
     await expect(failed).rejects.toThrow(/game_worlds \{action: "use"/);
     expect((await listAllWorlds(install)).map((w) => w.name).sort()).toEqual(["Survival", "sculkwire-left-over"]);
+    // Failing userWorldFor leaves options.txt untouched (never creates one when absent).
+    await expect(access(join(install.userComMojang, "minecraftpe", "options.txt"))).rejects.toThrow();
+  });
+
+  it("clears all session state on stop() so status() reports nothing stale", async () => {
+    await savedUserWorld();
+    const bridge = new ClientBridge();
+    await bridge.start({ ...launchOpts, project });
+    expect(bridge.world).toBeDefined();
+    expect(bridge.project).toBeDefined();
+    await bridge.stop();
+    expect(bridge.world).toBeUndefined();
+    expect(bridge.project).toBeUndefined();
+    expect(bridge.entry()).toBeUndefined();
+    expect(bridge.status()).toEqual({
+      running: false,
+      install: "fake",
+      packs: [],
+      debugger: { attached: false },
+      connect: { clients: 0 },
+      ready: false,
+      manualSteps: [],
+    });
   });
 
   it("writes nothing into the saved dev world while the game runs: it attaches instead", async () => {
@@ -487,6 +510,20 @@ describe("client bridge start", () => {
       expect(r.keptPackFolders).toEqual([listed?.path]);
       await access(listed?.path ?? "");
       for (const p of others) if (p.path) await expect(access(p.path)).rejects.toThrow();
+    });
+
+    it("matches open world pack UUIDs case-insensitively in attached worldNote", async () => {
+      const world = await openedWorld("Ab+c=", "Steve's Base");
+      // Put uppercase versions of good_addon's BP and RP UUIDs into the open world's pack lists.
+      await writeFile(join(world, "world_behavior_packs.json"), JSON.stringify([{ pack_id: PROJECT_BP.toUpperCase(), version: [1, 0, 0] }]));
+      await writeFile(
+        join(world, "world_resource_packs.json"),
+        JSON.stringify([{ pack_id: "5B1C7A0E-2F1D-4C55-9A39-1E7D3B6A0011", version: [1, 0, 0] }]),
+      );
+      const bridge = new ClientBridge();
+      const status = await bridge.start({ ...launchOpts, project });
+      await bridge.stop();
+      expect(status.worldNote).toContain("the open world already uses the project's packs");
     });
 
     it("is ready once the debugger dials in; without the helper pack in the world queries fail at once and the pack is installed", async () => {

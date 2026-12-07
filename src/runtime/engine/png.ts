@@ -5,7 +5,11 @@
 
 import { randomBytes } from "node:crypto";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
-import { crc32, deflateSync, inflateSync } from "node:zlib";
+import { promisify } from "node:util";
+import { crc32, deflate, inflate } from "node:zlib";
+
+const inflateAsync = promisify(inflate);
+const deflateAsync = promisify(deflate);
 
 const SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -48,7 +52,7 @@ function chunk(type: string, data: Buffer): Buffer {
  * The PNG with its IDAT stream deflated again into one IDAT chunk, every other chunk kept as is. Undefined when
  * the input is not a well-formed PNG, its IDAT is already compressed, or recompressing does not shrink it enough.
  */
-export function recompressPng(png: Buffer): Buffer | undefined {
+export async function recompressPng(png: Buffer): Promise<Buffer | undefined> {
   const parsed = chunks(png);
   if (!parsed) return undefined;
   const idat = parsed.filter((c) => c.type === "IDAT");
@@ -56,17 +60,18 @@ export function recompressPng(png: Buffer): Buffer | undefined {
   const stream = Buffer.concat(idat.map((c) => c.data));
   let raw: Buffer;
   try {
-    raw = inflateSync(stream);
+    raw = await inflateAsync(stream);
   } catch {
     return undefined;
   }
   if (stream.length < raw.length * STORED_RATIO) return undefined;
+  const deflated = await deflateAsync(raw, { level: 6 });
   const parts: Buffer[] = [SIGNATURE];
   let wrote = false;
   for (const c of parsed) {
     if (c.type !== "IDAT") parts.push(chunk(c.type, c.data));
     else if (!wrote) {
-      parts.push(chunk("IDAT", deflateSync(raw, { level: 6 })));
+      parts.push(chunk("IDAT", deflated));
       wrote = true;
     }
   }
@@ -76,7 +81,7 @@ export function recompressPng(png: Buffer): Buffer | undefined {
 
 /** Recompresses the PNG at `path` in place (atomically, via a sibling temp file). True when the file was rewritten. */
 export async function recompressPngFile(path: string): Promise<boolean> {
-  const out = recompressPng(await readFile(path));
+  const out = await recompressPng(await readFile(path));
   if (!out) return false;
   const temp = `${path}.${randomBytes(4).toString("hex")}.tmp`;
   try {

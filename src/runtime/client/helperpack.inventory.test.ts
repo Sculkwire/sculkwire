@@ -200,3 +200,20 @@ describe("helper container query", () => {
     await expect(query({ kind: "container", x: 4, y: 64, z: -2 })).rejects.toThrow(/minecraft:stone at 4 64 -2 has no container/);
   });
 });
+
+describe("helper loadout query", () => {
+  it("counts arrows across the full 0-35 inventory, not just the 0-8 hotbar", async () => {
+    const slots: FakeItem[] = [];
+    slots[0] = { typeId: "minecraft:bow", amount: 1 };
+    slots[2] = { typeId: "minecraft:arrow", amount: 5 };
+    slots[15] = { typeId: "minecraft:arrow", amount: 32 };
+    slots[35] = { typeId: "minecraft:arrow", amount: 12 };
+    const query = loadHelper({ hotbar: slots });
+    const res = (await query({ kind: "loadout" })) as { hotbar: unknown[]; arrows: number };
+    expect(res.hotbar).toHaveLength(9);
+    expect(res.arrows).toBe(49);
+
+    const empty = (await loadHelper()({ kind: "loadout" })) as { arrows: number };
+    expect(empty.arrows).toBe(0);
+  });
+});

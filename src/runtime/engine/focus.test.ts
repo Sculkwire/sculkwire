@@ -142,4 +142,41 @@ describe("host focus", () => {
     await focus.stop();
     expect(changes).toEqual([]);
   });
+
+  it("unloads the KWin script if dbus-monitor exits while loadScript is in flight", async () => {
+    const f = fakeDeps();
+    const calls = f.calls;
+    const loadGate = Promise.withResolvers<void>();
+    const origExec = f.deps.exec;
+    f.deps.exec = async (file, args) => {
+      if (args.some((a) => a.endsWith(".loadScript"))) {
+        calls.push([file, ...args]);
+        // Simulate dbus-monitor exiting while loadScript is still running.
+        await f.end();
+        await loadGate.promise;
+        return "(7,)\n";
+      }
+      return origExec(file, args);
+    };
+    const starting = HostFocus.start({ pid: 42, env: KDE, platform: "linux", deps: f.deps, onChange: () => undefined });
+    loadGate.resolve();
+    const focus = await starting;
+    expect(focus.focused).toBe(true);
+    expect(focus.state().running).toBe(false);
+    const loadIdx = calls.findIndex((c) => c.some((a) => a.endsWith(".loadScript")));
+    const unloadAfterLoad = calls.slice(loadIdx + 1).some((c) => c.some((a) => a.endsWith(".unloadScript")));
+    expect(unloadAfterLoad).toBe(true);
+    expect(calls.some((c) => c.some((a) => a.endsWith(".start")))).toBe(false);
+  });
+
+  it("skips loadScript if dbus-monitor exits before writeFile finishes", async () => {
+    const f = fakeDeps();
+    f.deps.writeFile = async () => {
+      await f.end();
+    };
+    const focus = await HostFocus.start({ pid: 42, env: KDE, platform: "linux", deps: f.deps, onChange: () => undefined });
+    expect(focus.focused).toBe(true);
+    expect(focus.state().running).toBe(false);
+    expect(f.calls.some((c) => c.some((a) => a.endsWith(".loadScript")))).toBe(false);
+  });
 });

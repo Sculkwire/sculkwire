@@ -4,6 +4,7 @@
  * lasts exactly as long as its world: one session for the default test world, longer for a kept or copied one.
  */
 import { bridge } from "./bridge.ts";
+import { invalidateGrids, type GridCache } from "./nav/grid.ts";
 
 /** What a scene name may be: also the suffix of its structure id and dynamic property. */
 export const SCENE_NAME = /^[a-z0-9_-]{1,32}$/;
@@ -63,8 +64,13 @@ export async function saveScene(params: { name: string; radius?: number; x?: num
   return (await bridge.query("scene_save", sent)) as SceneSaved;
 }
 
-export async function resetScene(name: string): Promise<SceneRestored> {
-  return (await bridge.query("scene_reset", { name }, RESET_TIMEOUT_MS)) as SceneRestored;
+export async function resetScene(name: string, grid?: GridCache): Promise<SceneRestored> {
+  const r = (await bridge.query("scene_reset", { name }, RESET_TIMEOUT_MS)) as SceneRestored;
+  if (r.box) {
+    if (grid) grid.invalidateBox(r.box);
+    else invalidateGrids(r.box);
+  }
+  return r;
 }
 
 export async function listScenes(): Promise<SceneInfo[]> {

@@ -1,5 +1,15 @@
-import { describe, expect, it } from "vitest";
-import { belongsToInstall, chordKeys, encodeCommand, parseHelperLine, parseProcessList, virtualKey } from "./windows.ts";
+import { spawn } from "node:child_process";
+import { describe, expect, it, vi } from "vitest";
+import {
+  belongsToInstall,
+  chordKeys,
+  encodeCommand,
+  parseHelperLine,
+  parseProcessList,
+  virtualKey,
+  WindowsInputHelper,
+  windowsScreenshot,
+} from "./windows.ts";
 
 describe("Windows helpers", () => {
   it("reads pid and path per game process, including processes without a path", () => {
@@ -57,14 +67,48 @@ describe("Windows helpers", () => {
     const text = encodeCommand(6, { verb: "text", text: "héllo\n/connect ✓" });
     expect(text).not.toMatch(/\n/);
     expect(Buffer.from(text.split(" ")[2] ?? "", "base64").toString("utf8")).toBe("héllo\n/connect ✓");
+    const cap = encodeCommand(7, { verb: "capture", path: "C:\\My Shots\\shot 1.png" });
+    expect(cap).not.toMatch(/\n/);
+    expect(cap.startsWith("7 capture ")).toBe(true);
+    expect(Buffer.from(cap.split(" ")[2] ?? "", "base64").toString("utf8")).toBe("C:\\My Shots\\shot 1.png");
   });
 
   it("parses helper answers and foreground reports, ignoring other output", () => {
     expect(parseHelperLine("7 ok\r")).toEqual({ kind: "reply", id: 7, status: "ok" });
     expect(parseHelperLine("8 blocked")).toEqual({ kind: "reply", id: 8, status: "blocked" });
     expect(parseHelperLine("9 err the game window was not found")).toEqual({ kind: "error", id: 9, message: "the game window was not found" });
+    expect(parseHelperLine("10 ok window")).toEqual({ kind: "reply", id: 10, status: "ok", value: "window" });
+    expect(parseHelperLine("11 ok screen")).toEqual({ kind: "reply", id: 11, status: "ok", value: "screen" });
     expect(parseHelperLine("fg 0")).toEqual({ kind: "foreground", foreground: false });
     expect(parseHelperLine("fg 1")).toEqual({ kind: "foreground", foreground: true });
     expect(parseHelperLine("WARNING: something")).toBeUndefined();
+  });
+
+  it("captures screenshots through an active WindowsInputHelper without spawning a one-shot helper", async () => {
+    const script = [
+      'const rl = require("node:readline").createInterface({ input: process.stdin });',
+      'rl.on("line", (line) => {',
+      '  const [id, verb, arg] = line.trim().split(" ");',
+      '  if (verb === "probe") return console.log(id + " ok");',
+      '  if (verb === "capture") {',
+      '    const p = Buffer.from(arg, "base64").toString("utf8");',
+      '    if (p.includes("screen")) return console.log(id + " ok screen");',
+      '    if (p.includes("fail")) return console.log(id + " err empty frame");',
+      '    return console.log(id + " ok window");',
+      "  }",
+      "});",
+    ].join("\n");
+    const helper = new WindowsInputHelper(1234, () => spawn(process.execPath, ["-e", script], { stdio: ["pipe", "pipe", "pipe"] }));
+    try {
+      expect(await windowsScreenshot("C:\\My Shots\\one.png", 1234, helper)).toBe("window");
+      expect(await windowsScreenshot("C:\\My Shots\\screen.png", 1234, helper)).toBe("screen");
+      await expect(helper.capture("C:\\My Shots\\fail.png")).rejects.toThrow("empty frame");
+    } finally {
+      helper.close();
+    }
+
+    const capture = vi.fn(async () => "window" as const);
+    expect(await windowsScreenshot("shot.png", 99, { alive: true, capture })).toBe("window");
+    expect(capture).toHaveBeenCalledWith("shot.png");
   });
 });

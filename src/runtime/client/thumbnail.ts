@@ -71,21 +71,48 @@ export interface TileMatch {
 interface Integral {
   width: number;
   height: number;
-  sums: Float64Array;
+  sums: Uint32Array;
 }
 
 function integral(image: Pixels): Integral {
   const { width, height, channels, data } = image;
   const stride = (width + 1) * 3;
-  const sums = new Float64Array(stride * (height + 1));
-  for (let y = 0; y < height; y++) {
-    const row = [0, 0, 0];
-    for (let x = 0; x < width; x++) {
-      const at = (y * width + x) * channels;
-      for (let c = 0; c < 3; c++) {
-        row[c] = (row[c] as number) + (data[at + (channels >= 3 ? c : 0)] ?? 0);
-        const o = (y + 1) * stride + (x + 1) * 3 + c;
-        sums[o] = (sums[o - stride] as number) + (row[c] as number);
+  const sums = new Uint32Array(stride * (height + 1));
+  if (channels >= 3) {
+    for (let y = 0; y < height; y++) {
+      let r0 = 0;
+      let r1 = 0;
+      let r2 = 0;
+      const rowBase = (y + 1) * stride;
+      const prevBase = y * stride;
+      let at = y * width * channels;
+      for (let x = 0; x < width; x++) {
+        r0 += data[at]!;
+        r1 += data[at + 1]!;
+        r2 += data[at + 2]!;
+        at += channels;
+        const o = rowBase + (x + 1) * 3;
+        const p = prevBase + (x + 1) * 3;
+        sums[o] = sums[p]! + r0;
+        sums[o + 1] = sums[p + 1]! + r1;
+        sums[o + 2] = sums[p + 2]! + r2;
+      }
+    }
+  } else {
+    for (let y = 0; y < height; y++) {
+      let r0 = 0;
+      const rowBase = (y + 1) * stride;
+      const prevBase = y * stride;
+      let at = y * width * channels;
+      for (let x = 0; x < width; x++) {
+        r0 += data[at]!;
+        at += channels;
+        const o = rowBase + (x + 1) * 3;
+        const p = prevBase + (x + 1) * 3;
+        const v = sums[p]! + r0;
+        sums[o] = v;
+        sums[o + 1] = v;
+        sums[o + 2] = v;
       }
     }
   }

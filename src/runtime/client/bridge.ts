@@ -44,6 +44,7 @@ import {
   type LogPosition,
 } from "./contentlog.ts";
 import { deployProject, type DeployedPack } from "./deploy.ts";
+import { formatCommandBatch, pruneDir, runCommandBatch, type CommandBatch } from "./answers.ts";
 import { findInstall, optionsFiles, type ClientInstall } from "../../gamefiles/install.ts";
 import { debuggerCommandOk, helperTraffic, loadFailureMatcher, type FailureMatcher } from "./commandfail.ts";
 import {
@@ -203,14 +204,14 @@ export function helperMissing(world: string | undefined): string {
   );
 }
 
-/** The pack ids a world's pack lists name (`world_behavior_packs.json`, `world_resource_packs.json`); read only. */
+/** The pack ids a world's pack lists name (`world_behavior_packs.json`, `world_resource_packs.json`), lowercase; read only. */
 async function worldPackIds(dir: string): Promise<Set<string>> {
   const ids = new Set<string>();
   for (const file of ["world_behavior_packs.json", "world_resource_packs.json"]) {
     const list = await readJsonOr<unknown>(join(dir, file));
     if (!Array.isArray(list)) continue;
     for (const entry of list as unknown[]) {
-      if (entry && typeof entry === "object" && "pack_id" in entry && typeof entry.pack_id === "string") ids.add(entry.pack_id);
+      if (entry && typeof entry === "object" && "pack_id" in entry && typeof entry.pack_id === "string") ids.add(entry.pack_id.toLowerCase());
     }
   }
   return ids;
@@ -505,12 +506,20 @@ export interface ReloadTiming {
 
 export interface CommandOutput {
   command: string;
-  via: "connect" | "debugger";
+  via: "connect" | "debugger" | "engine";
   ok: boolean;
-  /** /connect: statusMessage; debugger: the prints the command produced. */
+  /** /connect: statusMessage; debugger: the prints the command produced; engine: the agent's command output. */
   output: string[];
   statusCode?: number;
   body?: Record<string, unknown>;
+}
+
+/** How long pipelined debugger batches wait for command echoes and the trailing quiet window (tests shorten them). */
+export interface CommandBatchTiming {
+  echoTimeoutMs: number;
+  quietMs: number;
+  extendMs: number;
+  maxQuietMs: number;
 }
 
 export interface LogResult {
@@ -730,6 +739,8 @@ export class ClientBridge {
   #userStep?: string;
   /** game_launch `connect`: an attached game gets `/connect` typed in its chat (`#dialThroughAgent`). */
   #connectWanted = false;
+  /** Monotonic suffix so rapid screenshots in `#recoveryIO` never share a filename. */
+  #shotSeq = 0;
 
   /** A game was launched and has not exited. Before its process is found (a user still starting it) it counts as running. */
   get running(): boolean {
@@ -882,21 +893,26 @@ export class ClientBridge {
         this.#deployed.push(...deployment.owned);
         this.#deployDiagnostics = deployment.diagnostics;
         packRefs = deployment.refs;
-        this.#indexed = await indexProjectPacks(project, install.sharedComMojang);
+        this.#indexed = await indexProjectPacks(project, install.sharedComMojang, deployment.packs);
       }
     } catch (e) {
+      for (const dir of this.#deployed.splice(0)) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      this.#packs = [];
+      this.#deployDiagnostics = [];
+      this.project = undefined;
       await this.#closeListeners();
       throw e;
     }
     if (runningPid !== undefined) return this.#startAttached(install, runningPid, debuggerPort, opts, signal, waitFailed);
 
     try {
+      // Choose the world before writing options.txt so a missing world leaves options untouched.
+      const choice = opts.scratchWorld === undefined ? await userWorldFor(install, opts, packRefs) : undefined;
       // Inside gamescope the game runs fullscreen in gamescope's own output, which never reaches the user's screen.
       const inGamescope = process.platform === "linux" && mode !== "desktop" && (await gamescopeBlocker(install)) === undefined;
       await setOptions(optionsFiles(install), bridgeOptions(debuggerPort, { fullscreen: inGamescope }));
-      if (opts.scratchWorld === undefined) {
+      if (choice !== undefined) {
         // A game that already runs was attached above as it is, so a world is chosen only for a game sculkwire starts.
-        const choice = await userWorldFor(install, opts, packRefs);
         const entered = await enterUserWorld(install, {
           world: choice.world,
           packs: packRefs,
@@ -915,7 +931,7 @@ export class ClientBridge {
         ].join("; ");
       } else {
         this.world = await createWorld(install, {
-          name: opts.scratchWorld,
+          name: opts.scratchWorld as string,
           packs: packRefs,
           ...(opts.betaApis ? { experiments: ["gametest"] } : {}),
           ...(opts.difficulty ? { difficulty: opts.difficulty } : {}),
@@ -1102,6 +1118,7 @@ export class ClientBridge {
     const before = await engine.uiScreen().catch(() => undefined);
     const r = await setBridgeSetting(id, value, { install }).catch((e: unknown) => ({ ok: false as const, message: errorMessage(e) }));
     if (!r.ok) return r;
+    if (r.value.previous === r.value.value) return { ok: true, text: `${id} ${String(r.value.previous)} -> ${String(r.value.value)}` };
     const dialog = await this.#dialogSince(before?.ok ? before.value : undefined);
     if (!dialog) return { ok: true, text: `${id} ${String(r.value.previous)} -> ${String(r.value.value)}` };
     const controls = await engine.uiControls().catch(() => undefined);
@@ -1116,10 +1133,11 @@ export class ClientBridge {
    * its screen name, else undefined.
    */
   async #dialogSince(before: UiScreen | undefined): Promise<string | undefined> {
-    for (let waited = 0; waited <= 1_000; waited += 250) {
+    if (!before) return undefined;
+    for (let i = 0; i < 4; i++) {
       const now = await engine.uiScreen().catch(() => undefined);
-      if (now?.ok && before && (now.value.stack.length > before.stack.length || (now.value.modal && !before.modal))) return now.value.name;
-      await sleep(250);
+      if (now?.ok && (now.value.stack.length > before.stack.length || (now.value.modal && !before.modal))) return now.value.name;
+      if (i < 3) await sleep(250);
     }
     return undefined;
   }
@@ -1140,7 +1158,7 @@ export class ClientBridge {
       return "the project's packs are in the development pack folders; a world uses them once its pack lists name them and it loads again";
     }
     const listed = await worldPackIds(join(install.userComMojang, "minecraftWorlds", game.levelId));
-    const missing = this.#packs.filter((p) => !listed.has(p.uuid));
+    const missing = this.#packs.filter((p) => !listed.has(p.uuid.toLowerCase()));
     if (missing.length === 0) return "the open world already uses the project's packs: game_reload reloads them";
     const names = missing.map((p) => p.name ?? p.uuid).join(", ");
     return (
@@ -1378,8 +1396,8 @@ export class ClientBridge {
    * does, so they are not locked out of the very menu they are asked to use; `lockNote` says so. The lock is taken
    * again once sculkwire has the game back (`#lockInput`: the world is in, or an attached game needs nothing more).
    */
-  async #handOver(step: string): Promise<void> {
-    if (!this.#manual.includes(step)) this.#manual.push(step);
+  async #handOver(step: string, record = true): Promise<void> {
+    if (record && !this.#manual.includes(step)) this.#manual.push(step);
     this.#userStep = step;
     if (!this.#lockHeld) return;
     this.#lockHeld = false;
@@ -1392,7 +1410,7 @@ export class ClientBridge {
   async #lockForSteps(): Promise<void> {
     const step = this.#manual[0] ?? this.#connectStep;
     if (step !== undefined) {
-      if (this.#lockHeld) await this.#handOver(step);
+      if (this.#lockHeld) await this.#handOver(step, step !== this.#connectStep);
       return;
     }
     this.#userStep = undefined;
@@ -1454,7 +1472,7 @@ export class ClientBridge {
         if (foreground) throw new NeedsUser(this.#userStep);
         if (Date.now() > deadline) throw new WaitTimeout(`timed out after ${timeoutMs} ms waiting for the user's step: ${this.#userStep}`);
         if (this.launchState && !(await launchStateExists())) throw new Error("the game stopped");
-        await sleep(500, undefined, { signal });
+        await this.#waitPrintOr(500, signal);
         continue;
       }
       if (this.#joinState.failed) {
@@ -1499,7 +1517,7 @@ export class ClientBridge {
         throw new WaitTimeout(`timed out after ${timeoutMs} ms waiting for the game`);
       }
       if (this.launchState && !(await launchStateExists())) throw new Error("the game stopped");
-      await sleep(500, undefined, { signal });
+      await this.#waitPrintOr(500, signal);
     }
   }
 
@@ -1634,7 +1652,7 @@ export class ClientBridge {
           }
         : {}),
       screenshot: async (label) => {
-        const path = `${shots}/${label}-${state.startedAt}-${Date.now()}.png`;
+        const path = `${shots}/${label}-${state.startedAt}-${Date.now()}-${++this.#shotSeq}.png`;
         let file: string;
         if (host) file = (await screenshot(state, path)).path;
         else {
@@ -1643,6 +1661,7 @@ export class ClientBridge {
           file = taken.value.path;
         }
         const shot = await readShot(file);
+        void pruneDir(shots);
         this.#frame = pngSize(shot.png) ?? this.#frame;
         return shot;
       },
@@ -1691,6 +1710,8 @@ export class ClientBridge {
    */
   async dead(): Promise<boolean> {
     if (!this.running) return false;
+    const sample = this.#playerSample();
+    if (sample && Date.now() - sample.at <= 300 && sample.state.health !== undefined && sample.state.health > 0) return false;
     await this.#readJoinLog();
     const screen = await agentUi((ms) => sleep(ms))
       ?.screen()
@@ -1698,7 +1719,7 @@ export class ClientBridge {
     if (screen) this.#screens = screensFromUi(screen, this.#screens);
     if (currentScreen(this.#screens) === "death") return true;
     let health = this.#freshHealth();
-    if (health === undefined) {
+    if (health === undefined && this.#helperUp && this.#ready && !inputProvider()?.pausedReason()) {
       const state = await this.query("state", {}, 3000).catch(() => undefined);
       if (state && typeof state === "object" && "health" in state && typeof state.health === "number") health = state.health;
     }
@@ -1820,16 +1841,20 @@ export class ClientBridge {
   }
 
   /**
-   * Get a `/connect` client. First wait briefly in case the game dialled in by itself (the launch's automation options).
-   * Otherwise only with game_launch `connect: true`: where input reaches the game, wait until the player has spawned
-   * (keys sent during the loading screen land as debug keybinds) and type `/connect` (gamescope's display on Linux,
-   * SendInput on Windows); elsewhere the user is asked to type it. Without `connect` nothing is typed and nothing is
-   * asked: commands go through the script debugger.
+   * Get a `/connect` client. When one already dialled in (automation options), record it and return at once. Without
+   * game_launch `connect: true` return immediately (the listener stays open for late clients, and commands go through
+   * the script debugger). With `connect: true`, wait briefly for an automatic dial, else type `/connect` into chat
+   * where input reaches the game or ask the user to type it.
    */
   async #attachConnect(): Promise<void> {
     const connect = this.#connect;
     const state = this.launchState;
     if (!connect || !state) return;
+    if (connect.clients().length > 0) {
+      this.#connectMethod = "automatic";
+      return;
+    }
+    if (!this.#connectWanted) return;
     try {
       await connect.waitForClient(5_000);
       this.#connectMethod = "automatic";
@@ -1837,7 +1862,6 @@ export class ClientBridge {
     } catch {
       // not dialled in by itself
     }
-    if (!this.#connectWanted) return;
     const line = `connect localhost:${connect.port}`;
     if (!hasInput(state)) {
       this.#connectStep = `type "/${line}" in the game chat to enable /connect (commands still work through the script debugger)`;
@@ -1949,6 +1973,24 @@ export class ClientBridge {
     })();
   }
 
+  /** Wait up to `ms`, waking early when a non-state print arrives (or rejecting when `signal` aborts). */
+  async #waitPrintOr(ms: number, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const timer = new AbortController();
+    const onAbort = () => timer.abort(signal?.reason);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    this.#printSignal ??= Promise.withResolvers<void>();
+    const delay = sleep(ms, undefined, { signal: timer.signal });
+    try {
+      await Promise.race([delay, this.#printSignal.promise]);
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      timer.abort();
+      delay.catch(() => {});
+    }
+    signal?.throwIfAborted();
+  }
+
   async waitForPrint(match: (p: PrintEvent) => boolean, timeoutMs: number, since = 0): Promise<PrintEvent> {
     const deadline = Date.now() + timeoutMs;
     let checked = Date.now();
@@ -1964,8 +2006,7 @@ export class ClientBridge {
         if (!(await launchStateExists())) throw new Error("the game stopped");
       }
       // Woken by the next print, so a helper reply is read as it arrives (the 200 ms is only a fallback).
-      this.#printSignal ??= Promise.withResolvers<void>();
-      await Promise.race([sleep(200), this.#printSignal.promise]);
+      await this.#waitPrintOr(200);
     }
   }
 
@@ -1976,20 +2017,39 @@ export class ClientBridge {
     if (!this.running) throw new Error("no client running; call game_launch first");
   }
 
-  /** Run a command: through /connect when attached (structured status), else the script debugger (prints). */
-  async command(commandLine: string, via: "auto" | "connect" | "debugger" = "auto"): Promise<CommandOutput> {
+  /**
+   * Run a command: through /connect when attached (structured status), else through the attached in-game agent's
+   * `engine.command` when the line fits (`<= 1000` chars, single line; falls back seamlessly to the script debugger
+   * when the agent cannot dispatch it), else the script debugger (prints).
+   */
+  async command(commandLine: string, via: "auto" | "connect" | "debugger" | "engine" = "auto"): Promise<CommandOutput> {
     this.#requireRunning();
     const command = commandLine.replace(/^\//, "");
     const connect = this.#connect;
-    // A `/connect` command reaches the game's server as a command request, which kicks the player when it is over
-    // MAX_COMMAND_CHARS: such a line goes through the script debugger, which has no such limit.
+    // A `/connect` or `engine.command` request is limited to MAX_COMMAND_CHARS (the game kicks the player over it):
+    // longer lines go through the script debugger, which has no such limit.
     const long = commandTooLong(command);
     if (via === "connect" && long) throw new Error(`${COMMAND_TOO_LONG}: send it through the script debugger (via: debugger)`);
+    if (via === "engine") {
+      if (long) throw new Error(`${COMMAND_TOO_LONG}: send it through the script debugger (via: debugger)`);
+      if (/[\r\n]/.test(command)) throw new Error("a command cannot contain a newline");
+      if (!engine.attached) throw new Error("in-game agent not attached");
+      const r = await engine.command(command);
+      if (r.ok) return { command, via: "engine", ok: r.value.success !== false, output: r.value.message ? [r.value.message] : [] };
+      if (r.reason === "command_failed") return { command, via: "engine", ok: false, output: r.message ? [r.message] : [] };
+      throw new Error(r.message);
+    }
     const useConnect = via === "connect" || (via === "auto" && !long && connect !== undefined && connect.clients().length > 0);
     if (useConnect) {
       if (!connect || connect.clients().length === 0) throw new Error("no /connect client attached");
       const r: CommandResult = await connect.command(command);
       return { command, via: "connect", ok: r.ok, output: r.statusMessage ? [r.statusMessage] : [], statusCode: r.statusCode, body: r.body };
+    }
+    if (via === "auto" && !long && !/[\r\n]/.test(command) && command.trim().length > 0 && engine.attached) {
+      const r = await engine.command(command).catch(() => undefined);
+      if (r?.ok) return { command, via: "engine", ok: r.value.success !== false, output: r.value.message ? [r.value.message] : [] };
+      if (r && r.reason === "command_failed") return { command, via: "engine", ok: false, output: r.message ? [r.message] : [] };
+      // Agent unreachable, anchor missing, not in world, or origin not primed: fall back seamlessly to the script debugger.
     }
     const session = this.#session;
     if (!session || session.closed) throw new Error("script debugger not attached");
@@ -1998,19 +2058,103 @@ export class ClientBridge {
     const echo = await this.waitForPrint((p) => p.message.includes(`Executing command [${command}]`), 10_000, since);
     // Output follows the echo; stop after a quiet gap. Only the command's own lines extend it: the helper's traffic
     // (a `play` run sends queries four times a second, each with an echo, a confirmation and a reply) never lets it go quiet.
-    let last = echo.seq;
-    let quietUntil = Date.now() + 600;
-    const deadline = Date.now() + 5_000;
-    while (Date.now() < quietUntil && Date.now() < deadline) {
-      await sleep(100);
+    const last = await this.#waitQuiet(echo.seq, 600, 400, 5_000);
+    const output = this.#prints.filter((p) => p.seq > echo.seq && p.seq <= last && !helperTraffic(p.message)).map((p) => p.message.trim());
+    return { command, via: "debugger", ok: debuggerCommandOk(output, await this.#failureMatcher()), output };
+  }
+
+  /** Wait after `fromSeq` until non-helper prints go quiet (`quietMs`, extended by `extendMs`, capped at `maxQuietMs`). */
+  async #waitQuiet(fromSeq: number, quietMs: number, extendMs: number, maxQuietMs: number): Promise<number> {
+    let last = fromSeq;
+    let quietUntil = Date.now() + quietMs;
+    const deadline = Date.now() + maxQuietMs;
+    for (;;) {
       if (this.#printSeq > last) {
         const seen = last;
         last = this.#printSeq;
-        if (this.#prints.some((p) => p.seq > seen && !helperTraffic(p.message))) quietUntil = Date.now() + 400;
+        if (this.#prints.some((p) => p.seq > seen && !helperTraffic(p.message))) quietUntil = Date.now() + extendMs;
       }
+      const remaining = Math.min(quietUntil, deadline) - Date.now();
+      if (remaining <= 0) break;
+      await this.#waitPrintOr(remaining);
     }
-    const output = this.#prints.filter((p) => p.seq > echo.seq && p.seq <= last && !helperTraffic(p.message)).map((p) => p.message.trim());
-    return { command, via: "debugger", ok: debuggerCommandOk(output, await this.#failureMatcher()), output };
+    return last;
+  }
+
+  /**
+   * Run several commands in order. When running multiple commands over the script debugger (no `/connect` and no
+   * `engine.command`), pipelines them in sequence with a single trailing quiet wait instead of waiting 600 ms+ between
+   * every command, slicing collected output between `Executing command [<cmd>]` markers (falling back to sequential if
+   * markers do not align cleanly).
+   */
+  async commands(
+    list: readonly string[],
+    via: "auto" | "connect" | "debugger" | "engine" = "auto",
+    timing: Partial<CommandBatchTiming> = {},
+  ): Promise<CommandBatch> {
+    const sequential = () => runCommandBatch(list, (line) => this.command(line, via));
+    if (list.length <= 1 || !this.running) return sequential();
+    if (via === "connect" || via === "engine") return sequential();
+    if (via === "auto" && ((this.#connect !== undefined && this.#connect.clients().length > 0) || engine.attached)) {
+      return sequential();
+    }
+    const session = this.#session;
+    if (!session || session.closed) return sequential();
+    const normalized = list.map((line) => line.replace(/^\//, ""));
+    // `reload` commands can reset the debugger socket mid-batch: keep them sequential.
+    if (normalized.some((c) => /^reload(?:\s|$)/i.test(c))) return sequential();
+
+    const t: CommandBatchTiming = {
+      echoTimeoutMs: Math.max(10_000, normalized.length * 1_000),
+      quietMs: 600,
+      extendMs: 400,
+      maxQuietMs: 5_000,
+      ...timing,
+    };
+    const since = this.#printSeq;
+    for (const cmd of normalized) session.command(cmd);
+
+    const align = (): { status: "waiting" | "aligned" | "misaligned"; echoes: PrintEvent[] } => {
+      const candidates = this.#prints.filter((p) => p.seq > since && !helperTraffic(p.message) && p.message.includes("Executing command ["));
+      for (let i = 0; i < Math.min(candidates.length, normalized.length); i++) {
+        if (!candidates[i]!.message.includes(`Executing command [${normalized[i]}]`)) {
+          return { status: "misaligned", echoes: [] };
+        }
+      }
+      if (candidates.length > normalized.length) return { status: "misaligned", echoes: [] };
+      if (candidates.length === normalized.length) return { status: "aligned", echoes: candidates };
+      return { status: "waiting", echoes: candidates };
+    };
+
+    const echoDeadline = Date.now() + t.echoTimeoutMs;
+    let echoes: PrintEvent[] | undefined;
+    for (;;) {
+      const check = align();
+      if (check.status === "aligned") {
+        echoes = check.echoes;
+        break;
+      }
+      if (check.status === "misaligned" || session.closed || Date.now() >= echoDeadline) break;
+      await this.#waitPrintOr(Math.min(200, Math.max(1, echoDeadline - Date.now())));
+    }
+    if (!echoes) return sequential();
+
+    const lastEcho = echoes[echoes.length - 1]!;
+    const last = await this.#waitQuiet(lastEcho.seq, t.quietMs, t.extendMs, t.maxQuietMs);
+    // Re-check that no extra unexpected command echo interleaved during the quiet window.
+    const finalCheck = align();
+    if (finalCheck.status !== "aligned") return sequential();
+
+    const matcher = await this.#failureMatcher();
+    const results: CommandOutput[] = normalized.map((command, i) => {
+      const startSeq = finalCheck.echoes[i]!.seq;
+      const endSeq = i + 1 < normalized.length ? finalCheck.echoes[i + 1]!.seq : last + 1;
+      const output = this.#prints
+        .filter((p) => p.seq > startSeq && p.seq < endSeq && !helperTraffic(p.message))
+        .map((p) => p.message.trim());
+      return { command, via: "debugger", ok: debuggerCommandOk(output, matcher), output };
+    });
+    return formatCommandBatch(results);
   }
 
   #failureMatcher(): Promise<FailureMatcher> {
@@ -2290,7 +2434,7 @@ export class ClientBridge {
     this.#packs = deployment.packs;
     for (const dir of deployment.owned) if (!this.#deployed.includes(dir)) this.#deployed.push(dir);
     this.#deployDiagnostics = deployment.diagnostics;
-    this.#indexed = await indexProjectPacks(this.project, this.install.sharedComMojang);
+    this.#indexed = await indexProjectPacks(this.project, this.install.sharedComMojang, deployment.packs);
     return { redeployed: deployment.copied, diagnostics: deployment.diagnostics };
   }
 
@@ -2312,6 +2456,8 @@ export class ClientBridge {
     const started = Date.now();
     const { redeployed, diagnostics: deployDiagnostics } = await this.#redeploy();
     const before = { printSeq: this.#printSeq, ...(this.#logCursor ? { log: this.#logCursor } : {}) };
+    const icon = join(this.world.dir, ICON_FILE);
+    const hadIcon = await stat(icon).then(() => true, () => false);
     const quitAt = Date.now();
     const quit = await this.#saveAndQuit(state);
     if (!quit?.saved) throw new Error(`Save & Quit did not work, so the world is still open: ${quit?.detail ?? "the game shows no world"}`);
@@ -2319,26 +2465,29 @@ export class ClientBridge {
     this.#helperUp = false;
     // Save & Quit writes a new world_icon.jpeg (the last view), which the Play screen's tile shows: the walk back finds
     // the tile by that picture, so it waits for the file to be rewritten first (mtimes have 1 s steps on some disks).
-    const icon = join(this.world.dir, ICON_FILE);
-    for (let waited = 0; waited < ICON_REWRITE_WAIT_MS; waited += 250) {
+    // When no icon existed before Save & Quit, cap the wait early so absent icons do not burn the full 10 s.
+    const iconWaitMs = hadIcon ? ICON_REWRITE_WAIT_MS : 2_000;
+    for (let waited = 0; waited < iconWaitMs; waited += 250) {
       const written = await stat(icon).then((s) => s.mtimeMs >= quitAt - 1000, () => false);
       if (written) break;
-      await sleep(250);
+      if (waited + 250 < iconWaitMs) await sleep(250);
     }
     // A step handed over by an earlier walk is stale now: this walk hands over its own when it needs the user.
     const handedOver = (m: string) => m.startsWith(OPEN_YOURSELF) || m.startsWith(WORLD_DIALOG);
-    const entered = () => {
+    const entered = async () => {
       this.#ready = true;
       this.#helperUp = true;
       this.#manual = this.#manual.filter((m) => !handedOver(m));
       this.#userStep = undefined;
+      await this.#attachConnect();
+      await this.#lockInput(signal);
     };
     this.#manual = this.#manual.filter((m) => !handedOver(m));
     this.#userStep = undefined;
     const back = await this.#returnToWorld(timeoutMs);
     if (!back.recovered) {
       // The step is the user's (a dialog, a tile that cannot be told apart): game_status turns ready once they did it.
-      if (this.#userStep !== undefined) this.#waitForWorld(BACKGROUND_WAIT_MS, before.printSeq, signal).then(entered, () => undefined);
+      if (this.#userStep !== undefined) this.#waitForWorld(BACKGROUND_WAIT_MS, before.printSeq, signal).then(() => entered(), () => undefined);
       throw new Error(
         `left the world with Save & Quit, but the way back into "${this.world.name}" did not work (${back.reason ?? "unknown"}; ` +
           `last screen: ${currentScreen(back.screens)}; pressed: ${back.steps.join(" → ") || "nothing"}). ` +
@@ -2346,7 +2495,7 @@ export class ClientBridge {
       );
     }
     await untilStopped(this.#waitForWorld(timeoutMs, before.printSeq, signal), signal);
-    entered();
+    await entered();
     await sleep(1000);
     const { diagnostics } = await this.logs(before);
     return {
@@ -2466,8 +2615,9 @@ export class ClientBridge {
     const install = this.install ?? (await findInstall());
     const game = this.#attached;
     const attached = game !== undefined || (this.launchState === undefined && (await readLaunchState())?.attached === true);
-    // The bridge's live channel keys are recorded with the user's settings: put back here, live while the agent answers.
-    const restoredSettings = await restoreGameSettings({ install }).catch(() => ({}));
+    // The bridge's live channel keys are recorded with the user's settings: put back live while the agent answers,
+    // and write options.txt after the game has exited so a shutting-down game cannot overwrite the restored file.
+    const restoredLiveSettings = await restoreGameSettings({ install, phase: "live" }).catch(() => ({}));
     const agentUsed = attached && engine.attached;
     const userWorld = !attached && this.world?.how === "user" ? this.world : undefined;
     const quit = userWorld && this.launchState && this.running ? await this.#saveAndQuit(this.launchState) : undefined;
@@ -2505,16 +2655,31 @@ export class ClientBridge {
     this.closeDebugger();
     await this.#connect?.stop();
     this.#connect = undefined;
+    const restoredFileSettings = await restoreGameSettings({ install, phase: "file" }).catch(() => ({}));
+    const restoredSettings = { ...restoredLiveSettings, ...restoredFileSettings };
     const restoredOptions = await restoreOptions();
     if (attached) await detachState();
     this.#attached = undefined;
     const packs = this.#packs;
     this.launchState = undefined;
+    this.world = undefined;
+    this.project = undefined;
     this.#ready = false;
     this.#helperUp = false;
     this.#helperStep = undefined;
+    this.#manual = [];
+    this.#connectStep = undefined;
+    this.#connectMethod = undefined;
+    this.#connectWanted = false;
+    this.#inputLock = undefined;
+    this.#lockTried = false;
     this.#packs = [];
     this.#indexed = [];
+    this.#deployDiagnostics = [];
+    this.#joinRecovery = undefined;
+    this.#entry = undefined;
+    this.#worldNote = undefined;
+    this.#prunedWorlds = [];
     this.#streamEvery = undefined;
     this.#joinCursor = undefined;
     this.#joinState = NO_JOIN_YET;
@@ -2526,6 +2691,7 @@ export class ClientBridge {
     }
     this.#controller = undefined;
     this.#latestState = undefined;
+    this.#latestEntities = undefined;
     const notes: string[] = [];
     if (quit?.saved) notes.push(`${userWorld?.name} was saved with Save & Quit before the stop`);
     else if (quit) notes.push(`Save & Quit did not work (${quit.detail}), so the game was stopped in ${userWorld?.name}: changes from about the last minute may be lost`);

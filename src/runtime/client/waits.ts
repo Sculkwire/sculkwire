@@ -60,8 +60,13 @@ export interface WaitDeps {
   query(kind: string, params: Record<string, unknown>, timeoutMs?: number): Promise<unknown>;
   logMark(): Promise<LogCursor>;
   logs(cursor: LogCursor, advance: boolean): Promise<{ diagnostics: Diagnostic[]; text: string; cursor: LogCursor }>;
+  /** Optional fallback reader (a fresh `EngineLogReader` per wait so `game_log`'s cursor is untouched). */
+  engineLog?: () => {
+    mark(): Promise<void>;
+    read(file: { diagnostics: Diagnostic[]; text: string; cursor: LogCursor }): Promise<{ diagnostics: Diagnostic[]; text: string }>;
+  };
   now?: () => number;
-  sleep?: (ms: number) => Promise<void>;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 /** Throw when the helper pack cannot answer: no game, or its scripts are not (or no longer) answering. */
@@ -85,20 +90,24 @@ export async function readEvents(deps: WaitDeps, opts: { since?: number | "now";
 }
 
 /** Wait until `condition` holds or `timeoutMs` (clamped to WAIT_MAX_MS) passes. */
-export async function waitUntil(deps: WaitDeps, condition: WaitCondition, timeoutMs = WAIT_DEFAULT_MS): Promise<WaitResult> {
+export async function waitUntil(deps: WaitDeps, condition: WaitCondition, timeoutMs = WAIT_DEFAULT_MS, signal?: AbortSignal): Promise<WaitResult> {
+  signal?.throwIfAborted();
   const timeout = Math.max(0, Math.min(WAIT_MAX_MS, timeoutMs));
-  if (condition.kind === "log") return waitForLog(deps, condition, timeout);
+  if (condition.kind === "log") return waitForLog(deps, condition, timeout, signal);
   requireHelper(deps);
   const now = deps.now ?? Date.now;
   const start = now();
   // The helper checks every tick and answers once; the host only bounds how long it listens for that answer.
   const abort = new AbortController();
+  const onAbort = () => abort.abort(signal?.reason);
+  signal?.addEventListener("abort", onAbort, { once: true });
   const hostDeadline = delay(timeout + REPLY_GRACE_MS, "late" as const, { signal: abort.signal });
   try {
     const reply = await Promise.race([deps.query("wait", { condition, timeoutMs: timeout }, timeout + REPLY_GRACE_MS + 1_000), hostDeadline]);
     if (reply === "late") return { met: false, timedOut: true, elapsedMs: now() - start, observed: null };
     return reply as WaitResult;
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     abort.abort();
     hostDeadline.catch(() => {});
   }
@@ -126,22 +135,28 @@ export function matchLog(read: { diagnostics: readonly Diagnostic[]; text: strin
 
 /**
  * The `log` condition: content-log entries and script prints written after this call, read every LOG_POLL_MS with a
- * cursor of its own, so game_log still reports them afterwards.
+ * cursor of its own, so game_log still reports them afterwards. Falls back to `deps.engineLog` when the content-log
+ * file is not active.
  */
-async function waitForLog(deps: WaitDeps, c: Extract<WaitCondition, { kind: "log" }>, timeout: number): Promise<WaitResult> {
+async function waitForLog(deps: WaitDeps, c: Extract<WaitCondition, { kind: "log" }>, timeout: number, signal?: AbortSignal): Promise<WaitResult> {
   const re = logPattern(c.pattern);
   const now = deps.now ?? Date.now;
-  const sleep = deps.sleep ?? ((ms: number) => delay(ms));
+  const sleep = deps.sleep ?? ((ms: number, sig?: AbortSignal) => delay(ms, undefined, sig ? { signal: sig } : undefined));
   const start = now();
+  signal?.throwIfAborted();
   let cursor = await deps.logMark();
+  const reader = deps.engineLog?.();
+  if (reader) await reader.mark();
   // No log file yet: what the first read returns is the log so far, not news.
   if (!cursor.log) cursor = (await deps.logs(cursor, false)).cursor;
   for (;;) {
-    const read = await deps.logs(cursor, false);
-    cursor = read.cursor;
+    signal?.throwIfAborted();
+    const fileRead = await deps.logs(cursor, false);
+    cursor = fileRead.cursor;
+    const read = reader ? await reader.read(fileRead) : fileRead;
     const observed = matchLog(read, re, c.errorsOnly === true);
     if (observed !== undefined) return { met: true, timedOut: false, elapsedMs: now() - start, observed };
     if (now() - start >= timeout) return { met: false, timedOut: true, elapsedMs: now() - start, observed: null };
-    await sleep(LOG_POLL_MS);
+    await sleep(LOG_POLL_MS, signal);
   }
 }

@@ -770,6 +770,58 @@ describe("join recovery through the agent's UI", () => {
     expect(game.clock).toBeLessThan(60_000);
   });
 
+  it("walks keyboard focus immediately without waiting 8 s when ui.click refuses with 'not reading the mouse'", async () => {
+    const game = uiOnly({ start: "play" });
+    const io = game.io();
+    const origUi = io.ui!;
+    let focusStartedAt: number | undefined;
+    let clickedAt: number | undefined;
+    io.ui = (sleep) => {
+      const u = origUi(sleep)!;
+      return {
+        ...u,
+        click: async () => {
+          clickedAt = game.clock;
+          throw new Error("the game is not reading the mouse in the background");
+        },
+        key: async (k) => {
+          if (focusStartedAt === undefined) focusStartedAt = game.clock;
+          await u.key(k);
+        },
+      };
+    };
+    const result = await recoverJoin(io, { ...start, timeoutMs: 40_000 });
+    expect(result.recovered).toBe(false);
+    expect(clickedAt).toBeDefined();
+    expect(focusStartedAt).toBeDefined();
+    // Immediate retry on the next iteration instead of burning OPEN_PATIENCE_MS (8000 ms).
+    expect((focusStartedAt ?? 99_999) - (clickedAt ?? 0)).toBeLessThan(1_000);
+  });
+
+  it("takes the join-error evidence screenshot only when join.failed is true", async () => {
+    const labels: string[] = [];
+    const wrap = (game: FakeGame) => {
+      const io = game.io();
+      const orig = io.screenshot;
+      io.screenshot = async (label) => {
+        labels.push(label);
+        return orig(label);
+      };
+      return io;
+    };
+    const normal = uiOnly({ start: "play" });
+    const rNormal = await recoverJoin(wrap(normal), start);
+    expect(rNormal.recovered).toBe(true);
+    expect(labels).not.toContain("join-error");
+
+    labels.length = 0;
+    const failed = uiOnly({ start: "disconnect", afterBackToMenu: "rejoin" });
+    const rFailed = await recoverJoin(wrap(failed), { ...start, join: { failed: true, joined: false, attempts: 1, lines: ["LoginPacket failed validation"] } });
+    expect(rFailed.recovered).toBe(true);
+    expect(labels).toContain("join-error");
+    expect(rFailed.screenshot).toBe("/tmp/join-error.png");
+  });
+
   it("reads the keyboard focus ring, tells whether it sits on the tile's open button, and which arrow moves it there", () => {
     const width = 400;
     const height = 300;
@@ -1056,11 +1108,12 @@ describe("Save & Quit before a stop", () => {
     expect(game.clock).toBeGreaterThanOrEqual(4000);
   });
 
-  it("presses Save & Quit by its name through the agent's UI, never the store entry next to it", async () => {
+  it("presses Save & Quit by its name through the agent's UI without waiting the coordinate-click settle, never the store entry next to it", async () => {
     const { game, screens } = inWorld({ ui: true, quiet: true });
     const result = await leaveWorld(game.io(), { screens });
     expect(result.left).toBe(true);
     expect(game.inputs).toEqual(["ui:key Escape", "ui:press button.save_and_quit"]);
+    expect(game.clock).toBeLessThan(1_000);
   });
 
   it("gives up without pressing or clicking anything, and never sends Return, when the pause menu lists no Save & Quit control and shows no focus", async () => {

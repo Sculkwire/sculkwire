@@ -23,28 +23,37 @@ export interface LogPosition {
 const CONTENT_LOG = /^ContentLog.*\.txt$/;
 const DEBUG_LOG = /^Debug_Log.*\.txt$/;
 
-/** Newest file in the logs directory whose name matches `pattern`, by modification time. */
-async function latestLog(logsDir: string, pattern: RegExp): Promise<string | undefined> {
+/** Newest file in the logs directory whose name matches `pattern`, by modification time, with its size. */
+async function latestLog(logsDir: string, pattern: RegExp): Promise<{ file: string; size: number } | undefined> {
   let names: string[];
   try {
     names = await readdir(logsDir);
   } catch {
     return undefined;
   }
-  let best: { file: string; mtime: number } | undefined;
-  for (const n of names) {
-    if (!pattern.test(n)) continue;
-    const file = join(logsDir, n);
-    const s = await stat(file);
-    if (!best || s.mtimeMs > best.mtime) best = { file, mtime: s.mtimeMs };
+  const matching = names.filter((n) => pattern.test(n));
+  if (matching.length === 0) return undefined;
+  const stats = await Promise.all(
+    matching.map(async (n) => {
+      const file = join(logsDir, n);
+      try {
+        const s = await stat(file);
+        return { file, mtime: s.mtimeMs, size: s.size };
+      } catch {
+        return undefined;
+      }
+    }),
+  );
+  let best: { file: string; mtime: number; size: number } | undefined;
+  for (const s of stats) {
+    if (s && (!best || s.mtime > best.mtime)) best = s;
   }
-  return best?.file;
+  return best ? { file: best.file, size: best.size } : undefined;
 }
 
 async function endOf(logsDir: string, pattern: RegExp): Promise<LogPosition | undefined> {
-  const file = await latestLog(logsDir, pattern);
-  if (!file) return undefined;
-  return { file, offset: (await stat(file)).size };
+  const latest = await latestLog(logsDir, pattern);
+  return latest ? { file: latest.file, offset: latest.size } : undefined;
 }
 
 /** Current end of the newest content log: entries after this position are "new". */
@@ -74,10 +83,10 @@ export async function readDebugLogSince(logsDir: string, from?: LogPosition): Pr
 }
 
 async function readLogSince(logsDir: string, pattern: RegExp, from?: LogPosition): Promise<{ text: string; end: LogPosition | undefined }> {
-  const file = await latestLog(logsDir, pattern);
-  if (!file) return { text: "", end: undefined };
+  const latest = await latestLog(logsDir, pattern);
+  if (!latest) return { text: "", end: undefined };
+  const { file, size } = latest;
   const start = from && from.file === file ? from.offset : 0;
-  const size = (await stat(file)).size;
   if (size <= start) return { text: "", end: { file, offset: start } };
   const fh = await open(file, "r");
   try {
@@ -239,13 +248,28 @@ export async function deployedPackFolders(comMojang: string): Promise<Map<string
  * Index the project's packs, each tagged with the folder it is deployed under in the client (by uuid). A lang-key
  * manifest name is resolved first, because the game names packs in its messages by the translated name.
  */
-export async function indexProjectPacks(projectRoot: string, sharedComMojang: string): Promise<IndexedPack[]> {
-  const layout = await discoverProject(projectRoot);
-  const folders = await deployedPackFolders(sharedComMojang);
+export async function indexProjectPacks(
+  projectRoot: string,
+  sharedComMojang: string,
+  deployed?: readonly { uuid: string; folder?: string; name?: string }[],
+): Promise<IndexedPack[]> {
+  const [layout, folders] = await Promise.all([
+    discoverProject(projectRoot),
+    deployed
+      ? Promise.resolve(new Map(deployed.filter((d) => d.folder).map((d) => [d.uuid.toLowerCase(), d.folder!])))
+      : deployedPackFolders(sharedComMojang),
+  ]);
+  const names = deployed ? new Map(deployed.filter((d) => d.name).map((d) => [d.uuid.toLowerCase(), d.name!])) : undefined;
   return Promise.all(
     layout.packs.map(async (p: PackInfo) => {
-      const pack = p.name ? { ...p, name: await packDisplayName(p.name, [p.dir]) } : p;
-      return indexPack(pack, pack.uuid ? folders.get(pack.uuid.toLowerCase()) : undefined);
+      const uuid = p.uuid?.toLowerCase();
+      const resolvedName = uuid ? names?.get(uuid) : undefined;
+      const pack = resolvedName
+        ? { ...p, name: resolvedName }
+        : p.name
+          ? { ...p, name: await packDisplayName(p.name, [p.dir]) }
+          : p;
+      return indexPack(pack, uuid ? folders.get(uuid) : undefined);
     }),
   );
 }

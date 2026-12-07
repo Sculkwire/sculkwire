@@ -119,6 +119,7 @@ describe("settings from options.txt", () => {
     const { install, record } = await fixture();
     const deps = { install, session: detached(), record };
     expect(await setSetting("websockets_enabled", "0", deps)).toMatchObject({ ok: false, reason: "invalid_params", message: expect.stringContaining("bridge") });
+    expect(await setSetting("gfx_fullscreen", "0", deps)).toMatchObject({ ok: false, reason: "invalid_params", message: expect.stringContaining("bridge") });
     expect(await setSetting("not_an_option", "1", deps)).toMatchObject({ ok: false, message: expect.stringContaining("only options the game already saved") });
     expect(existsSync(record)).toBe(false);
   });
@@ -203,6 +204,31 @@ describe("settings through an agent", () => {
     // No agent attached and no options.txt left: neither route can restore anything.
     expect(await restoreGameSettings({ install: gone, session: detached(), record })).toEqual({});
     expect(JSON.parse(readFileSync(record, "utf8"))).toEqual({ settings: { gfx_viewdistance: { previous: 24, source: "engine" } } });
+  });
+
+  it("can restore live settings without touching options.txt or the record, then restore the file separately", async () => {
+    const { install, record, options } = await fixture("gfx_viewdistance:384\n");
+    const edits: [string, SettingValue][] = [];
+    const session = attached({ edits });
+    await setSetting("gfx_viewdistance", 48, { install, session, record });
+    writeFileSync(options, "gfx_viewdistance:768\n");
+
+    // Live phase restores through the agent and keeps the pending record for after the game exits.
+    const liveRestored = await restoreGameSettings({ install, session, record, phase: "live" });
+    expect(liveRestored).toEqual({ gfx_viewdistance: 24 });
+    expect(edits).toEqual([
+      ["gfx_viewdistance", 48],
+      ["gfx_viewdistance", 24],
+    ]);
+    expect(readFileSync(options, "utf8")).toContain("gfx_viewdistance:768");
+    expect(existsSync(record)).toBe(true);
+
+    // File phase writes options.txt without calling the agent again and removes the record.
+    const fileRestored = await restoreGameSettings({ install, session, record, phase: "file" });
+    expect(fileRestored).toEqual({ gfx_viewdistance: 24 });
+    expect(edits).toHaveLength(2);
+    expect(readFileSync(options, "utf8")).toContain("gfx_viewdistance:384");
+    expect(existsSync(record)).toBe(false);
   });
 });
 

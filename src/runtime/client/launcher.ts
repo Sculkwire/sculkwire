@@ -12,7 +12,7 @@
 import { errorMessage } from "../../core/errors.ts";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
-import { mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { dataDir } from "../../core/paths.ts";
@@ -152,22 +152,31 @@ export async function gamePids(install?: ClientInstall): Promise<number[]> {
   // Proton runs the game with WINEPREFIX=<prefix>/pfx/, where `pfx` links back to the prefix: compare real paths.
   const prefixPath = install ? winePrefix(install.appData) : undefined;
   const prefix = prefixPath ? await realpath(prefixPath).catch(() => prefixPath) : undefined;
+  const exeSuffix = GAME_EXE.toLowerCase();
+  const pidNames = (await readdir("/proc")).filter((name) => /^\d+$/.test(name));
   const out: number[] = [];
-  for (const name of await readdir("/proc")) {
-    if (!/^\d+$/.test(name)) continue;
-    try {
-      const cmd = await readFile(`/proc/${name}/cmdline`, "utf8");
-      const argv0 = cmd.split("\0")[0] ?? "";
-      if (!argv0.toLowerCase().endsWith(GAME_EXE.toLowerCase())) continue;
-      if (prefix) {
-        const env = await readFile(`/proc/${name}/environ`, "utf8");
-        const wp = /(?:^|\0)WINEPREFIX=([^\0]*)/.exec(env)?.[1];
-        if (wp && (await realpath(wp).catch(() => wp.replace(/\/+$/, ""))) !== prefix) continue;
-      }
-      out.push(Number(name));
-    } catch {
-      // process gone
-    }
+  const BATCH = 64;
+  for (let i = 0; i < pidNames.length; i += BATCH) {
+    const batch = pidNames.slice(i, i + BATCH);
+    const hits = await Promise.all(
+      batch.map(async (name): Promise<number | undefined> => {
+        try {
+          const cmd = await readFile(`/proc/${name}/cmdline`, "utf8");
+          const argv0 = cmd.split("\0")[0] ?? "";
+          if (!argv0.toLowerCase().endsWith(exeSuffix)) return undefined;
+          if (prefix) {
+            const env = await readFile(`/proc/${name}/environ`, "utf8");
+            const wp = /(?:^|\0)WINEPREFIX=([^\0]*)/.exec(env)?.[1];
+            if (wp && (await realpath(wp).catch(() => wp.replace(/\/+$/, ""))) !== prefix) return undefined;
+          }
+          return Number(name);
+        } catch {
+          // process gone
+          return undefined;
+        }
+      }),
+    );
+    for (const pid of hits) if (pid !== undefined) out.push(pid);
   }
   return out;
 }
@@ -793,17 +802,36 @@ export async function sendInput(state: LaunchState, input: InputAction): Promise
   return "gamescope";
 }
 
-/** Wait until a file another process writes has a stable non-zero size. */
-async function waitForFile(path: string, what: string): Promise<{ path: string; bytes: number }> {
-  let prev = -1;
-  const deadline = Date.now() + 15_000;
-  while (Date.now() < deadline) {
-    const size = existsSync(path) ? (await stat(path)).size : 0;
-    if (size > 0 && size === prev) return { path, bytes: size };
-    prev = size;
-    await sleep(250);
+/** Standard 12-byte PNG `IEND` chunk with its CRC: its presence at EOF proves the PNG is completely written. */
+const PNG_IEND = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+
+async function hasPngEnd(path: string, size: number): Promise<boolean> {
+  if (size < PNG_IEND.length) return false;
+  const fh = await open(path, "r");
+  try {
+    const tail = Buffer.allocUnsafe(PNG_IEND.length);
+    const { bytesRead } = await fh.read(tail, 0, PNG_IEND.length, size - PNG_IEND.length);
+    return bytesRead === PNG_IEND.length && tail.equals(PNG_IEND);
+  } finally {
+    await fh.close();
   }
-  throw new Error(`${what} did not write ${path} within 15 s`);
+}
+
+/** Wait until a file another process writes is complete (PNG `IEND` trailer, else a stable non-zero size). */
+export async function waitForFile(path: string, what: string, timeoutMs = 15_000): Promise<{ path: string; bytes: number }> {
+  let prev = -1;
+  const isPng = path.toLowerCase().endsWith(".png");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const size = await stat(path).then((s) => s.size, () => 0);
+    if (size > 0) {
+      if (isPng && (await hasPngEnd(path, size).catch(() => false))) return { path, bytes: size };
+      if (size === prev) return { path, bytes: size };
+    }
+    prev = size;
+    await sleep(50);
+  }
+  throw new Error(`${what} did not write ${path} within ${Math.round(timeoutMs / 1000)} s`);
 }
 
 /**
@@ -818,8 +846,11 @@ export async function screenshot(state: LaunchState, path: string): Promise<{ pa
     return waitForFile(path, "gamescope");
   }
   if (process.platform === "win32") {
-    await windowsScreenshot(path, gamePidOf(state));
-    return waitForFile(path, "the screenshot helper");
+    const pid = gamePidOf(state);
+    await windowsScreenshot(path, pid, helpers.get(pid));
+    const bytes = await stat(path).then((s) => s.size, () => 0);
+    if (bytes === 0) throw new Error(`the screenshot helper did not write ${path}`);
+    return { path, bytes };
   }
   throw new Error(
     "screenshots need window or off-screen mode on Linux, or Windows; a plain Linux/macOS desktop window cannot be captured in the background",

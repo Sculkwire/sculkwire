@@ -79,23 +79,40 @@ function solveElevation(b: Ballistics, horizontal: number, height: number): { el
     const f = flightTo(b, deg, horizontal);
     return f ? f.height - height : Number.NEGATIVE_INFINITY;
   };
-  // Scan upwards to the first elevation that passes at or above the point: the height there rises with elevation
-  // until the angle of longest reach, so this is the lower solution.
-  let lo = -89;
-  if (miss(lo) >= 0) return { elevation: lo, ticks: flightTo(b, lo, horizontal)?.ticks ?? 0 };
-  for (let deg = -88.5; deg <= 89; deg += 0.5) {
+  const bisect = (low: number, high: number) => {
+    let a = low;
+    let c = high;
+    for (let i = 0; i < 24; i++) {
+      const mid = (a + c) / 2;
+      if (miss(mid) >= 0) c = mid;
+      else a = mid;
+    }
+    const f = flightTo(b, c, horizontal);
+    return f ? { elevation: c, ticks: f.ticks } : null;
+  };
+  // Gravity only pulls down, so no elevation below the straight line to the target can reach it. Scan upwards in 2°
+  // steps to bracket the lower (flatter) solution, refining around the peak if a grazing band near max range is narrower.
+  let lo = Math.max(-89, Math.min(89, (Math.atan2(height, horizontal) * 180) / Math.PI));
+  const f0 = flightTo(b, lo, horizontal);
+  if (f0 && f0.height >= height) return { elevation: lo, ticks: f0.ticks };
+  let bestDeg = lo;
+  let bestMiss = f0 ? f0.height - height : Number.NEGATIVE_INFINITY;
+  while (lo < 89) {
+    const deg = Math.min(89, lo + 2);
     const m = miss(deg);
-    if (m >= 0) {
-      let hi = deg;
-      for (let i = 0; i < 40; i++) {
-        const mid = (lo + hi) / 2;
-        if (miss(mid) >= 0) hi = mid;
-        else lo = mid;
-      }
-      const f = flightTo(b, hi, horizontal);
-      return f ? { elevation: hi, ticks: f.ticks } : null;
+    if (m >= 0) return bisect(lo, deg);
+    if (m > bestMiss) {
+      bestMiss = m;
+      bestDeg = deg;
     }
     lo = deg;
+  }
+  if (Number.isFinite(bestMiss)) {
+    let prev = Math.max(-89, bestDeg - 2);
+    for (let deg = prev + 0.5; deg <= Math.min(89, bestDeg + 2); deg += 0.5) {
+      if (miss(deg) >= 0) return bisect(prev, deg);
+      prev = deg;
+    }
   }
   return null;
 }

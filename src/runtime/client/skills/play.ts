@@ -8,6 +8,7 @@
  * its check, never by assumption. A step the built-in checks cannot verify runs until the time limit.
  */
 import { realClock, type Clock } from "../clock.ts";
+import type { InputTakeover } from "../inputprovider.ts";
 import type { PlayerController } from "../player.ts";
 import type { ActionResult, EntityInfo, Loadout, PlayerAction, PlayerState, RespawnOutcome } from "../types.ts";
 import { errorMessage } from "../../../core/errors.ts";
@@ -61,6 +62,8 @@ export interface PlayEnvironment {
   respawn?(): Promise<RespawnOutcome>;
   /** The loop's waits between decisions (default the real clock; tests pass a fake one). */
   clock?: Clock;
+  /** User takeover hook (F9 or focus loss): active task steps abort cleanly when the user takes control. */
+  takeover?: InputTakeover;
 }
 
 export const PLAY_DEFAULT_DURATION_MS = 30_000;
@@ -215,6 +218,8 @@ interface RunningTask {
   ctrl: AbortController;
   promise: Promise<TaskStepResult>;
   done: boolean;
+  takenOver: boolean;
+  offTakeover?: () => void;
 }
 
 /** A death not by the player: the dead mob's type and its killer's. */
@@ -384,6 +389,7 @@ export async function play(
     const t = task;
     if (!t) return undefined;
     task = undefined;
+    t.offTakeover?.();
     if (!t.done) t.ctrl.abort(new Error(why));
     const r = await t.promise;
     record(r);
@@ -480,19 +486,21 @@ export async function play(
         const doing = running?.step.action ?? (task ? `task step ${stepLabel(planSteps[idx] as PlanStep)}` : "nothing");
         logEvent(stats, `hurt ${lostNow.toFixed(1)} -> ${me.health} at ${Math.round((tickStarted - started) / 100) / 10} s during ${doing}: ${around.join(", ") || "no hostile near"}`);
       }
+      const step = planSteps[idx];
       let newDeaths: Death[] | undefined;
-      if (env.deaths && deathTick !== undefined) {
+      if (env.deaths && deathTick !== undefined && (step?.kind === "kill" || running?.step.action === "fight" || map.vanished.length > 0)) {
         const d = await env.deaths(deathTick).catch(() => undefined);
         if (d) {
           newDeaths = d.deaths;
-          deathTick = Math.max(deathTick, ...d.deaths.map((x) => x.tick));
+          const maxTick = Math.max(d.tick, ...d.deaths.map((x) => x.tick));
+          if (maxTick > deathTick) deathTick = Math.max(deathTick, maxTick - 1);
         }
       }
       for (const e of map.entities) if (e.distance <= GOAL_RADIUS) seenNear.add(e.id);
       countKills(kills, otherDeaths, seenNear, map, stats, newDeaths);
-      const step = planSteps[idx];
 
       if (step && isTaskStep(step)) {
+        const takeover = env.takeover ?? c.world.engine?.takeover;
         const close = map.hostiles.find((t) => t.distance <= TASK_ABORT_RADIUS);
         const threat = lostNow > 0 ? `a hit for ${round(lostNow)}` : close ? `${close.key} at ${close.distance.toFixed(1)} blocks` : undefined;
         if (task && !task.done && threat) {
@@ -507,7 +515,8 @@ export async function play(
           }
           announce();
         } else if (task?.done) {
-          const r = (await stopTask("done")) as TaskStepResult;
+          const takenOver = task.takenOver;
+          const r = (await stopTask(takenOver ? "user took control" : "done")) as TaskStepResult;
           if (r.ok) {
             check = { known: true, done: true, progress: r.message };
             complete(r.message);
@@ -518,12 +527,16 @@ export async function play(
             }
             continue;
           }
+          if (takenOver) {
+            logEvent(stats, `${round((tickStarted - started) / 1000)} s task step ${stepLabel(step)} paused: user took control`);
+            continue;
+          }
           fail(r.message);
           break;
         }
         check = stepCheck(step, map);
         const clear = lostNow === 0 && !map.hostiles.some((t) => t.distance <= TASK_CLEAR_RADIUS);
-        if (!task && clear) {
+        if (!task && clear && !takeover?.userHasControl) {
           await finish(`plan step ${stepLabel(step)}`);
           const t = await tasks();
           if (!t) {
@@ -532,9 +545,16 @@ export async function play(
           }
           const ctrl = new AbortController();
           const signal = options.signal ? AbortSignal.any([options.signal, ctrl.signal]) : ctrl.signal;
-          const rt: RunningTask = { ctrl, promise: runTaskStep(taskOf(step), t, signal), done: false };
+          const rt: RunningTask = { ctrl, promise: runTaskStep(taskOf(step), t, signal), done: false, takenOver: false };
+          if (takeover) {
+            rt.offTakeover = takeover.onTakeover(() => {
+              rt.takenOver = true;
+              if (!rt.done) rt.ctrl.abort(new Error("user took control"));
+            });
+          }
           void rt.promise.then(() => {
             rt.done = true;
+            rt.offTakeover?.();
           });
           task = rt;
           if (reports[idx]) (reports[idx] as PlanStepReport).status = "running";

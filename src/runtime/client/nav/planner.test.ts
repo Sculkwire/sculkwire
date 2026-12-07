@@ -251,6 +251,12 @@ describe("straightLineClear", () => {
     const g = new TestGrid().set(7, 0, 5, "L");
     expect(straightLineClear(g, at(2, 1, 5), at(12, 1, 5))).toBe(false);
   });
+
+  it("checks destination height when y is specified", () => {
+    const g = new TestGrid();
+    expect(straightLineClear(g, at(2, 1, 5), { x: 12.5, y: 5, z: 5.5 })).toBe(false);
+    expect(straightLineClear(g, at(2, 1, 5), { x: 12.5, z: 5.5 })).toBe(true);
+  });
 });
 
 describe("coastDistance", () => {

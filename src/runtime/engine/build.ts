@@ -18,7 +18,7 @@
  *
  * `platform` is a parameter (never read from `process`) so the path rules and the binary names are testable.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { copyFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -341,10 +341,11 @@ export async function buildWithCargo(root: string, cargo: string, options: Build
   const exists = options.exists ?? existsSync;
   if (!options.force && exists(dll) && exists(injector)) return { key: hash, dir, dll, injector, cached: true, source: "cargo" };
 
-  const running = inFlight.get(hash);
+  const flightKey = `cargo:${dir}`;
+  const running = inFlight.get(flightKey);
   if (running) return running;
-  const job = compile(root, cargo, { hash, dir, dll, injector }, platform, options).finally(() => inFlight.delete(hash));
-  inFlight.set(hash, job);
+  const job = compile(root, cargo, { hash, dir, dll, injector }, platform, options).finally(() => inFlight.delete(flightKey));
+  inFlight.set(flightKey, job);
   return job;
 }
 
@@ -368,7 +369,14 @@ async function compile(
     [artifacts.injector, target.injector],
   ] as const) {
     if (!existsSync(from)) throw new AgentBuildError("compile", `cargo finished but ${from} is missing`);
-    await copyFile(from, to);
+    const temp = `${to}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      await copyFile(from, temp);
+      await rename(temp, to);
+    } catch (err) {
+      await rm(temp, { force: true }).catch(() => undefined);
+      throw err;
+    }
   }
   return { key: target.hash, dir: target.dir, dll: target.dll, injector: target.injector, cached: false, source: "cargo" };
 }
@@ -387,6 +395,18 @@ export async function fetchPrebuiltAgent(options: BuildOptions = {}): Promise<Ag
   const exists = options.exists ?? existsSync;
   if (!options.force && exists(dll) && exists(injector)) return { key, dir, dll, injector, cached: true, source: "prebuilt" };
 
+  const flightKey = `prebuilt:${dir}`;
+  const running = inFlight.get(flightKey);
+  if (running) return running;
+  const job = downloadPrebuiltAgent({ key, dir, dll, injector }, options).finally(() => inFlight.delete(flightKey));
+  inFlight.set(flightKey, job);
+  return job;
+}
+
+async function downloadPrebuiltAgent(
+  target: { key: string; dir: string; dll: string; injector: string },
+  options: BuildOptions,
+): Promise<AgentBuild> {
   const get = options.fetchBytes ?? fetchBytes;
   const url = prebuiltUrl();
   const [zip, sums] = await Promise.all([get(url), get(`${url}.sha256`)]).catch((err: unknown) => {
@@ -401,16 +421,16 @@ export async function fetchPrebuiltAgent(options: BuildOptions = {}): Promise<Ag
   if (!checksum) throw new AgentBuildError("download", `${url}.sha256 holds no sha256`);
   verifySha256(zip, checksum, url);
 
-  const staging = `${dir}.tmp-${process.pid}`;
+  const staging = `${target.dir}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
   await rm(staging, { recursive: true, force: true });
   try {
     await extractAgent(zip, staging);
-    await rm(dir, { recursive: true, force: true });
-    await rename(staging, dir);
+    await rm(target.dir, { recursive: true, force: true });
+    await rename(staging, target.dir);
   } catch (err) {
     await rm(staging, { recursive: true, force: true });
     if (err instanceof AgentBuildError) throw err;
     throw new AgentBuildError("download", `cannot unpack ${url}: ${errorMessage(err)}`);
   }
-  return { key, dir, dll, injector, cached: false, source: "prebuilt" };
+  return { key: target.key, dir: target.dir, dll: target.dll, injector: target.injector, cached: false, source: "prebuilt" };
 }

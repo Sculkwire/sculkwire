@@ -116,7 +116,8 @@ export function checkGoal(goal: Goal, ctx: GoalContext): GoalCheck {
     }
     case "reach": {
       const d = Math.hypot(me.x - goal.x, me.z - goal.z);
-      return { known: true, done: d <= goal.radius, progress: `${d.toFixed(1)} blocks from ${goal.x} ${goal.y ?? ""} ${goal.z}`.replace(/\s+/g, " ") };
+      const reachedY = goal.y === undefined || Math.abs(me.y - goal.y) <= 1.5;
+      return { known: true, done: d <= goal.radius && reachedY, progress: `${d.toFixed(1)} blocks from ${goal.x} ${goal.y ?? ""} ${goal.z}`.replace(/\s+/g, " ") };
     }
     case "use_on": {
       const all = ctx.map.entities.filter((e) => e.typeId === goal.type && e.distance <= goal.radius);

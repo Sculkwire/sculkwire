@@ -190,6 +190,34 @@ describe("game_launch inputLock", () => {
       expect(stopGame).not.toHaveBeenCalled();
     }, 30_000);
 
+    it("does not duplicate the /connect step in manualSteps when releasing the session lock for it", async () => {
+      const world = join(install.userComMojang, "minecraftWorlds", "Ab+c=");
+      await mkdir(world, { recursive: true });
+      await writeFile(join(world, "levelname.txt"), "Steve's Base");
+      await mkdir(install.logsDir, { recursive: true });
+      await writeFile(
+        join(install.logsDir, "Debug_Log_2026.txt"),
+        `[2026-11-08 20:49:12:490 INFO CLIENT 1 2] Opening level '${world.replaceAll("\\", "/")}/db'\n` +
+          "[2026-11-08 20:49:15:100 INFO CLIENT 1 2] Player Spawned: Steve\n",
+      );
+      const bridge = new ClientBridge();
+      const status = await bridge.start({ ...opts, inputLock: "on", connect: true });
+      let game: Socket | undefined;
+      try {
+        // Debugger connects, leaving only #connectStep: manualSteps must list it once, not twice.
+        game = gameInWorld(status.debugger.port ?? 0);
+        await vi.waitFor(() => expect(bridge.status().debugger.attached).toBe(true), { timeout: 5_000, interval: 100 });
+        await vi.waitFor(
+          () => expect(bridge.status().manualSteps.every((m) => m.includes("connect localhost:"))).toBe(true),
+          { timeout: 5_000, interval: 100 },
+        );
+        expect(bridge.status().manualSteps).toHaveLength(1);
+      } finally {
+        await bridge.stop();
+        game?.destroy();
+      }
+    }, 15_000);
+
     it("still attaches when the agent cannot, and says why the lock is not set", async () => {
       provider.attachError = "the agent DLL could not be built";
       const bridge = new ClientBridge();

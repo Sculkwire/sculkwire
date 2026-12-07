@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PlayerWorld } from "../types.ts";
-import { decodeRegions, GridCache, sectionOrder } from "./grid.ts";
+import { decodeRegions, GridCache, gridFor, invalidateGrids, sectionOrder } from "./grid.ts";
 
 describe("grid", () => {
   it("decodes region boxes", () => {
@@ -53,5 +53,45 @@ describe("grid", () => {
     expect(cache.at(48, 3, 3)).toBe("u");
     expect(cache.has({ x: 0, y: 0, z: 0 }, { x: 47, y: 15, z: 15 }, 60_000, 0)).toBe(true);
     expect(cache.version).toBe(2);
+  });
+
+  it("drops stale in-flight fetches after dimension change or box invalidation and keeps newer sections", async () => {
+    const pending: ((text: string) => void)[] = [];
+    const world = {
+      query: () => {
+        const { promise, resolve } = Promise.withResolvers<unknown>();
+        pending.push((text: string) => resolve({ boxes: [text] }));
+        return promise;
+      },
+    } as unknown as PlayerWorld;
+    const cache = gridFor(world);
+    cache.dimension("minecraft:overworld");
+
+    // Start fetch in overworld, then switch to nether before it resolves.
+    const staleDim = cache.ensure({ x: 0, y: 0, z: 0 }, { x: 1, y: 1, z: 1 }, 60_000, 100);
+    cache.dimension("minecraft:nether");
+    const netherFetch = cache.ensure({ x: 0, y: 0, z: 0 }, { x: 1, y: 1, z: 1 }, 60_000, 200);
+    pending[0]?.("#000fff"); // stale overworld reply
+    await staleDim;
+    // Stale fetch must neither populate the section nor clear the nether pending entry.
+    expect(cache.at(0, 0, 0)).toBe("u");
+    const shared = cache.ensure({ x: 0, y: 0, z: 0 }, { x: 1, y: 1, z: 1 }, 60_000, 200);
+    expect(pending).toHaveLength(2);
+    pending[1]?.(".000fff");
+    await Promise.all([netherFetch, shared]);
+    expect(cache.at(0, 0, 0)).toBe(".");
+
+    // Older fetch resolving after a newer fetch does not overwrite the newer section.
+    const oldFetch = cache.ensure({ x: 0, y: 0, z: 0 }, { x: 1, y: 1, z: 1 }, 0, 150);
+    pending[2]?.("#000fff");
+    await oldFetch;
+    expect(cache.at(0, 0, 0)).toBe(".");
+
+    // Box invalidation clears cached section + overrides + 1-entry last-section cache via invalidateGrids.
+    cache.override(1, 1, 1, "d");
+    expect(cache.at(1, 1, 1)).toBe("d");
+    invalidateGrids({ min: { x: 0, y: 0, z: 0 }, max: { x: 5, y: 5, z: 5 } });
+    expect(cache.at(0, 0, 0)).toBe("u");
+    expect(cache.at(1, 1, 1)).toBe("u");
   });
 });

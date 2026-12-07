@@ -129,4 +129,61 @@ describe("InputLock", () => {
     stop.abort();
     await expect(waiting).resolves.toBeUndefined();
   });
+
+  it("serializes concurrent hold and release transitions and waits for in-flight activation on nested hold", async () => {
+    const sent: boolean[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const gates: (() => void)[] = [];
+    let state = { ...base, active: false, locked: false };
+    const lock = new InputLock(async (params): Promise<EngineResult<unknown>> => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      sent.push(params.active === true);
+      const { promise, resolve } = Promise.withResolvers<void>();
+      gates.push(resolve);
+      await promise;
+      inFlight--;
+      state = { ...state, active: params.active === true, locked: params.active === true };
+      return { ok: true, value: state };
+    });
+
+    // Nested hold awaits the first in-flight activation instead of returning early.
+    let secondResolved = false;
+    const firstP = lock.hold();
+    const secondP = lock.hold().then((r) => {
+      secondResolved = true;
+      return r;
+    });
+    await Promise.resolve();
+    expect(secondResolved).toBe(false);
+    expect(sent).toEqual([true]);
+    gates.shift()!();
+    const [releaseFirst, releaseSecond] = await Promise.all([firstP, secondP]);
+    expect(secondResolved).toBe(true);
+    expect(sent).toEqual([true]);
+
+    // Release while another hold comes in mid-deactivation: serialized strictly in order and ends active.
+    await releaseFirst();
+    const releasingSecond = releaseSecond();
+    await Promise.resolve();
+    expect(sent).toEqual([true, false]);
+    const thirdP = lock.hold();
+    // Deactivation is still in flight; third hold must not overlap it.
+    expect(sent).toEqual([true, false]);
+    gates.shift()!(); // Finish deactivation
+    await new Promise<void>((r) => setImmediate(r));
+    expect(sent).toEqual([true, false, true]);
+    gates.shift()!(); // Finish re-activation
+    const releaseThird = await thirdP;
+    await releasingSecond;
+    expect(maxInFlight).toBe(1);
+    expect(lock.state?.active).toBe(true);
+
+    const endP = releaseThird();
+    await Promise.resolve();
+    gates.shift()!();
+    await endP;
+    expect(sent).toEqual([true, false, true, false]);
+  });
 });

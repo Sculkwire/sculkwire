@@ -299,7 +299,7 @@ export async function fight(pc: PlayerController, args: FightArgs, signal?: Abor
     while (watching && pc.world.entities) {
       const list = await pc.world.entities(CROWD_RADIUS + 3).catch(() => undefined);
       if (list) {
-        ctx.crowd = list.filter((m) => m.typeId !== "minecraft:player" && isHostile(m.typeId) && m.health !== undefined);
+        ctx.crowd = list.filter((m) => m.typeId !== "minecraft:player" && (isHostile(m.typeId) || (ctx.wanted !== undefined && m.typeId === ctx.wanted)) && m.health !== undefined);
         ctx.crowdAt = h.now();
       }
       await h.sleep(CROWD_POLL_MS).catch(() => undefined);
@@ -580,11 +580,11 @@ async function duel(pc: PlayerController, first: EntityInfo, ctx: FightContext, 
       /** Free run toward a heading on the blocks known around (all open while none are). */
       const clear = (yaw: number) => (nav ? clearRun(nav, s.location, yaw) : 6);
       // The crowd's positions are carried forward by their velocity since the poll; the target's come from the follow.
-      const ticks = (now - ctx.crowdAt) / 50;
+      const ticks = Math.max(0, Math.min(6, (now - ctx.crowdAt) / 50));
       const polled = ctx.crowd
         .filter((m) => !ctx.skip.has(m.id) || m.id === target.id)
-        .map((m) => (m.id === target.id ? { ...m, location: e.location } : m.velocity ? { ...m, location: { x: m.location.x + m.velocity.x * ticks, y: m.location.y, z: m.location.z + m.velocity.z * ticks } } : m));
-      const mobs = polled.some((m) => m.id === target.id) ? polled : [...polled, { ...target, location: e.location }];
+        .map((m) => (m.id === target.id ? e : m.velocity ? { ...m, location: { x: m.location.x + m.velocity.x * ticks, y: m.location.y, z: m.location.z + m.velocity.z * ticks } } : m));
+      const mobs = polled.some((m) => m.id === target.id) ? polled : [...polled, e];
       // What the footwork steers around: a creeper widely (its fuse lights within 3), the others by their reach.
       const avoid = mobs.map((m) => ({ location: m.location, ...(mobInfo(m.typeId).kind === "exploder" ? { clearance: CREEPER_START + 1 } : {}) }));
       // The other creepers around: remember when they came close or lit, for a later duel against them.
@@ -653,11 +653,13 @@ async function duel(pc: PlayerController, first: EntityInfo, ctx: FightContext, 
         // a spear: never an arrow, a blast or anything else (live `mixed`: a skeleton's arrows from 10 blocks marked the
         // zombies and broke the creeper's handling). The damager's id names the one mob; without it, its type's mobs
         // at that distance.
-        if (lost > 0 && ctx.hurtTick !== undefined) {
+        const spearCandidate = near.some((n) => SPEAR_CARRIERS.has(n.m.typeId) && !n.spear && !stats.spears.has(n.id) && n.dist >= SPEAR_LEARN_DIST && n.dist <= SPEAR_LEARN_MAX);
+        if (lost > 0 && ctx.hurtTick !== undefined && spearCandidate) {
           const log = await hurtLog(pc, ctx.hurtTick);
           if (log) {
             ctx.hurtTick = log.tick;
             for (const hurt of log.hurts) {
+              if (log.tick - hurt.tick > 10) continue;
               if (hurt.cause !== "entityAttack" || !hurt.damager || !SPEAR_CARRIERS.has(hurt.damager)) continue;
               for (const n of near) {
                 if (hurt.damagerId ? n.id !== hurt.damagerId : n.m.typeId !== hurt.damager) continue;

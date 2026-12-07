@@ -20,7 +20,7 @@ import { flee } from "./skills/flee.ts";
 import { shortType } from "./skills/mobs.ts";
 import type { FightStats } from "./skills/types.ts";
 import { useOn } from "./skills/useon.ts";
-import type { ActionResult, EntityInfo, Impact, PlayerAction, PlayerWorld, Vec3 } from "./types.ts";
+import type { ActionResult, EntityInfo, Impact, PlayerAction, PlayerState, PlayerWorld, Vec3 } from "./types.ts";
 
 /** Shots aim this far above an entity's feet: inside the box of everything from chickens to zombies. */
 const AIM_HEIGHT = 0.6;
@@ -67,7 +67,8 @@ export class Follow {
         while (this.samples.length > 2 && (this.samples[0]?.tick ?? tick) < tick - 12) this.samples.shift();
         this.last = e;
         this.lastWall = wall;
-        await clock.sleep(Math.max(0, 25 - (t1 - t0)));
+        const elapsed = t1 - t0;
+        await clock.sleep(elapsed >= 25 ? 50 : 25 - elapsed);
       }
     } catch (err) {
       this.failure = err;
@@ -108,6 +109,7 @@ export class PlayerController {
   #held = new Set<string>();
   #buttons = new Set<1 | 2 | 3>();
   #timers = new Set<NodeJS.Timeout>();
+  #jumpTimer?: NodeJS.Timeout;
   #busy = 0;
   #idleTimer?: NodeJS.Timeout;
   readonly #keyboard: KeyboardBackend;
@@ -219,8 +221,16 @@ export class PlayerController {
     this.#timers.add(t);
   }
 
+  #clearJumpTimer(): void {
+    if (!this.#jumpTimer) return;
+    clearTimeout(this.#jumpTimer);
+    this.#timers.delete(this.#jumpTimer);
+    this.#jumpTimer = undefined;
+  }
+
   /** Change part of the held movement. */
   async #setMove(change: Partial<MoveVector>): Promise<void> {
+    if (change.jump !== undefined) this.#clearJumpTimer();
     this.#move = { ...this.#move, ...change };
     await this.#backend.move(this.#move);
   }
@@ -237,7 +247,14 @@ export class PlayerController {
   async #jump(ms: number): Promise<void> {
     if (this.#move.jump) return;
     await this.#setMove({ jump: true });
-    this.#later(ms, () => this.#setMove({ jump: false }));
+    if (!this.#move.jump) return;
+    const t = setTimeout(() => {
+      this.#timers.delete(t);
+      if (this.#jumpTimer === t) this.#jumpTimer = undefined;
+      void this.#setMove({ jump: false }).catch(() => undefined);
+    }, ms);
+    this.#timers.add(t);
+    this.#jumpTimer = t;
   }
 
   /** A use click that does not block the control loop. */
@@ -260,6 +277,7 @@ export class PlayerController {
   /** Let go of every key and button this controller holds and stop the mouse (after errors, and when a sequence ends). */
   async releaseAll(): Promise<void> {
     this.camera.track(undefined);
+    this.#jumpTimer = undefined;
     for (const t of this.#timers) clearTimeout(t);
     this.#timers.clear();
     this.#move = { ...STILL };
@@ -291,8 +309,8 @@ export class PlayerController {
     return this.#look({ widthDeg: toleranceDeg * 2, aim: () => ({ yaw, pitch }) }, toleranceDeg, timeoutMs, signal);
   }
 
-  async lookAtPoint(target: Vec3, toleranceDeg = 2, signal?: AbortSignal): Promise<boolean> {
-    return this.#look({ widthDeg: toleranceDeg * 2, aim: (me) => aimAt(me, target) }, toleranceDeg, 4000, signal);
+  async lookAtPoint(target: Vec3, toleranceDeg = 2, signal?: AbortSignal, timeoutMs = 4000): Promise<boolean> {
+    return this.#look({ widthDeg: toleranceDeg * 2, aim: (me) => aimAt(me, target) }, toleranceDeg, timeoutMs, signal);
   }
 
   async #look(target: AimTarget, toleranceDeg: number, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
@@ -549,6 +567,8 @@ export class PlayerController {
     healthBefore: number | undefined,
     signal?: AbortSignal,
   ): Promise<{ outcome: "hit" | "miss" | "gone"; message: string }> {
+    // A /reload or rejoin resets the game tick counter back to 0.
+    if (firedTick < this.#lastImpactTick) this.#lastImpactTick = -1;
     // The streamed state can be a few ticks old, so accept impacts from just before the reading.
     const since = Math.max(firedTick - 6, this.#lastImpactTick);
     const until = this.#clock.now() + aim.ticks * 50 + 1500;
@@ -664,21 +684,23 @@ export class PlayerController {
         return navigate(this, { x, z, ...(y !== undefined ? { y } : {}) }, opts, signal);
       }
       case "look_at": {
+        const tolerance = action.toleranceDeg ?? 2;
+        const timeoutMs = action.timeoutMs ?? 4000;
         const turned = (ok: boolean, what: string) => result(ok, `${ok ? "looking at" : "could not settle on"} ${what} after ${this.lastTurnMs ?? 0} ms`);
         if (action.entity) {
           const f = await this.#follow(action.entity);
           if (!f) return result(false, `no entity ${action.entity}`);
           try {
-            return turned(await this.#look(this.#aimAtEntity(f, 0.9, 4), 2, 4000, signal), shortType(f.typeId));
+            return turned(await this.#look(this.#aimAtEntity(f, 0.9, tolerance * 2), tolerance, timeoutMs, signal), shortType(f.typeId));
           } finally {
             f.stop();
           }
         }
         if (action.x !== undefined && action.y !== undefined && action.z !== undefined) {
-          return turned(await this.lookAtPoint({ x: action.x, y: action.y, z: action.z }, 2, signal), "the point");
+          return turned(await this.lookAtPoint({ x: action.x, y: action.y, z: action.z }, tolerance, signal, timeoutMs), "the point");
         }
         if (action.yaw !== undefined || action.pitch !== undefined) {
-          return turned(await this.turnTo(action.yaw, action.pitch, 2, 4000, signal), `yaw ${action.yaw ?? "unchanged"} pitch ${action.pitch ?? "unchanged"}`);
+          return turned(await this.turnTo(action.yaw, action.pitch, tolerance, timeoutMs, signal), `yaw ${action.yaw ?? "unchanged"} pitch ${action.pitch ?? "unchanged"}`);
         }
         return result(false, "look_at needs entity, x/y/z, or yaw/pitch");
       }
@@ -717,16 +739,36 @@ export class PlayerController {
         }
         return result(true, "held the attack button");
       }
-      case "select_slot":
+      case "select_slot": {
         if (!Number.isInteger(action.slot) || action.slot < 1 || action.slot > 9) return result(false, "slot must be 1-9");
-        await this.#tap(String(action.slot), 80, signal);
-        await this.#clock.sleep(250, signal);
-        {
-          const s = await this.world.state(100);
-          return s.selectedSlot === action.slot
-            ? result(true, `selected slot ${action.slot}${s.holding ? ` (${s.holding.typeId})` : " (empty)"}`)
-            : result(false, `pressed ${action.slot} but slot ${s.selectedSlot} is selected (is a menu open?)`);
+        const { ok, state: s } = await this.#selectSlot(action.slot, signal);
+        return ok
+          ? result(true, `selected slot ${action.slot}${s.holding ? ` (${s.holding.typeId})` : " (empty)"}`)
+          : result(false, `pressed ${action.slot} but slot ${s.selectedSlot} is selected (is a menu open?)`);
+      }
+      case "drop_item": {
+        let held: PlayerState["holding"] | undefined;
+        if (action.slot !== undefined) {
+          if (!Number.isInteger(action.slot) || action.slot < 1 || action.slot > 9) return result(false, "slot must be 1-9");
+          const picked = await this.#selectSlot(action.slot, signal);
+          if (!picked.ok) return result(false, `pressed ${action.slot} but slot ${picked.state.selectedSlot} is selected (is a menu open?)`);
+          held = picked.state.holding;
         }
+        if (action.all) {
+          await this.#key("Control_L", true);
+          try {
+            await this.#tap("q", 60, signal);
+          } finally {
+            await this.#key("Control_L", false);
+          }
+        } else {
+          await this.#tap("q", 60, signal);
+        }
+        const what = action.all ? "dropped stack" : "dropped item";
+        const where = action.slot !== undefined ? ` from slot ${action.slot}` : "";
+        const item = held ? ` (${held.typeId})` : "";
+        return result(true, `${what}${where}${item}`);
+      }
       case "jump":
         await this.#setMove({ jump: true });
         try {
@@ -772,6 +814,19 @@ export class PlayerController {
     }
   }
 
+  async #selectSlot(slot: number, signal?: AbortSignal): Promise<{ ok: boolean; state: PlayerState }> {
+    const before = await this.world.state(200);
+    if (before.selectedSlot === slot) return { ok: true, state: before };
+    await this.#tap(String(slot), 60, signal);
+    let state = before;
+    for (let i = 0; i < 6; i++) {
+      await this.#clock.sleep(50, signal);
+      state = await this.world.state(100);
+      if (state.selectedSlot === slot) return { ok: true, state };
+    }
+    return { ok: false, state };
+  }
+
   /**
    * The hands the skills in `skills/` drive frame by frame: held movement relative to the camera's view, attack
    * clicks, the use button, hotbar keys and the camera's target. Run skills through `run` so the stream rate, the
@@ -788,21 +843,15 @@ export class PlayerController {
       jump: (ms = 120) => this.#jump(ms),
       swing: () => this.#backend.attack(),
       use: (down) => this.#backend.use(down),
-      selectSlot: async (slot, signal) => {
-        const before = await this.world.state(200);
-        if (before.selectedSlot === slot) return true;
-        await this.#tap(String(slot), 60, signal);
-        for (let i = 0; i < 6; i++) {
-          await this.#clock.sleep(50, signal);
-          if ((await this.world.state(100)).selectedSlot === slot) return true;
-        }
-        return false;
-      },
+      selectSlot: async (slot, signal) => (await this.#selectSlot(slot, signal)).ok,
       follow: (id) => this.#follow(id),
       track: (f, height = 0.9, widthDeg = 8) => this.camera.track(this.#aimAtEntity(f, height, widthDeg)),
       look: (aim) => this.camera.track(aim),
       stop: async () => {
         this.camera.track(undefined);
+        this.#jumpTimer = undefined;
+        for (const t of this.#timers) clearTimeout(t);
+        this.#timers.clear();
         await this.#setMove({ forward: 0, strafe: 0, jump: false, sprint: false });
       },
     };

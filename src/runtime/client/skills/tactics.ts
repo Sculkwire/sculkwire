@@ -130,7 +130,8 @@ export function scoreTactics(map: ThreatMap, goal: Goal, ctx: ScoreContext = {})
 
   if (goal.kind === "reach") {
     const d = Math.hypot(map.me.location.x - goal.x, map.me.location.z - goal.z);
-    if (d > goal.radius) add({ kind: "goto", score: 0.6, reason: `${d.toFixed(1)} blocks to the goal` });
+    const reachedY = goal.y === undefined || Math.abs(map.me.location.y - goal.y) <= 1.5;
+    if (d > goal.radius || !reachedY) add({ kind: "goto", score: 0.6, reason: `${d.toFixed(1)} blocks to the goal` });
   }
 
   if (goal.kind === "use_on") {

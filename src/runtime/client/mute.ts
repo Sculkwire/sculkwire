@@ -87,13 +87,21 @@ export function parseShortSinks(text: string): Sink[] {
   return out;
 }
 
+/** `pactl` callbacks that rejected `-f json` (pactl before 16), so repeated sweeps skip directly to text mode. */
+const noJsonPactl = new WeakSet<Pactl>();
+
 export async function listSinkInputs(pactl: Pactl): Promise<SinkInput[]> {
-  try {
-    return parseSinkInputsJson(await pactl(["-f", "json", "list", "sink-inputs"]));
-  } catch {
-    // pactl before 16 has no `-f json`.
-    return parseSinkInputsText(await pactl(["list", "sink-inputs"]));
+  if (!noJsonPactl.has(pactl)) {
+    try {
+      return parseSinkInputsJson(await pactl(["-f", "json", "list", "sink-inputs"]));
+    } catch {
+      // pactl before 16 has no `-f json`.
+      const inputs = parseSinkInputsText(await pactl(["list", "sink-inputs"]));
+      noJsonPactl.add(pactl);
+      return inputs;
+    }
   }
+  return parseSinkInputsText(await pactl(["list", "sink-inputs"]));
 }
 
 export async function listSinks(pactl: Pactl): Promise<Sink[]> {

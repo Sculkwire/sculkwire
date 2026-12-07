@@ -4,7 +4,7 @@ import { basename, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { regolithExportFolders } from "../../core/regolith.ts";
 import type { ClientInstall } from "../../gamefiles/install.ts";
-import { applyPackDeploy, deployFolderName, deployProject, langValue, listDevPacks, packDisplayName, planPackDeploy, readManifestHeader, type DevPackFolder } from "./deploy.ts";
+import { applyPackDeploy, deployFolderName, deployProject, langValue, listDevPacks, packDisplayName, planPackDeploy, type DevPackFolder } from "./deploy.ts";
 
 const project = "project";
 const comMojang = join("games", "com.mojang");
@@ -610,34 +610,6 @@ describe("rgl export folders", () => {
       expect(await regolithExportFolders(tmp)).toEqual({ behavior: ["Echo Wand_bp", "echo_dev_bp", "EW"], resource: ["Echo Wand_rp"] });
     } finally {
       await rm(tmp, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("manifest header", () => {
-  it("reads uuid and version with JSON comments and an array version", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "sculk-deploy-"));
-    try {
-      const pack = join(dir, "BP");
-      await mkdir(pack, { recursive: true });
-      await writeFile(
-        join(pack, "manifest.json"),
-        '{\n  // header comes first\n  "format_version": 2,\n  "header": { "uuid": "abc-123", "version": [1, 2, 3], "name": "Built" }\n}\n',
-      );
-      await expect(readManifestHeader(pack)).resolves.toEqual({ uuid: "abc-123", version: "1.2.3", name: "Built" });
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("returns undefined when there is no manifest header", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "sculk-deploy-"));
-    try {
-      await expect(readManifestHeader(dir)).resolves.toBeUndefined();
-      await writeFile(join(dir, "manifest.json"), '{"header": {"uuid": "abc"}}');
-      await expect(readManifestHeader(dir)).resolves.toBeUndefined();
-    } finally {
-      await rm(dir, { recursive: true, force: true });
     }
   });
 });

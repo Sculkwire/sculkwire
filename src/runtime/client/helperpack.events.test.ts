@@ -138,6 +138,9 @@ describe("helper pack wait", () => {
     h.scriptevent("test:done", "other");
     await h.tick();
     expect(replyIn(h.lines, id)).toBeUndefined();
+    // Idle ticks with no new events still stay pending, and a later matching event still triggers.
+    await h.tick();
+    expect(replyIn(h.lines, id)).toBeUndefined();
     h.scriptevent("test:done", "late");
     await h.tick();
     expect(replyIn(h.lines, id)?.result).toMatchObject({ met: true, observed: { kind: "scriptevent", id: "test:done", message: "late", seq: 3 } });

@@ -5,7 +5,7 @@
 import { parseArgs } from "node:util";
 import { err, out } from "../../core/cli.ts";
 import { ExitCode } from "../../core/diagnostic.ts";
-import { errorMessage } from "../../core/errors.ts";
+import { UsageError, errorMessage } from "../../core/errors.ts";
 import { engine } from "./engine.ts";
 import { isSetupFailure, type EngineFailure, type EngineResult } from "./failure.ts";
 
@@ -120,4 +120,49 @@ export function parseCommandLine(args: string[], options: OptionSpec = {}, mode:
 export function stringOption(line: CommandLine, name: string): string | undefined {
   const value = line.values[name];
   return typeof value === "string" ? value : undefined;
+}
+
+/** True when `-h` or `--help` appears before any `--` option terminator. */
+export function wantsHelp(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (arg === "--") return false;
+    if (arg === "-h" || arg === "--help") return true;
+  }
+  return false;
+}
+
+/** Prints usage (and optional summary) to stdout and returns `ExitCode.ok` when `-h`/`--help` was asked for. */
+export function helpIfRequested(args: readonly string[], usage: string, summary?: string): number | undefined {
+  if (!wantsHelp(args)) return undefined;
+  out(summary ? `${usage}\n${summary}` : usage);
+  return ExitCode.ok;
+}
+
+/** Parses a finite number from a CLI argument, throwing `UsageError` when empty or not finite. */
+export function parseNumberArg(value: string, label: string): number {
+  const trimmed = value.trim();
+  const n = trimmed === "" ? Number.NaN : Number(trimmed);
+  if (!Number.isFinite(n)) throw new UsageError(`${label} must be a finite number, got ${JSON.stringify(value)}`);
+  return n;
+}
+
+/** Parses a whole number (safe integer) from a CLI argument, throwing `UsageError` when invalid or out of range. */
+export function parseIntArg(value: string, label: string, bounds?: { min?: number; max?: number }): number {
+  const n = parseNumberArg(value, label);
+  if (!Number.isSafeInteger(n)) throw new UsageError(`${label} must be a whole number, got ${JSON.stringify(value)}`);
+  if (bounds?.min !== undefined && n < bounds.min) {
+    throw new UsageError(`${label} must be at least ${bounds.min}, got ${n}`);
+  }
+  if (bounds?.max !== undefined && n > bounds.max) {
+    throw new UsageError(`${label} must be at most ${bounds.max}, got ${n}`);
+  }
+  return n;
+}
+
+/** Parses `on|off|true|false` from a CLI option value, throwing `UsageError` otherwise. */
+export function parseBoolOption(value: string, label: string): boolean {
+  const lower = value.trim().toLowerCase();
+  if (lower === "on" || lower === "true") return true;
+  if (lower === "off" || lower === "false") return false;
+  throw new UsageError(`${label} must be on or off, got ${JSON.stringify(value)}`);
 }

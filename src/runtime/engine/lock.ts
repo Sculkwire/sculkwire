@@ -220,23 +220,42 @@ export class InputLock {
    * failed call (no agent, an older DLL) is ignored: the action still runs, only unlocked.
    */
   async hold(): Promise<() => Promise<void>> {
-    if (this.#holds++ === 0) await this.#active(true);
+    this.#holds++;
+    await this.#syncActive();
     let released = false;
     return async () => {
       if (released) return;
       released = true;
-      if (--this.#holds === 0) await this.#active(false);
+      this.#holds--;
+      await this.#syncActive();
     };
   }
 
-  async #active(active: boolean): Promise<void> {
-    const result = await this.#send({ active }).catch(() => undefined);
-    // A running action is declared again on a new connection only once the agent took it on one.
-    if (result?.ok) this.#activeDeclared = active;
-    const state = result?.ok ? parseLockState(result.value) : undefined;
-    if (state) this.update(state);
+  /** Serializes `active` transitions and reconciles to `this.#holds > 0`, so concurrent holds/releases never reorder. */
+  #syncActive(): Promise<void> {
+    if (this.#activeSync) return this.#activeSync;
+    if (this.#activeSent === (this.#holds > 0)) return Promise.resolve();
+    const run = (async () => {
+      try {
+        while (this.#activeSent !== (this.#holds > 0)) {
+          const desired = this.#holds > 0;
+          const result = await this.#send({ active: desired }).catch(() => undefined);
+          this.#activeSent = desired;
+          // A running action is declared again on a new connection only once the agent took it on one.
+          if (result?.ok) this.#activeDeclared = desired;
+          const state = result?.ok ? parseLockState(result.value) : undefined;
+          if (state) this.update(state);
+        }
+      } finally {
+        this.#activeSync = undefined;
+      }
+    })();
+    this.#activeSync = run;
+    return run;
   }
 
+  #activeSync: Promise<void> | undefined;
+  #activeSent = false;
   /** The agent took this process's running action (`active`), so a new connection declares it again. */
   #activeDeclared = false;
 

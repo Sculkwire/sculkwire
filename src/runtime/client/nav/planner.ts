@@ -90,15 +90,17 @@ export function standAt(g: BlockGrid, x: number, y: number, z: number): Stand | 
   return below === "#" || below === "t" ? { floor: y, kind: "ground" } : null;
 }
 
+const CARDINAL: readonly (readonly [number, number])[] = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+];
+
 /** Extra cost for standing next to lava, fire, cactus and the like. */
 function dangerCost(g: BlockGrid, x: number, y: number, z: number): number {
   let n = 0;
-  for (const [dx, dz] of [
-    [1, 0],
-    [-1, 0],
-    [0, 1],
-    [0, -1],
-  ] as const) {
+  for (const [dx, dz] of CARDINAL) {
     for (let dy = -1; dy <= 1; dy++) if (hazard(g.at(x + dx, y + dy, z + dz))) n++;
   }
   return n * 3;

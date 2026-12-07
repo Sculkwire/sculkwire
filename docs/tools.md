@@ -92,6 +92,18 @@ Searches the official Minecraft Creator docs from Microsoft Learn with BM25. Ide
 | `pathPrefix` | Limit the search to part of the docs, e.g. `creator/ScriptAPI` |
 | `channel`, `offline` | As above |
 
+### docs_read
+
+Reads a local page from the checked-out Minecraft Creator docs (by relative `path` from `docs_search`), or one `#`..`######` heading section of it, paged by line. CLI: `sculk docs read <path> [--heading <section>] [--offset N] [--limit N] [--channel stable|preview] [--offline] [--json]`.
+
+| Input | Description |
+|---|---|
+| `path` | Relative path inside the docs checkout, as returned by `docs_search` (required) |
+| `heading` | Optional heading title or `Parent > Child` trail to extract |
+| `offset` | 1-based starting line (default 1) |
+| `limit` | Maximum lines to return, 1 to 1000 (default 200) |
+| `channel`, `offline` | As above |
+
 ### api_lookup
 
 Looks up a Script API symbol in the channel's `@minecraft/*` typings, e.g. `Entity.applyDamage`, `Entity`, `applyDamage`, `world.getDimension` or `@minecraft/server-ui:ActionFormData.button`. Returns the signature, the docs, parameters, what it throws, the privileges, whether it is beta, and the module version that added it. A class lookup lists every member, and inherited members are found through the base classes. A stable symbol is described from the channel's plain typings (`npmVersion` is the plain build, e.g. `2.11.0`); only a beta symbol comes from the beta typings. When nothing matches, `suggestions` lists close names.
@@ -167,6 +179,17 @@ Finds where Mojang's own behavior and resource packs use an identifier, e.g. `mi
 | `limit` | Examples to return, 1 to 50 (default 8) |
 | `channel`, `offline` | As above |
 
+### vanilla_read
+
+Reads a local file from the channel's `bedrock-samples` checkout (by relative `file` path from `vanilla_example`, e.g. `behavior_pack/entities/creeper.json`), paged by line. CLI: `sculk vanilla read <file> [--offset N] [--limit N] [--channel stable|preview] [--offline] [--json]`.
+
+| Input | Description |
+|---|---|
+| `file` | Relative path inside `bedrock-samples`, as returned by `vanilla_example` (required) |
+| `offset` | 1-based starting line (default 1) |
+| `limit` | Maximum lines to return, 1 to 1000 (default 200) |
+| `channel`, `offline` | As above |
+
 ### changelog_search
 
 Searches the official Bedrock changelogs, the release changelogs for `stable` and the Beta and Preview changelogs for `preview`. Each hit has the article title, the game version, the date, the URL, the section and the matching lines.
@@ -197,6 +220,9 @@ The order was measured on bedrock-samples 1.26.60.5 (rockide commit `a532d3b`). 
 | Input | Description |
 |---|---|
 | `channel` | Target release channel, `stable` (default) or `preview` |
+| `game_version` | Target Bedrock game version (e.g. `1.26.60`) to check format and engine versions against |
+| `profile` | Regolith profile name to validate when the project has several profiles |
+| `assets_optional` | Demote missing texture/sound asset references to info instead of errors (default false) |
 | `fail_on` | `error` (default) or `warning`, the severity that makes `ok` false |
 | `max_diagnostics` | How many problems to return at most, errors first (default 200) |
 | `samples_root` | A bedrock-samples checkout for vanilla names, script modules, commands and engine schemas (default `SCULKWIRE_SAMPLES`, else the cached checkout for the channel) |
@@ -260,13 +286,14 @@ For a [Regolith project](#regolith-projects) whose profile runs filters the serv
 | Input | Description |
 |---|---|
 | `path` | Project or pack folder (required) |
-| `settleMs` | How long to run after `Server started`, 0 to 120000 (default 8000) |
+| `settleMs` | How long to run after `Server started`, 0 to 120000 (default 8000 with scripts, 1000 without) |
+| `experiments` | World experiment flags to enable in `level.dat` |
 | `keep` | Keep the server instance folder; `instanceDir` in the result says where it is |
 | `channel`, `acceptEula` | As above |
 
 ### gametest_run
 
-Runs your GameTests on a throwaway server with no game window. Returns `passed`, `failed`, `total`, a result per test, `runTimedOut` and `missingTags`, and points each failure at the `register()` call of the test. The exit code is 1 when any test failed or none ran. A Regolith project is loaded from what rgl last built, as in `bds_check`; when rgl has not built it no test runs and `diagnostics` holds the `regolith.not-built` error.
+Runs your GameTests on a throwaway server with no game window. Returns `passed`, `failed`, `total`, a result per test, `runTimedOut`, `missingTags` and `instanceDir` (when `keep` is set), and points each failure at the `register()` call of the test. The exit code is 1 when any test failed or none ran. A Regolith project is loaded from what rgl last built, as in `bds_check`; when rgl has not built it no test runs and `diagnostics` holds the `regolith.not-built` error.
 
 | Input | Description |
 |---|---|
@@ -274,6 +301,10 @@ Runs your GameTests on a throwaway server with no game window. Returns `passed`,
 | `tags` | Which tests to run (default `["suite:all"]`) |
 | `mode` | `automation` (default, through `test_config.json`) or `command` (`gametest runset`) |
 | `timeoutMs` | Give up after this long, 5000 to 3600000 (default 300000) |
+| `experiments` | Additional world experiment flags to enable alongside `gametest` |
+| `repeatCount` | Repeat each GameTest batch this many times, 1 to 1000 |
+| `timeoutTicks` | Per-run GameTest timeout in ticks, 1 to 7200000 |
+| `keep` | Keep the server instance folder (`instanceDir` in the result) |
 | `channel`, `acceptEula` | As above |
 
 ### bds_session_start
@@ -285,7 +316,15 @@ Starts a server that keeps running, with your packs attached and the script debu
 | `path` | Project or pack folder (required) |
 | `packMode` | `symlink` (default, so edits show up after a reload) or `copy` |
 | `debugger` | Attach the script debugger (default true) |
+| `experiments` | World experiment flags to enable in `level.dat` |
+| `keep` | Keep the server instance folder when the session stops (`instanceDir` in `bds_session_stop`) |
 | `channel`, `acceptEula` | As above |
+
+### bds_session_list
+
+Lists every active BDS session in this MCP server with its `id`, `state`, `serverVersion`, `projectRoot`, `instanceDir`, `port`, `debugger` state, `packs` and `startedAt`.
+
+No inputs.
 
 ### bds_session_command
 
@@ -431,7 +470,7 @@ Runs a slash command in the game and returns `ok`, the `output` lines and the ro
 |---|---|
 | `command` | Command line, with or without the leading slash |
 | `commands` | Several command lines, 1 to 100, run in this order. Give `command` or `commands`, not both |
-| `via` | `auto` (default, `/connect` when a client is attached, else the debugger), `connect` or `debugger` |
+| `via` | `auto` (default: `/connect` when attached, else the in-game agent's `engine.command` when attached for single-line commands up to 1000 chars, else the script debugger), `connect`, `engine` or `debugger` |
 
 ### game_reload
 
@@ -530,7 +569,8 @@ When the helper pack does not answer (the world has no helper pack, or no game w
 
 | Input | Description |
 |---|---|
-| `kind` | One of the kinds above (required) |
+| `kind` | One of the kinds above (give `kind` or `queries`, not both) |
+| `queries` | Batch of 1 to 20 `{ kind, ... }` sub-queries executed in a single server tick (returns `results` instead of `result`) |
 | `type` | Only this entity or block type id. For `components`, `dynamic_properties` and `entity_properties`: read the nearest entity of this type (within `radius`, default 64) |
 | `types` | Blocks only: an array of block type ids, keeping the blocks of any of them in one scan of the cube (`type` is then ignored) |
 | `radius` | 0 to 1024. Entities default to 16 blocks and reach up to 1024 (only loaded chunks hold entities; the in-game agent's route reads at most 256). Blocks default to 4 and are capped at 16. The nearest entity of `type` is looked for within at most 256 |
@@ -658,9 +698,10 @@ Lists every world of the active game user (your own, and `sculkwire-` worlds ear
 
 | Input | Description |
 |---|---|
-| `action` | `list` (default), `use` or `delete` |
-| `world` | `use`: the world to save as the default dev world, by level name or level id (a name several worlds share is refused with their level ids); `null` forgets the saved one. Only the world the user names: list the worlds, ask, never pick one yourself. `delete`: the `sculkwire-` world's name, with or without the prefix (required) |
+| `action` | `list` (default), `use`, `delete`, `backups` or `restore_backup` |
+| `world` | `use`: the world to save as the default dev world, by level name or level id (a name several worlds share is refused with their level ids); `null` forgets the saved one. Only the world the user names: list the worlds, ask, never pick one yourself. `delete`: the `sculkwire-` world's name, with or without the prefix (required). `backups`: optional level id or world name filter. `restore_backup`: world name or level id (required; refused while the game runs) |
 | `clear` | `use`: forget the saved default dev world |
+| `backup` | `restore_backup`: backup folder timestamp from `backups` (default: newest backup for the world) |
 
 `list` returns `worlds`, played last first, each with `name`, `levelId` (the folder), `sculkwire` (both the folder and the name start with `sculkwire-`: the only worlds sculkwire deletes), `kept` (marked kept or copied by an earlier version: never removed automatically), `copiedFrom`, `lastPlayed` (ISO time from `level.dat`, else the folder's time), `gameMode`, `sizeBytes`, `loaded` (the world the launched game has open) and `default` (the saved dev world). The text has one line per world. `use` returns `defaultWorld` (`levelId` and `name`, or `null` after forgetting); it refuses a missing world and a shared name, and writes nothing into the world. `delete` returns `deleted` with `world`, `existed` and the removed `levelIds`. It refuses a world that is not sculkwire's and the world the game has loaded (stop the game first). `sculk game worlds [--json]` lists, `sculk game worlds --use <name or level id>` and `--clear-default` choose or forget the dev world, `sculk game worlds --delete <name>` deletes (exit 1 when there is no such world, 2 when it is refused).
 
@@ -679,7 +720,7 @@ What a scene keeps:
 | Part | Saved |
 |---|---|
 | Box | Every block and every non-player entity in it |
-| Player | Position, rotation, dimension, game mode, health, hunger, saturation, selected slot |
+| Player | Position, rotation, dimension, game mode, health, hunger, saturation, selected slot, active status effects |
 | Inventory | All 36 slots, armour (head, chest, legs, feet) and off hand; per item the id, amount, name tag, lore, enchantments and durability damage |
 | World | Time of day; the weather when it changed since the helper's scripts started (the Script API has no stable way to read it otherwise). An unknown weather is named in `notes` and left alone by the reset |
 
@@ -687,7 +728,7 @@ The result has `name`, `overwritten`, `dimension`, `box` (`min` and `max` block 
 
 ### scene_reset
 
-Puts the world back to a scene from [scene_save](#scene_save), in this order: teleports the player to the scene's spot (and waits up to 5 s for the box's chunks to load), removes the non-player entities in the box, places the saved blocks and entities back, teleports again with rotation and dimension, clears and refills the inventory, armour and off hand, sets game mode, selected slot, health, hunger and saturation, clears every effect, and restores the time of day and the weather.
+Puts the world back to a scene from [scene_save](#scene_save), stopping any active `play` job first, in this order: teleports the player to the scene's spot (and waits up to 5 s for the box's chunks to load), removes the non-player entities in the box, places the saved blocks and entities back, teleports again with rotation and dimension, clears and refills the inventory, armour and off hand, sets game mode, selected slot, health, hunger and saturation, clears effects and re-applies the saved status effects, and restores the time of day and the weather.
 
 | Input | Description |
 |---|---|
@@ -735,7 +776,7 @@ On the engine route the input provider's input lock keeps your own keyboard and 
 | `continueOnError` | Keep going after a failed action (default false) |
 | `input` | `auto` (default, the engine route when the input provider answers, else keyboard and mouse), `engine` (fails when the provider cannot be used) or `keyboard`. See the input routes below |
 
-There are two input routes. The keyboard route sends held keys, mouse buttons and relative mouse motion: through `xdotool` into the game's own gamescope display on Linux, through `SendInput` on Windows. The engine route goes through the in-process [input provider](extensions.md#input-provider): the built-in one drives the [in-game agent](#engine) once `engine_attach` has loaded it, and an extension may install its own instead. Through it sculkwire sets the view every frame, holds a movement vector, asks for an attack or a use of the held item, and reads the player's position, rotation, velocity, ground contact and health from the provider's motion stream (the agent's tick stream, one tick old) instead of the helper pack (50 to 100 ms old there). Entities, the block and entity under the crosshair, the held item and the hotbar slot still come from the helper pack. `auto` takes the engine route when the provider answers and the keyboard otherwise. `engine` fails when no provider can be used. When the engine route fails during an action, every input is let go, the action runs again from the start on the keyboard, and its message says so. The call stays on the keyboard after that. Each action's result names the route that carried it out in `input`, and the text summary starts with the route the call picked. On the engine route `select_slot` presses the hotbar key, and `hold` the keys it names, on the game's own keyboard through the provider (the built-in one sends them with the agent's `ui.key`, so they reach a Linux `desktop`-mode game too), and `hold` turns the movement keys (`w`, `a`, `s`, `d`, `space`, shift, ctrl) into the held movement vector; a provider that takes no keys leaves them to the keyboard route. `mine` always holds the keyboard route's left mouse button, because the engine route cannot hold an attack (the agent's `input.attack` is one click), so it fails on a game without a keyboard route.
+There are two input routes. The keyboard route sends held keys, mouse buttons and relative mouse motion: through `xdotool` into the game's own gamescope display on Linux, through `SendInput` on Windows. The engine route goes through the in-process [input provider](extensions.md#input-provider): the built-in one drives the [in-game agent](#engine) once `engine_attach` has loaded it, and an extension may install its own instead. Through it sculkwire sets the view every frame, holds a movement vector, asks for an attack or a use of the held item, and reads the player's position, rotation, velocity, ground contact and health from the provider's motion stream (the agent's tick stream, one tick old) instead of the helper pack (50 to 100 ms old there). Entities, the block and entity under the crosshair, the held item and the hotbar slot still come from the helper pack. `auto` takes the engine route when the provider answers and the keyboard otherwise. `engine` fails when no provider can be used. When the engine route fails during an action, every input is let go, the action runs again from the start on the keyboard, and its message says so. The call stays on the keyboard after that. Each action's result names the route that carried it out in `input`, and the text summary starts with the route the call picked. On the engine route `select_slot` presses the hotbar key, and `hold` the keys it names, on the game's own keyboard through the provider (the built-in one sends them with the agent's `ui.key`, so they reach a Linux `desktop`-mode game too), and `hold` turns the movement keys (`w`, `a`, `s`, `d`, `space`, shift, ctrl) into the held movement vector; a provider that takes no keys leaves them to the keyboard route. `mine` holds left click through the engine route's `input.attack { hold }` when available, and falls back to the keyboard route's left mouse button otherwise.
 
 | Action | What it does |
 |---|---|
@@ -747,6 +788,7 @@ There are two input routes. The keyboard route sends held keys, mouse buttons an
 | `use_item` | Right-clicks with the held item, held for `holdMs` (a bow draw, eating) |
 | `mine` | Holds left click for `holdMs` |
 | `select_slot` | Picks hotbar slot 1 to 9 |
+| `drop_item` | Drops one item (`q`) or a full stack (`all: true`, `ctrl+q`) from the current or given hotbar `slot` |
 | `jump`, `sneak`, `hold`, `wait` | Jumps once, turns sneaking on or off, holds keys for a time, or waits |
 | `fight` | Melee against a `target` (entity id or type, default the nearest hostile mob within `radius`, 16 by default), then the next one when `all` (default unless the target is an id). See [Skills](#skills) below. `crits` (default on), `stance` (the shield: `auto`, `kite`, `guard`) and `timeoutMs` (default 60000) are optional. The message lists the kills, hits, critical hits and hits blocked |
 | `flee` | Sprints away `from` an entity id or type (default every hostile mob within 24 blocks) until every threat is `distance` blocks away (default 12) |
@@ -763,12 +805,13 @@ These are the inputs of each action. `action` names the action and is always req
 |---|---|
 | `move_to` | `x`, `z` (required), `y`. `radius` 0.3 to 10 (default 0.7). `sprint` (default false). `look`, an entity id. `timeoutMs` 500 to 300000 (default 30000) |
 | `goto` | `x`, `z` and optional `y` (the height to arrive at, any height counts without it), or `entity`. `radius` 0.3 to 10 (default 0.7, 2 for an entity). `sprint` (default true). `look`. `timeoutMs` 500 to 300000 (default 60000) |
-| `look_at` | One of `entity` (an id from `game_query`), `x`, `y`, `z`, or `yaw` (0 is south, +Z, and 90 is west, -X) and `pitch` (-90 up to 90 down) |
+| `look_at` | One of `entity` (an id from `game_query`), `x`, `y`, `z`, or `yaw` (0 is south, +Z, and 90 is west, -X) and `pitch` (-90 up to 90 down). Optional `toleranceDeg` 0.1 to 45 (default 2) and `timeoutMs` 100 to 60000 (default 4000) |
 | `attack` | `entity` (default the nearest entity, of `type` when given), `type` such as `minecraft:zombie`, `hits` 1 to 100 (default 1), `timeoutMs` 500 to 300000 (default 30000) |
 | `shoot` | `entity` (default the nearest of `type` within 64 blocks), `type`, `projectile` (`snowball`, `egg`, `ender_pearl`, `arrow` or `trident`, default from the held item, which must match), `holdMs` 0 to 30000 (default 1100 for a bow or trident, a short click for thrown items), `shots` 1 to 20 (default 1), `timeoutMs` aiming time per shot, 500 to 300000 (default 15000) |
 | `use_item` | `holdMs` 0 to 30000 (default 100) |
 | `mine` | `holdMs` 0 to 30000 (default 1000) |
 | `select_slot` | `slot` 1 to 9 (required) |
+| `drop_item` | Optional `slot` 1 to 9 and `all` (`true` drops the whole stack with `ctrl+q`, default `false`) |
 | `jump` | None |
 | `sneak` | `on`: `true` (default) starts sneaking, `false` stops. Like every held key, sneaking ends when the call ends: put what should happen while sneaking (`wait`, `hold`, a move) in the same call |
 | `hold` | `keys`, one or more xdotool key names such as `w`, `a`, `space` (required; the same names on Windows), and `ms` 0 to 30000 (required) |

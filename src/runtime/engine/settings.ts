@@ -68,7 +68,7 @@ interface PendingRecord {
 }
 
 /** Keys `game_launch` writes and `game_stop` restores: the bridge's own channels, not game settings. */
-const BRIDGE_KEYS = new Set(Object.keys(bridgeOptions(0)));
+const BRIDGE_KEYS = new Set(Object.keys(bridgeOptions(0, { fullscreen: true })));
 
 const defaultRecord = () => dataDir("client", "engine-settings-restore.json");
 
@@ -294,20 +294,32 @@ export async function setBridgeSetting(id: string, value: SettingValue, deps: Se
   return { ok: true, value: change };
 }
 
+export interface RestoreSettingsOptions extends SettingsDeps {
+  /**
+   * Which targets to restore. `"both"` (the default) restores live through the agent, writes `options.txt`, and clears
+   * the restore record. `"live"` restores only through the running agent and keeps the restore record so a later
+   * `"file"` pass (after the game has exited) can write `options.txt` and clear the record.
+   */
+  phase?: "both" | "live" | "file";
+}
+
 /**
  * Put back every value `setSetting` changed: live through the agent while the game still runs, and in options.txt, so
  * the file agrees whether or not the game gets to save its own copy. Returns the restored values by id. Call before the
- * game is stopped (`ClientBridge.stop` does).
+ * game is stopped (`ClientBridge.stop` does), or pass `phase: "live"` before stopping and `phase: "file"` afterwards.
  */
-export async function restoreGameSettings(deps: SettingsDeps = {}): Promise<Record<string, SettingValue | null>> {
+export async function restoreGameSettings(deps: RestoreSettingsOptions = {}): Promise<Record<string, SettingValue | null>> {
+  const phase = deps.phase ?? "both";
   const record = deps.record ?? defaultRecord();
   const pending = await readPending(record);
   const ids = Object.keys(pending.settings);
   if (ids.length === 0) return {};
   const session = deps.session ?? engine;
-  const install = deps.install ?? (await findInstall().catch(() => undefined));
+  const wantLive = phase === "both" || phase === "live";
+  const wantFile = phase === "both" || phase === "file";
+  const install = wantFile ? (deps.install ?? (await findInstall().catch(() => undefined))) : undefined;
   const live = new Set<string>();
-  const agent = await session.reachable();
+  const agent = wantLive ? await session.reachable() : false;
   const file: Record<string, string | null> = {};
   for (const id of ids) {
     const previous = pending.settings[id]?.previous ?? null;
@@ -326,6 +338,6 @@ export async function restoreGameSettings(deps: SettingsDeps = {}): Promise<Reco
     if (live.has(id) || fileWritten) restored[id] = previous;
     else remaining.settings[id] = pending.settings[id] as PendingSetting;
   }
-  await writePending(record, remaining);
+  if (wantFile) await writePending(record, remaining);
   return restored;
 }

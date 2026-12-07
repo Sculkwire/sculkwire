@@ -179,11 +179,16 @@ describe("helper scores query", () => {
     });
   });
 
-  it("matches a participant by entity id and caps the rows", async () => {
-    const { query } = loadHelper({ objectives });
-    const r = (await query({ kind: "scores", participant: "-1", limit: 1 })) as { objectives: { scores: unknown[] }[]; truncated?: boolean };
+  it("matches a participant by entity id and caps the rows, stopping objective scans once truncated", async () => {
+    const many = [
+      ...objectives,
+      { id: "extra", displayName: "Extra", scores: [{ name: "Steve", type: "Player", score: 9, entityId: "-1" }] },
+    ];
+    const { query } = loadHelper({ objectives: many });
+    const r = (await query({ kind: "scores", participant: "-1", limit: 1 })) as { objectives: { id: string; scores: unknown[] }[]; truncated?: boolean };
     expect(r.objectives[0]?.scores).toEqual([{ participant: "Steve", type: "Player", score: 3, entityId: "-1" }]);
     expect(r.objectives[1]?.scores).toEqual([]);
+    expect(r.objectives).toHaveLength(2);
     expect(r.truncated).toBe(true);
   });
 
@@ -229,6 +234,32 @@ describe("helper entity_properties query", () => {
       properties: { "test:phase": 2, "test:angry": false },
       missing: ["test:gone"],
     });
+  });
+});
+
+describe("helper batch query", () => {
+  it("runs multiple sub-queries in one tick, isolates per-query failures, and refuses nested or invalid batches", async () => {
+    const { query } = loadHelper({ dynamic: { "test:flag": true } });
+    const r = (await query({
+      kind: "batch",
+      queries: [
+        { kind: "ping" },
+        { kind: "dynamic_properties", prefix: "test:" },
+        { kind: "components", entity: "-999" },
+      ],
+    })) as { results: Record<string, unknown>[] };
+    expect(r.results).toEqual([
+      { kind: "ping", ok: true, result: "pong" },
+      {
+        kind: "dynamic_properties",
+        ok: true,
+        result: { target: "world", totalBytes: 99, count: 1, properties: { "test:flag": true } },
+      },
+      { kind: "components", ok: false, error: "Error: no entity with id -999", reason: "no_entity" },
+    ]);
+    await expect(query({ kind: "batch", queries: [] })).rejects.toThrow(/1 to 20/);
+    await expect(query({ kind: "batch", queries: Array.from({ length: 21 }, () => ({ kind: "ping" })) })).rejects.toThrow(/1 to 20/);
+    await expect(query({ kind: "batch", queries: [{ kind: "batch", queries: [{ kind: "ping" }] }] })).rejects.toThrow(/nested batch/);
   });
 });
 

@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ClientInstall } from "../../gamefiles/install.ts";
-import { createWorld, enterUserWorld, HELPER_PACK_FOLDER, installHelperPack, WORLD_BACKUPS_KEPT } from "./world.ts";
+import { createWorld, enterUserWorld, HELPER_PACK_FOLDER, installHelperPack, listWorldBackups, restoreWorldBackup, WORLD_BACKUPS_KEPT } from "./world.ts";
 import { ICON_FILE, listAllWorlds, pruneWorlds, WORLD_MARKER } from "./worldstore.ts";
 import { readLevelDat, TAG, writeLevelDat, type NbtCompound } from "../../gamefiles/nbt.ts";
 
@@ -44,12 +44,19 @@ describe("scratch world", () => {
 });
 
 describe("helper pack install", () => {
-  it("copies only what the game loads into development_behavior_packs", async () => {
+  it("copies only what the game loads into development_behavior_packs and skips replacing an identical copy", async () => {
     const target = await install();
     const ref = await installHelperPack(target);
     expect(ref).toMatchObject({ kind: "behavior", uuid: expect.any(String) });
-    const files = await readdir(join(target.sharedComMojang, "development_behavior_packs", HELPER_PACK_FOLDER), { recursive: true });
+    const dest = join(target.sharedComMojang, "development_behavior_packs", HELPER_PACK_FOLDER);
+    const files = await readdir(dest, { recursive: true });
     expect(files.sort()).toEqual(["manifest.json", "scripts", join("scripts", "main.js")]);
+    const manifest = join(dest, "manifest.json");
+    const earlier = new Date(Date.now() - 60_000);
+    await utimes(manifest, earlier, earlier);
+    const mtimeBefore = (await stat(manifest)).mtimeMs;
+    await installHelperPack(target);
+    expect((await stat(manifest)).mtimeMs).toBe(mtimeBefore);
   });
 });
 
@@ -158,5 +165,82 @@ describe("the user's world", () => {
     await enterUserWorld(target, { world: "Xy+z=", helper: false, backupRoot: join(target.userComMojang, "b") });
     expect(await pruneWorlds(target, { now: new Date("2030-01-01T00:00:00Z") })).toEqual([]);
     expect(await readFile(join(dir, "db", "000001.ldb"), "utf8")).toBe("the player's build");
+  });
+
+  it("replaces an existing pack entry case-insensitively instead of duplicating it", async () => {
+    const target = await install();
+    const dir = await userWorld(target);
+    await writeFile(
+      join(dir, "world_behavior_packs.json"),
+      JSON.stringify([
+        { pack_id: "AABBCCDD-1111-4222-8333-444455556666", version: [1, 0, 0] },
+        { pack_id: "foreign", version: [2, 0, 0] },
+      ]),
+    );
+    await enterUserWorld(target, {
+      world: "Xy+z=",
+      helper: false,
+      packs: [pack("aabbccdd-1111-4222-8333-444455556666", [1, 1, 0])],
+      backupRoot: join(target.userComMojang, "b"),
+    });
+    expect(JSON.parse(await readFile(join(dir, "world_behavior_packs.json"), "utf8"))).toEqual([
+      { pack_id: "aabbccdd-1111-4222-8333-444455556666", version: [1, 1, 0] },
+      { pack_id: "foreign", version: [2, 0, 0] },
+    ]);
+  });
+
+  it("lists world backups newest first and restores the chosen or latest backup atomically", async () => {
+    const target = await install();
+    const dir = await userWorld(target);
+    const backups = join(target.userComMojang, "backups");
+    await enterUserWorld(target, {
+      world: "Xy+z=",
+      helper: false,
+      packs: [pack("project-bp", [1, 0, 0])],
+      backupRoot: backups,
+      now: new Date("2026-11-25T10:00:00.000Z"),
+    });
+    await enterUserWorld(target, {
+      world: "Xy+z=",
+      helper: false,
+      packs: [pack("project-bp", [2, 0, 0])],
+      backupRoot: backups,
+      now: new Date("2026-11-25T11:00:00.000Z"),
+    });
+
+    const listed = await listWorldBackups("Xy+z=", backups);
+    expect(listed.map((b) => b.backup)).toEqual(["2026-11-25T11-00-00.000Z", "2026-11-25T10-00-00.000Z"]);
+    expect(listed[0]?.files).toEqual(["level.dat", "world_behavior_packs.json", "world_resource_packs.json"]);
+    expect(await listWorldBackups(undefined, backups)).toHaveLength(2);
+
+    // Restore latest backup (11:00 -> had project-bp v1.0.0 and cheats on).
+    const latest = await restoreWorldBackup(target, "Xy+z=", undefined, { backupRoot: backups, isRunning: async () => false });
+    expect(latest.backup).toBe("2026-11-25T11-00-00.000Z");
+    expect(JSON.parse(await readFile(join(dir, "world_behavior_packs.json"), "utf8"))).toEqual([
+      { pack_id: "project-bp", version: [1, 0, 0] },
+      { pack_id: "foreign", version: [2, 0, 0] },
+    ]);
+
+    // Restore the older backup (10:00 -> original cheats off and only foreign pack).
+    const older = await restoreWorldBackup(target, "Xy+z=", "2026-11-25T10-00-00.000Z", { backupRoot: backups, isRunning: async () => false });
+    expect(older).toMatchObject({ levelId: "Xy+z=", backup: "2026-11-25T10-00-00.000Z", restored: ["level.dat", "world_behavior_packs.json"] });
+    expect((await level(join(dir, "level.dat"))).get("cheatsEnabled")?.value).toBe(0);
+    expect(JSON.parse(await readFile(join(dir, "world_behavior_packs.json"), "utf8"))).toEqual([{ pack_id: "foreign", version: [2, 0, 0] }]);
+  });
+
+  it("refuses backup restore while the game is running and rejects path traversal in levelId or backup", async () => {
+    const target = await install();
+    await userWorld(target);
+    const backups = join(target.userComMojang, "backups");
+    await enterUserWorld(target, { world: "Xy+z=", helper: false, backupRoot: backups, now: new Date("2026-11-25T10:00:00.000Z") });
+
+    await expect(
+      restoreWorldBackup(target, "Xy+z=", undefined, { backupRoot: backups, isRunning: async () => true }),
+    ).rejects.toThrow(/while the game is running/);
+    for (const bad of ["../escape", "a/b", "a\\b", "..", "."]) {
+      await expect(listWorldBackups(bad, backups)).rejects.toThrow(/invalid levelId/);
+      await expect(restoreWorldBackup(target, bad, undefined, { backupRoot: backups, isRunning: async () => false })).rejects.toThrow(/invalid levelId/);
+      await expect(restoreWorldBackup(target, "Xy+z=", bad, { backupRoot: backups, isRunning: async () => false })).rejects.toThrow(/invalid backup/);
+    }
   });
 });

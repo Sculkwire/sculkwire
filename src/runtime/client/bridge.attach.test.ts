@@ -156,4 +156,41 @@ describe("attaching with the in-game agent", () => {
     }
     expect(stopGame).not.toHaveBeenCalled();
   }, 20_000);
+
+  it("skips waiting for a confirmation dialog when a live setting already has the target value", async () => {
+    const noopServer = createServer((socket) => {
+      let buffer = "";
+      socket.on("error", () => {});
+      socket.on("data", (chunk: Buffer) => {
+        buffer += chunk.toString("utf8");
+        for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (!line) continue;
+          const req = JSON.parse(line) as Request;
+          let result: unknown = {};
+          if (req.method === "engine.status") result = { build: "1.26.60.30", hooked: true, tick: 1, resolved: {}, missing: [] };
+          else if (req.method === "ui.screen") result = { name: "start_screen", stack: ["start_screen"], modal: false };
+          else if (req.method === "settings.set") result = { id: req.params?.id, previous: true, value: true };
+          else if (req.method === "settings.get") result = { id: req.params?.id, type: "bool", value: false };
+          socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result })}\n`);
+        }
+      });
+    });
+    const ready = Promise.withResolvers<void>();
+    noopServer.listen(0, "127.0.0.1", () => ready.resolve());
+    await ready.promise;
+    const port = (noopServer.address() as { port: number }).port;
+    Object.assign(engine, { port });
+    const bridge = new ClientBridge();
+    const t0 = Date.now();
+    try {
+      await bridge.start({ debuggerPort: 0, connectPort: 0 });
+      // Both LIVE_KEYS had previous === value, so neither waited 750+ ms in #dialogSince.
+      expect(Date.now() - t0).toBeLessThan(700);
+    } finally {
+      await bridge.stop();
+      noopServer.close();
+    }
+  });
 });

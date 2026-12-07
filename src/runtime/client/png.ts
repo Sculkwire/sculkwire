@@ -37,25 +37,55 @@ export function decodePng(png: Buffer): Pixels | undefined {
   if (raw.length < (stride + 1) * size.height) return undefined;
   const data = new Uint8Array(stride * size.height);
   for (let y = 0; y < size.height; y++) {
-    const filter = raw[y * (stride + 1)];
+    const rowStart = y * (stride + 1);
+    const filter = raw[rowStart];
+    const src = rowStart + 1;
     const line = y * stride;
-    for (let i = 0; i < stride; i++) {
-      const x = raw[y * (stride + 1) + 1 + i] ?? 0;
-      const a = i >= channels ? (data[line + i - channels] ?? 0) : 0;
-      const b = y > 0 ? (data[line - stride + i] ?? 0) : 0;
-      const c = i >= channels && y > 0 ? (data[line - stride + i - channels] ?? 0) : 0;
-      let v = x;
-      if (filter === 1) v = x + a;
-      else if (filter === 2) v = x + b;
-      else if (filter === 3) v = x + ((a + b) >> 1);
-      else if (filter === 4) {
-        const p = a + b - c;
-        const pa = Math.abs(p - a);
-        const pb = Math.abs(p - b);
-        const pc = Math.abs(p - c);
-        v = x + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
-      }
-      data[line + i] = v & 0xff;
+    const prev = line - stride;
+    switch (filter) {
+      case 0:
+        data.set(raw.subarray(src, src + stride), line);
+        break;
+      case 1:
+        for (let i = 0; i < channels; i++) data[line + i] = raw[src + i]!;
+        for (let i = channels; i < stride; i++) data[line + i] = (raw[src + i]! + data[line + i - channels]!) & 0xff;
+        break;
+      case 2:
+        if (y === 0) {
+          data.set(raw.subarray(src, src + stride), line);
+        } else {
+          for (let i = 0; i < stride; i++) data[line + i] = (raw[src + i]! + data[prev + i]!) & 0xff;
+        }
+        break;
+      case 3:
+        if (y === 0) {
+          for (let i = 0; i < channels; i++) data[line + i] = raw[src + i]!;
+          for (let i = channels; i < stride; i++) data[line + i] = (raw[src + i]! + (data[line + i - channels]! >> 1)) & 0xff;
+        } else {
+          for (let i = 0; i < channels; i++) data[line + i] = (raw[src + i]! + (data[prev + i]! >> 1)) & 0xff;
+          for (let i = channels; i < stride; i++) data[line + i] = (raw[src + i]! + ((data[line + i - channels]! + data[prev + i]!) >> 1)) & 0xff;
+        }
+        break;
+      case 4:
+        if (y === 0) {
+          for (let i = 0; i < channels; i++) data[line + i] = raw[src + i]!;
+          for (let i = channels; i < stride; i++) data[line + i] = (raw[src + i]! + data[line + i - channels]!) & 0xff;
+        } else {
+          for (let i = 0; i < channels; i++) data[line + i] = (raw[src + i]! + data[prev + i]!) & 0xff;
+          for (let i = channels; i < stride; i++) {
+            const a = data[line + i - channels]!;
+            const b = data[prev + i]!;
+            const c = data[prev + i - channels]!;
+            const p = a + b - c;
+            const pa = p >= a ? p - a : a - p;
+            const pb = p >= b ? p - b : b - p;
+            const pc = p >= c ? p - c : c - p;
+            data[line + i] = (raw[src + i]! + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c)) & 0xff;
+          }
+        }
+        break;
+      default:
+        return undefined;
     }
   }
   return { ...size, channels, data };

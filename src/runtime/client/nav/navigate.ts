@@ -291,7 +291,14 @@ export async function navigate(pc: PlayerController, target: Vec3 | { x: number;
       const outcome = await followPath(pc, grid, r.path, r.status === "found", goal, radius, opts, stats, deadline, watched, signal, r.provisional ? grid.version : undefined);
       // Blocks unknown before a leg may have loaded on the way: fetch them again for the next plan.
       if (leg) grid.forgetUnknown();
-      if (outcome === "arrived") continue;
+      if (outcome === "arrived") {
+        const now = await world.state();
+        const gg = goal.point();
+        if (!gg || (horizontalDistance(now.location, gg) <= radius && (!goal.hasY || Math.abs(now.location.y - gg.y) <= 1.5))) continue;
+        await hands.sleep(TICK_MS, signal);
+        if (++stats.replans > MAX_REPLANS) return { ok: false, message: `gave up after ${MAX_REPLANS} replans (${summary(now)})`, path: pathOut() };
+        continue;
+      }
       if (outcome === "timeout") continue;
       // More of the window arrived after a provisional plan: plan again with it (not a replan for the limit).
       if (outcome === "refine") continue;
@@ -430,11 +437,11 @@ async function followPath(
       // The last step: walk the final bit straight to the exact goal (or plan the next leg of a partial path).
       if (!complete) return "end";
       const dist = horizontalDistance(p, g);
-      if (dist <= radius) return "arrived";
+      if (dist <= radius && (!goal.hasY || Math.abs(p.y - g.y) <= 1.5)) return "arrived";
       finalSince ??= now;
-      if (now - finalSince > 3000) return "replan";
+      if (now - finalSince > (dist <= radius && s.onGround ? 500 : 3000)) return "replan";
       const coast = dist < 1.2 && Math.floor(now / 100) % 2 === 1;
-      await hands.walk(coast ? undefined : yawTo(p, g), false);
+      await hands.walk(dist <= radius || coast ? undefined : yawTo(p, g), false);
       lookPoint = g;
       await hands.sleep(TICK_MS, signal);
       continue;
@@ -607,8 +614,11 @@ async function clickDoor(pc: PlayerController, grid: GridCache, door: PathStep, 
     const [ax, az] = DOOR_AIMS[attempt] as readonly [number, number];
     await pc.lookAtPoint({ x: door.x + ax, y: door.y + 0.8, z: door.z + az }, 6, signal);
     await hands.use(true);
-    await hands.sleep(80, signal);
-    await hands.use(false);
+    try {
+      await hands.sleep(80, signal);
+    } finally {
+      await hands.use(false);
+    }
     await hands.sleep(250, signal);
     await grid.refresh({ x: door.x, y: door.y, z: door.z }, 0);
     if (isClosed() === (want === "closed")) return true;
@@ -634,8 +644,8 @@ function ladderWall(grid: GridCache, x: number, y: number, z: number): Vec3 | un
  * reached by at most a one-block step up or a drop of up to 3, with no hazard on the way. Unknown blocks count as
  * blocked.
  */
-export function straightLineClear(grid: { at: GridCache["at"] }, from: Vec3, to: Vec3): boolean {
-  const dist = horizontalDistance(from, to);
+export function straightLineClear(grid: { at: GridCache["at"] }, from: Vec3, to: { x: number; z: number; y?: number }): boolean {
+  const dist = Math.hypot(to.x - from.x, to.z - from.z);
   let y = Math.floor(from.y + 0.01);
   let floor = standAt(grid, Math.floor(from.x), y, Math.floor(from.z))?.floor ?? from.y;
   let bx = Math.floor(from.x);
@@ -666,7 +676,7 @@ export function straightLineClear(grid: { at: GridCache["at"] }, from: Vec3, to:
       }
     }
   }
-  return true;
+  return to.y === undefined || Math.abs(floor - to.y) <= 1.5;
 }
 
 /**
@@ -684,9 +694,10 @@ export async function moveToAction(
   const s = await pc.world.state();
   const grid = gridFor(pc.world);
   grid.dimension(s.dimension);
-  const goal = { x: action.x, y: action.y ?? s.location.y, z: action.z };
-  const lo = { x: Math.floor(Math.min(s.location.x, goal.x)) - 1, y: Math.floor(Math.min(s.location.y, goal.y)) - 4, z: Math.floor(Math.min(s.location.z, goal.z)) - 1 };
-  const hi = { x: Math.floor(Math.max(s.location.x, goal.x)) + 1, y: Math.floor(Math.max(s.location.y, goal.y)) + 3, z: Math.floor(Math.max(s.location.z, goal.z)) + 1 };
+  const goalY = action.y ?? s.location.y;
+  const goal = { x: action.x, z: action.z, ...(action.y !== undefined ? { y: action.y } : {}) };
+  const lo = { x: Math.floor(Math.min(s.location.x, goal.x)) - 1, y: Math.floor(Math.min(s.location.y, goalY)) - 4, z: Math.floor(Math.min(s.location.z, goal.z)) - 1 };
+  const hi = { x: Math.floor(Math.max(s.location.x, goal.x)) + 1, y: Math.floor(Math.max(s.location.y, goalY)) + 3, z: Math.floor(Math.max(s.location.z, goal.z)) + 1 };
   const far = hi.x - lo.x > 96 || hi.z - lo.z > 96;
   if (!far) await grid.ensure(lo, hi, GRID_MAX_AGE_MS);
   const nav = (note: string) => {

@@ -34,9 +34,9 @@ Sculkwire gives your AI agent the Bedrock docs, a validator, a test server and t
 
 | Category | Tools |
 |---|---|
-| Knowledge | `docs_search`, `api_lookup`, `component_lookup`, `command_lookup`, `molang_lookup`, `molang_eval`, `vanilla_example`, `changelog_search`, `knowledge_versions` |
+| Knowledge | `docs_search`, `docs_read`, `api_lookup`, `component_lookup`, `command_lookup`, `molang_lookup`, `molang_eval`, `vanilla_example`, `vanilla_read`, `changelog_search`, `knowledge_versions` |
 | Validation | `validate_pack`, `validate_file`, `pack_fix_versions` |
-| Server | `bds_check`, `gametest_run`, `bds_session_start`, `bds_session_command`, `bds_session_logs`, `bds_session_stop`, `script_profile` |
+| Server | `bds_check`, `gametest_run`, `bds_session_start`, `bds_session_list`, `bds_session_command`, `bds_session_logs`, `bds_session_stop`, `script_profile` |
 | Game | `game_launch`, `game_status`, `game_command`, `game_reload`, `game_log`, `game_screenshot`, `game_query`, `game_registry`, `wait_until`, `game_events`, `scene_save`, `scene_reset`, `scene_list`, `game_input`, `game_input_lock`, `game_ui`, `game_settings`, `world_settings`, `game_worlds`, `game_stop` |
 | Player | `player_act`, `player_job`, `player_state`, `player_inventory` |
 | Containers and Crafting | `container`, `craft`, `interact`, `screen` |
@@ -153,7 +153,7 @@ Details are in [Install and Update](docs/install.md#updates).
 
 Most tools also have a command; `sculk --help` lists them. Installed, the command is `sculk`. In a git checkout, use `node src/cli.ts` instead.
 
-Tools that work on state the MCP server keeps between calls have no command: `bds_session_*`, `script_profile`, `game_launch` and the tools on the client it launched (`game_command`, `game_reload`, `game_query`, `game_registry`, `game_screenshot`, `game_input`, `player_act`, `player_job`, `player_state`). `sculk game check` runs a whole launch in one command instead. `command_lookup`, `molang_lookup`, `vanilla_example` and `validate_file` have no command either.
+Tools that work on state the MCP server keeps between calls have no command: `bds_session_*`, `script_profile`, `game_launch` and the tools on the client it launched (`game_command`, `game_reload`, `game_query`, `game_registry`, `game_screenshot`, `game_input`, `wait_until`, `game_events`, `scene_save`, `scene_reset`, `scene_list`, `player_act`, `player_job`, `player_state`). `sculk game check` runs a whole launch in one command instead. `command_lookup`, `molang_lookup`, `vanilla_example` and unsaved-text `validate_file` have no command either (`sculk validate <file>` validates a single file on disk).
 
 ```sh
 sculk validate path/to/addon            # Exit code 1 when errors are found

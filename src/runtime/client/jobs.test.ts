@@ -145,6 +145,53 @@ describe("PlayJobs", () => {
     expect(() => jobs.status()).toThrow(/no play job/);
     expect(() => jobs.status("play-9")).toThrow(/no play job play-9/);
   });
+
+  it("serializes overlapping start() calls so two jobs never run concurrently", async () => {
+    const jobs = new PlayJobs();
+    let active = 0;
+    let maxActive = 0;
+    const tracked = (label: string): PlayRunner => async ({ signal }) => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      try {
+        while (!signal.aborted) await sleep(15);
+        await sleep(20);
+      } finally {
+        active--;
+      }
+      return {
+        goal: label,
+        steps: 0,
+        stoppedBy: "error",
+        message: "cancelled",
+        durationMs: 0,
+        goalCheck: { kind: "free", known: false, progress: "" },
+        plan: [],
+        orders: {},
+        stats: { decisions: 0, kills: 0, killed: {}, otherDeaths: {}, swings: 0, hits: 0, misses: 0, crits: 0, hitsTaken: 0, damageTaken: 0, blocked: 0, deaths: 0 },
+        trace: [],
+      };
+    };
+    await jobs.start("first", tracked("first"));
+    const [second, third] = await Promise.all([jobs.start("second", tracked("second")), jobs.start("third", tracked("third"))]);
+    expect(maxActive).toBe(1);
+    expect(second.id).toBe("play-2");
+    expect(third.id).toBe("play-3");
+    expect(jobs.current?.id).toBe("play-3");
+    await jobs.stopAll("test over");
+  });
+
+  it("returns from wait immediately when signal is already aborted", async () => {
+    const jobs = new PlayJobs();
+    await jobs.start("g", fakeLoop(100, 20));
+    const ac = new AbortController();
+    ac.abort();
+    const t = Date.now();
+    const r = await jobs.wait(undefined, 10_000, { signal: ac.signal });
+    expect(Date.now() - t).toBeLessThan(200);
+    expect(r.status).toBe("running");
+    await jobs.stopAll("test over");
+  });
 });
 
 describe("runActions", () => {

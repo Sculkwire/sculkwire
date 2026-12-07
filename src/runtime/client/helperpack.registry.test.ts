@@ -25,18 +25,29 @@ function loadHelper(registries: { block: string[]; item: string[]; mob: string[]
     clearRun: () => undefined,
     afterEvents: { scriptEventReceive: { subscribe: (h: Handler) => void (onQuery = h) } },
   };
+  const calls = { block: 0, item: 0, mob: 0 };
   // The game hands out type objects (and, for entities, once an iterator), in no particular order.
-  const types = (list: string[]) => ({ getAll: () => [...list].reverse().map((id) => ({ id })) });
+  const types = (kind: "block" | "item" | "mob", list: string[]) => ({
+    getAll: () => {
+      calls[kind]++;
+      return [...list].reverse().map((id) => ({ id }));
+    },
+  });
   const lines = runHelperScript({
-    BlockTypes: types(registries.block),
+    BlockTypes: types("block", registries.block),
     BlockVolume: class {},
-    EntityTypes: { getAll: () => types(registries.mob).getAll()[Symbol.iterator]() },
-    ItemTypes: types(registries.item),
+    EntityTypes: {
+      getAll: () => {
+        calls.mob++;
+        return [...registries.mob].reverse().map((id) => ({ id }))[Symbol.iterator]();
+      },
+    },
+    ItemTypes: types("item", registries.item),
     system,
     world,
   });
   let id = 0;
-  return async (params: Record<string, unknown>): Promise<unknown> => {
+  const query = async (params: Record<string, unknown>): Promise<unknown> => {
     const qid = ++id;
     onQuery?.(queryEvent(params, qid));
     const reply = replyIn(lines, qid);
@@ -44,6 +55,7 @@ function loadHelper(registries: { block: string[]; item: string[]; mob: string[]
     if (!reply.ok) throw new Error(reply.error);
     return reply.result;
   };
+  return Object.assign(query, { calls });
 }
 
 describe("helper registry query", () => {
@@ -55,6 +67,8 @@ describe("helper registry query", () => {
     expect(first.ids[0]).toBe("minecraft:block_0000");
     const last = (await query({ kind: "registry", registry: "block", offset: 800 })) as { ids: string[] };
     expect(last.ids).toEqual(ids("block", 950).slice(800));
+    // Multiple pages reuse the cached sorted list instead of calling BlockTypes.getAll() every page.
+    expect(query.calls.block).toBe(1);
     expect(await query({ kind: "registry", registry: "mob" })).toEqual({ total: 2, offset: 0, ids: ["minecraft:cow", "minecraft:zombie"] });
     await expect(query({ kind: "registry", registry: "biome" })).rejects.toThrow(/block, item, mob/);
   });

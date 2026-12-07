@@ -59,9 +59,9 @@ function parse(file: Buffer): { type: string; data: Buffer; crcOk: boolean }[] {
 }
 
 describe("recompressPng", () => {
-  it("deflates a stored PNG into one IDAT with the same pixels and keeps the other chunks", () => {
+  it("deflates a stored PNG into one IDAT with the same pixels and keeps the other chunks", async () => {
     const stored = png(0);
-    const out = recompressPng(stored);
+    const out = await recompressPng(stored);
     expect(out).toBeDefined();
     expect(out!.length).toBeLessThan(stored.length / 2);
     expect(out!.subarray(0, 8).equals(SIGNATURE)).toBe(true);
@@ -72,13 +72,13 @@ describe("recompressPng", () => {
     expect(inflateSync(parsed[2]!.data).equals(pixels())).toBe(true);
   });
 
-  it("leaves an already compressed PNG alone", () => {
-    expect(recompressPng(png(9))).toBeUndefined();
+  it("leaves an already compressed PNG alone", async () => {
+    expect(await recompressPng(png(9))).toBeUndefined();
   });
 
-  it("leaves a JPEG and a truncated PNG alone", () => {
-    expect(recompressPng(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 0xff, 0xd9]))).toBeUndefined();
-    expect(recompressPng(png(0).subarray(0, 60))).toBeUndefined();
+  it("leaves a JPEG and a truncated PNG alone", async () => {
+    expect(await recompressPng(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 0xff, 0xd9]))).toBeUndefined();
+    expect(await recompressPng(png(0).subarray(0, 60))).toBeUndefined();
   });
 });
 

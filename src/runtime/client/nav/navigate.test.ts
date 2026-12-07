@@ -96,6 +96,14 @@ describe("navigate when the first window holds no way", () => {
     expect(r.ok).toBe(false);
     expect(r.message).toMatch(/The closest reachable spot is 0, 0, 3, 13\.0 blocks away\. Tried a window of 128 x 128 blocks around the player and walked 1 leg\(s\) to the closest spot, getting within [\d.]+ blocks of the target: the closest spot is where the player stands$/);
   });
+
+  it("does not spin infinitely when horizontally within radius of a goal at an unreachable y", async () => {
+    // Player stands at (0.5, 0, 0.5) on flat ground; goal is directly above at y = 5 with no way up.
+    const { pc } = await start(() => ground);
+    const r = await drive(navigate(pc, { x: 0.5, y: 5, z: 0.5 }, { radius: 1, timeoutMs: 10_000 }), 10, 30_000);
+    expect(r.ok).toBe(false);
+    expect(r.message).toMatch(/no way to reach|closest spot is where the player stands/);
+  });
 });
 
 describe("planning in the widest window", () => {
