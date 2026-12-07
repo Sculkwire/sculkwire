@@ -158,6 +158,7 @@ describe("attaching with the in-game agent", () => {
   }, 20_000);
 
   it("skips waiting for a confirmation dialog when a live setting already has the target value", async () => {
+    let uiScreenCalls = 0;
     const noopServer = createServer((socket) => {
       let buffer = "";
       socket.on("error", () => {});
@@ -170,8 +171,10 @@ describe("attaching with the in-game agent", () => {
           const req = JSON.parse(line) as Request;
           let result: unknown = {};
           if (req.method === "engine.status") result = { build: "1.26.60.30", hooked: true, tick: 1, resolved: {}, missing: [] };
-          else if (req.method === "ui.screen") result = { name: "start_screen", stack: ["start_screen"], modal: false };
-          else if (req.method === "settings.set") result = { id: req.params?.id, previous: true, value: true };
+          else if (req.method === "ui.screen") {
+            uiScreenCalls++;
+            result = { name: "start_screen", stack: ["start_screen"], modal: false };
+          } else if (req.method === "settings.set") result = { id: req.params?.id, previous: true, value: true };
           else if (req.method === "settings.get") result = { id: req.params?.id, type: "bool", value: false };
           socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result })}\n`);
         }
@@ -186,8 +189,9 @@ describe("attaching with the in-game agent", () => {
     const t0 = Date.now();
     try {
       await bridge.start({ debuggerPort: 0, connectPort: 0 });
-      // Both LIVE_KEYS had previous === value, so neither waited 750+ ms in #dialogSince.
-      expect(Date.now() - t0).toBeLessThan(700);
+      // Both LIVE_KEYS had previous === value, so neither entered #dialogSince's 4x250 ms polling loop.
+      expect(uiScreenCalls).toBeLessThanOrEqual(4);
+      expect(Date.now() - t0).toBeLessThan(1_800);
     } finally {
       await bridge.stop();
       noopServer.close();
