@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -81,5 +81,19 @@ describe("gamefiles detect + extract", () => {
     write(join(out, "keep.txt"), "user data");
     await expect(extractPack(build, findPack(build, "vanilla")!, { out })).rejects.toThrow(/refusing/);
     expect(readFileSync(join(out, "keep.txt"), "utf8")).toBe("user data");
+  });
+
+  it("re-extracts atomically with force and leaves no temp sibling directories behind", async () => {
+    const root = fakeGame();
+    const build = inspectBuild(root)!;
+    const outParent = join(root, "cache");
+    const out = join(outParent, "pack");
+    const pack = findPack(build, "vanilla_1.21.0", "behavior")!;
+    await extractPack(build, pack, { out });
+    write(join(out, "stale.txt"), "old");
+    const forced = await extractPack(build, pack, { out, force: true });
+    expect(forced.cached).toBe(false);
+    expect(existsSync(join(out, "stale.txt"))).toBe(false);
+    expect(readdirSync(outParent)).toEqual(["pack"]);
   });
 });

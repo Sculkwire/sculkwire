@@ -44,19 +44,23 @@ export interface TypingsInstall {
   version: string;
 }
 
+const VALID_PKG = /^@minecraft\/[a-z0-9-]+$/i;
+
 const packumentPath = (pkg: string): string => cacheDir("knowledge", "npm", "packuments", `${pkg.replace("/", "__")}.json`);
 const tarballPath = (pkg: string, version: string): string =>
   cacheDir("knowledge", "npm", "tarballs", `${pkg.replace("/", "__")}-${version}.tgz`);
 
-async function packument(pkg: string, offline?: boolean): Promise<Packument> {
+async function packument(pkg: string, offline?: boolean, wanted?: string): Promise<Packument> {
+  if (!VALID_PKG.test(pkg)) throw new Error(`invalid package name: ${pkg}`);
+  const cached = await readJsonOr<Packument>(packumentPath(pkg));
+  if (cached && wanted && Object.hasOwn(cached.versions, wanted)) return cached;
   if (!offline) {
     const doc = await fetchPackument(pkg);
     await writeJsonAtomic(packumentPath(pkg), doc);
     return doc;
   }
-  const doc = await readJsonOr<Packument>(packumentPath(pkg));
-  if (!doc) throw new OfflineMissingError(`npm metadata for ${pkg}`);
-  return doc;
+  if (!cached) throw new OfflineMissingError(`npm metadata for ${pkg}`);
+  return cached;
 }
 
 /** Resolve a manifest module version to an npm version for the channel. */
@@ -150,7 +154,7 @@ export async function ensureTypings(opts: EnsureTypingsOptions): Promise<Typings
   try {
     return await installTypings(opts, channelPin);
   } catch (err) {
-    const wanted = Object.fromEntries(Object.entries(opts.modules ?? {}).filter(([pkg]) => pkg.startsWith("@minecraft/")));
+    const wanted = Object.fromEntries(Object.entries(opts.modules ?? {}).filter(([pkg]) => VALID_PKG.test(pkg)));
     const prev = await previousInstall(opts, wanted);
     if (!prev) throw err;
     progress(`Script API typings update failed (${errorMessage(err)}); using the previous install`);
@@ -171,15 +175,21 @@ async function installTypings(opts: EnsureTypingsOptions, channelPin: ChannelPin
     const pin = opts.beta ? (entry?.beta ?? entry?.default) : (entry?.default ?? entry?.beta);
     if (pin) selected[pkg] = pin;
   }
-  for (const [pkg, wanted] of Object.entries(opts.modules ?? {})) {
-    if (!pkg.startsWith("@minecraft/")) continue;
-    if (selected[pkg]?.version === wanted) continue;
-    const doc = await packument(pkg, opts.offline);
-    const version = resolveModuleVersion(Object.keys(doc.versions), wanted, opts.channel);
-    const pin = version ? npmPin(doc, parseNpmVersion(version)) : undefined;
-    if (!pin) throw new Error(`${pkg}: no npm build matches module version ${wanted} on ${opts.channel}`);
-    selected[pkg] = pin;
-  }
+  const extra = Object.entries(opts.modules ?? {}).filter(([pkg, wanted]) => {
+    if (!pkg.startsWith("@minecraft/")) return false;
+    if (!VALID_PKG.test(pkg)) throw new Error(`invalid package name: ${pkg}`);
+    return selected[pkg]?.version !== wanted;
+  });
+  const resolved = await Promise.all(
+    extra.map(async ([pkg, wanted]) => {
+      const doc = await packument(pkg, opts.offline, wanted);
+      const version = resolveModuleVersion(Object.keys(doc.versions), wanted, opts.channel);
+      const pin = version ? npmPin(doc, parseNpmVersion(version)) : undefined;
+      if (!pin) throw new Error(`${pkg}: no npm build matches module version ${wanted} on ${opts.channel}`);
+      return [pkg, pin] as const;
+    }),
+  );
+  for (const [pkg, pin] of resolved) selected[pkg] = pin;
 
   const packages = Object.fromEntries(Object.entries(selected).map(([p, pin]) => [p, pin.version]));
   const key = createHash("sha1")
@@ -204,11 +214,13 @@ async function installTypings(opts: EnsureTypingsOptions, channelPin: ChannelPin
     await mkdir(cacheDir("knowledge", "typings"), { recursive: true });
     const tmp = await mkdtemp(join(cacheDir("knowledge", "typings"), `.${key}-`));
     try {
-      for (const [pkg, file] of files) {
-        const dest = join(tmp, "node_modules", ...pkg.split("/"));
-        await mkdir(dest, { recursive: true });
-        await untar({ file, cwd: dest, strip: 1 });
-      }
+      await Promise.all(
+        files.map(async ([pkg, file]) => {
+          const dest = join(tmp, "node_modules", ...pkg.split("/"));
+          await mkdir(dest, { recursive: true });
+          await untar({ file, cwd: dest, strip: 1 });
+        }),
+      );
       await writeTypingsMeta(tmp, { channel: opts.channel, beta: !!opts.beta, packages });
       await installDir(tmp, root);
     } catch (err) {

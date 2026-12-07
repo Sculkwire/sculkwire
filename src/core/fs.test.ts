@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { exists, readJsonOr, sameFiles, writeJsonAtomic } from "./fs.ts";
+import { exists, readJsonOr, sameFiles, writeFileAtomic, writeJsonAtomic } from "./fs.ts";
 
 let base: string;
 
@@ -20,6 +20,19 @@ describe("file helpers", () => {
     expect(await readFile(path, "utf8")).toBe('{\n  "a": 1\n}\n');
     expect(await readdir(join(base, "deep"))).toEqual(["state.json"]);
     expect(await readJsonOr<{ a: number }>(path)).toEqual({ a: 1 });
+  });
+
+  it("handles concurrent atomic writes without temp filename collisions and cleans up on error", async () => {
+    const dir = join(base, "concurrent");
+    const path = join(dir, "file.txt");
+    await Promise.all(Array.from({ length: 10 }, (_, i) => writeFileAtomic(path, `v${i}`)));
+    expect(await readdir(dir)).toEqual(["file.txt"]);
+    expect(await readFile(path, "utf8")).toMatch(/^v\d$/);
+
+    const blocked = join(dir, "existing-dir");
+    await mkdir(blocked);
+    await expect(writeFileAtomic(blocked, "data")).rejects.toThrow();
+    expect((await readdir(dir)).filter((n) => n.endsWith(".tmp"))).toEqual([]);
   });
 
   it("reads a missing or broken JSON file as undefined", async () => {

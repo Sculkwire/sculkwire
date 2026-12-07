@@ -29,7 +29,7 @@ function profilesOf(config: JsonObject): JsonObject {
 /** The profile that decides (`wanted`, else `default`, else the first) and whether it (transitively) runs any filter. */
 export async function regolithPlan(root: string, wanted?: string): Promise<{ profile: string; hasFilters: boolean } | undefined> {
   const config = await readConfig(root);
-  if (!config || typeof config.regolith !== "object") return undefined;
+  if (!config || !isPlainObject(config.regolith)) return undefined;
   const profiles = profilesOf(config);
   const profile = wanted ?? ("default" in profiles ? "default" : (Object.keys(profiles)[0] ?? "default"));
   const seen = new Set<string>();
@@ -40,8 +40,9 @@ export async function regolithPlan(root: string, wanted?: string): Promise<{ pro
     const filters = p && typeof p === "object" && "filters" in p && Array.isArray(p.filters) ? p.filters : [];
     return filters.some((f: unknown) => {
       if (!f || typeof f !== "object") return false;
+      if ("disabled" in f && f.disabled === true) return false;
       if ("profile" in f && typeof f.profile === "string") return hasFilters(f.profile);
-      return !("disabled" in f && f.disabled === true);
+      return true;
     });
   };
   return { profile, hasFilters: hasFilters(profile) };
@@ -56,8 +57,8 @@ export interface RegolithExportFolders {
 /** `bpName`/`rpName` are expressions; only a quoted literal (`"'my_bp'"`) is read, anything else is unknown. */
 function exportName(expr: unknown, fallback: string): string | undefined {
   if (expr === undefined) return fallback;
-  const m = typeof expr === "string" ? /^\s*(['"])(.*)\1\s*$/.exec(expr) : null;
-  return m ? m[2] : undefined;
+  const m = typeof expr === "string" ? /^\s*(?:'([^']*)'|"([^"]*)")\s*$/.exec(expr) : null;
+  return m ? (m[1] ?? m[2]) : undefined;
 }
 
 /**
@@ -141,7 +142,7 @@ export async function regolithOutput(projectRoot: string): Promise<RegolithOutpu
     try {
       const built = await realpath(dir);
       const link = await lstat(dir);
-      outputs.push({ source: join(root, src), built });
+      outputs.push({ source: resolve(root, src), built });
       if (link.isSymbolicLink() && (!builtAt || link.mtime > builtAt)) builtAt = link.mtime;
     } catch {
       // rgl removes the folder and links it again at the start of every run: a pack gone in between is not built.

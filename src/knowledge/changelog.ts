@@ -35,18 +35,33 @@ const articlesPath = (channel: Channel): string => cacheDir("knowledge", "change
 
 const readArticles = (channel: Channel): Promise<ChangelogArticle[] | undefined> => readJsonOr<ChangelogArticle[]>(articlesPath(channel));
 
-export async function fetchChangelogs(channel: Channel): Promise<ChangelogArticle[]> {
+export async function fetchChangelogs(
+  channel: Channel,
+  opts: { baseUrl?: string; existing?: ChangelogArticle[] } = {},
+): Promise<ChangelogArticle[]> {
   return single(`changelogs:${channel}`, async () => {
+    const existing = opts.existing ?? (await readArticles(channel)) ?? [];
+    const cachedById = new Map(existing.map((a) => [a.id, a]));
     progress(`downloading ${channel} changelogs from feedback.minecraft.net`);
     const converter = new NodeHtmlMarkdown({ maxConsecutiveNewlines: 2 });
-    const out: ChangelogArticle[] = [];
-    let url: string | null = `${zendeskArticlesUrl(channel)}?per_page=100&sort_by=created_at&sort_order=desc`;
+    const fetched: ChangelogArticle[] = [];
+    const seenIds = new Set<number>();
+    const baseUrl = opts.baseUrl ?? zendeskArticlesUrl(channel);
+    let url: string | null = `${baseUrl}?per_page=100&sort_by=created_at&sort_order=desc`;
+    let reachedCached = false;
     while (url) {
       const page: ZendeskPage = await httpJson<ZendeskPage>(url);
       for (const a of page.articles) {
         const version = changelogTitleVersion(a.title);
         if (!version) continue;
-        out.push({
+        const cached = cachedById.get(a.id);
+        if (cached && cached.updated === a.updated_at) {
+          fetched.push(cached);
+          seenIds.add(a.id);
+          reachedCached = true;
+          continue;
+        }
+        fetched.push({
           id: a.id,
           title: a.title,
           version,
@@ -55,9 +70,12 @@ export async function fetchChangelogs(channel: Channel): Promise<ChangelogArticl
           url: a.html_url,
           markdown: converter.translate(a.body ?? ""),
         });
+        seenIds.add(a.id);
       }
+      if (reachedCached) break;
       url = page.next_page;
     }
+    const out = reachedCached ? [...fetched, ...existing.filter((a) => !seenIds.has(a.id))] : fetched;
     await writeJsonAtomic(articlesPath(channel), out);
     progress(`${out.length} ${channel} changelog articles cached`);
     return out;
@@ -200,8 +218,12 @@ export async function searchChangelogs(opts: {
   const limit = opts.limit ?? 10;
   const ranged = opts.from !== undefined || opts.to !== undefined;
   const inRange = (version: string) => !ranged || inVersionRange(version, opts.from, opts.to);
-  const byVersion = (a: { version: string }, b: { version: string }) =>
-    compareGameVersions(parseGameVersion(a.version)!, parseGameVersion(b.version)!);
+  const byVersion = (a: { version: string }, b: { version: string }): number => {
+    const va = parseGameVersion(a.version);
+    const vb = parseGameVersion(b.version);
+    if (!va || !vb) return va ? 1 : vb ? -1 : a.version.localeCompare(b.version);
+    return compareGameVersions(va, vb);
+  };
   const newest = [...articles].sort(byVersion).at(-1)?.version ?? "";
   const result: ChangelogSearchResult = { channel: opts.channel, version: newest, query: opts.query, hits: [] };
   if (opts.from) result.from = opts.from;

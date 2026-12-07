@@ -84,15 +84,37 @@ export function parseDoc(lines: string[]): DtsDoc {
   return doc;
 }
 
-/** Bracket depth change ignoring `<>` (arrow functions contain `>`) and string contents. */
+/** Strip a trailing `//` comment outside string literals (respecting backslash escapes). */
+function stripLineComment(line: string): string {
+  let quote = "";
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "/" && line[i + 1] === "/") return line.slice(0, i).trimEnd();
+    if (ch === "'" || ch === '"' || ch === "`") quote = ch;
+  }
+  return line;
+}
+
+/** Bracket depth change ignoring `<>` (arrow functions contain `>`), string contents (with escapes) and `//` comments. */
 function depthDelta(line: string): number {
   let d = 0;
   let quote = "";
-  for (const ch of line) {
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
     if (quote) {
-      if (ch === quote) quote = "";
+      if (ch === "\\") {
+        i++;
+      } else if (ch === quote) {
+        quote = "";
+      }
       continue;
     }
+    if (ch === "/" && line[i + 1] === "/") break;
     if (ch === "'" || ch === '"' || ch === "`") quote = ch;
     else if (ch === "(" || ch === "{" || ch === "[") d++;
     else if (ch === ")" || ch === "}" || ch === "]") d--;
@@ -132,10 +154,11 @@ export function parseDts(text: string, module: string): DtsSymbol[] {
         doc = [];
         continue;
       }
-      let decl = trimmed;
-      let depth = depthDelta(trimmed);
+      let decl = stripLineComment(trimmed);
+      let depth = depthDelta(decl);
       while ((depth > 0 || !/[;,]$/.test(decl)) && i < lines.length - 1 && !/^}/.test(lines[i + 1] ?? "")) {
-        const next = (lines[++i] ?? "").trim();
+        const next = stripLineComment((lines[++i] ?? "").trim());
+        if (!next) continue;
         decl += ` ${next}`;
         depth += depthDelta(next);
       }
@@ -170,24 +193,28 @@ export function parseDts(text: string, module: string): DtsSymbol[] {
     const keyword = top[1];
     const kind: DtsKind =
       keyword === "const" || keyword === "let" || keyword === "var" ? "variable" : (keyword as DtsKind);
-    let decl = trimmed;
+    let decl = stripLineComment(trimmed);
     const sym: DtsSymbol = { module, name: top[2], kind, signature: "", doc: parseDoc(doc) };
     doc = [];
-    if ((kind === "class" || kind === "interface" || kind === "enum") && decl.endsWith("{")) {
-      sym.signature = decl.replace(/\s*\{$/, "").replace(/^export (?:declare )?/, "");
-      const ext = /\bextends\s+(.+?)(?:\s+implements\b|$)/.exec(sym.signature);
-      if (ext?.[1]) sym.bases = ext[1].split(",").map((b) => b.trim().replace(/<.*$/, ""));
-      if (decl.endsWith("{}")) {
+    if (kind === "class" || kind === "interface" || kind === "enum") {
+      while (!decl.endsWith("{") && !decl.endsWith("{}") && !decl.endsWith(";") && i < lines.length - 1) {
+        const next = stripLineComment((lines[++i] ?? "").trim());
+        if (next) decl += ` ${next}`;
+      }
+      if (decl.endsWith("{") || decl.endsWith("{}")) {
+        const empty = decl.endsWith("{}");
+        sym.signature = decl.replace(/\s*\{\}?$/, "").replace(/^export (?:declare )?/, "");
+        const ext = /\bextends\s+(.+?)(?:\s+implements\b|$)/.exec(sym.signature);
+        if (ext?.[1]) sym.bases = ext[1].split(",").map((b) => b.trim().replace(/<.*$/, ""));
         out.push(sym);
+        if (!empty) container = sym;
         continue;
       }
-      out.push(sym);
-      container = sym;
-      continue;
     }
-    let depth = depthDelta(trimmed);
+    let depth = depthDelta(decl);
     while ((depth > 0 || !decl.endsWith(";")) && i < lines.length - 1) {
-      const next = (lines[++i] ?? "").trim();
+      const next = stripLineComment((lines[++i] ?? "").trim());
+      if (!next) continue;
       decl += `\n${next}`;
       depth += depthDelta(next);
     }

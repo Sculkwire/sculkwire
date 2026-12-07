@@ -1,4 +1,4 @@
-import { accessSync, constants } from "node:fs";
+import { accessSync, constants, statSync } from "node:fs";
 import { extname, join } from "node:path";
 
 /**
@@ -16,14 +16,15 @@ export function findOnPath(
   const get = (key: string): string | undefined =>
     env[key] ?? (win ? env[Object.keys(env).find((k) => k.toUpperCase() === key) ?? ""] : undefined);
   const exts = win && !extname(name) ? (get("PATHEXT") || ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean) : [""];
-  for (const dir of (get("PATH") ?? "").split(win ? ";" : ":")) {
+  for (const raw of (get("PATH") ?? "").split(win ? ";" : ":")) {
+    const dir = win ? raw.replace(/^"+|"+$/g, "") : raw;
     if (!dir) continue;
     for (const ext of exts) {
       const candidate = join(dir, name + ext);
       try {
         // Windows has no execute bit: a PATHEXT match that exists is runnable.
         accessSync(candidate, win ? constants.F_OK : constants.X_OK);
-        return candidate;
+        if (statSync(candidate).isFile()) return candidate;
       } catch {
         // keep looking
       }

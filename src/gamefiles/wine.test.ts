@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -66,5 +66,35 @@ describe.skipIf(process.platform === "win32")("wine prefix game folders", () => 
     const found = [join(bol, "games", "release", "9.2.0"), join(flarial, "games", "release", "9.1.0")];
     expect(wineGameDirs(home)).toEqual(found);
     expect(gameDirCandidates({ SCULKWIRE_GAME_DIRS: "/a" }, "linux", home)).toEqual([join(home, ".local", "share", "mcbe-gdk-linux", "game"), ...found, "/a"]);
+  });
+
+  it("skips non-prefix subtrees, deduplicates symlinked Steam roots and ignores non-launcher prefixes", () => {
+    // Prefix inside skipped subtrees must be ignored.
+    for (const rel of [
+      join(".local", "share", "flatpak", "app", "drive_c"),
+      join(".local", "share", "Trash", "files", "drive_c"),
+      join(".local", "share", "Steam", "steamapps", "common", "SomeGame", "drive_c"),
+      join(".local", "share", "cache", "pfx", "drive_c"),
+    ]) {
+      mkdirSync(join(home, rel, "users", "u", "AppData", "Roaming", "Minecraft Bedrock", "Users"), { recursive: true });
+    }
+    // Symlinked Steam compatdata root should only return the real folder once.
+    const steamCompat = join(home, ".local", "share", "Steam", "steamapps", "compatdata");
+    mkdirSync(join(steamCompat, "123", "pfx", "drive_c", "users", "steamuser", "AppData", "Roaming", "Minecraft Bedrock", "Users"), {
+      recursive: true,
+    });
+    mkdirSync(join(home, ".steam"), { recursive: true });
+    symlinkSync(join(home, ".local", "share", "Steam"), join(home, ".steam", "steam"));
+
+    const found = wineAppDataDirs(home);
+    expect(found).toEqual([
+      join(steamCompat, "123", "pfx", "drive_c", "users", "steamuser", "AppData", "Roaming", "Minecraft Bedrock"),
+    ]);
+
+    // A plain .wine prefix or Games/<name> prefix must not walk up into $HOME or /home.
+    mkdirSync(join(home, ".wine", "drive_c"), { recursive: true });
+    writeFileSync(join(home, "Minecraft.Windows.exe"), "");
+    expect(launcherGameDirs(join(home, ".wine"))).toEqual([]);
+    expect(launcherGameDirs(join(home, "Games", "mc"))).toEqual([]);
   });
 });

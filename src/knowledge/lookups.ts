@@ -6,6 +6,7 @@ import { readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { memoAsync } from "../core/memo.ts";
 import { type Channel, compareDotted } from "../core/version.ts";
+import { DEFAULT_READ_LIMIT, type LineSlice, resolveContainedFile, sliceLines, validateRelativeInput } from "./docs.ts";
 import { listEngineSchemas, listFiles, type RawCommand, readCommands, readVanillaData } from "./metadata.ts";
 import { lookupRockide, type RockideLookup, rockideComponentIds } from "./rockide.ts";
 import { ensureBedrockSamples, type SamplesCheckout, type SamplesPart } from "./samples.ts";
@@ -320,10 +321,51 @@ export interface VanillaExampleResult extends SourceTag {
   totalFiles: number;
 }
 
-const packFiles = memo(async (s) => ({
-  behavior_pack: await listFiles(join(s.root, "behavior_pack"), ".json"),
-  resource_pack: await listFiles(join(s.root, "resource_pack"), ".json"),
-}));
+interface CachedPackFile {
+  rel: string;
+  content: string;
+}
+
+const PACK_READ_CONCURRENCY = 64;
+const packFileCache = new Map<string, Promise<CachedPackFile[]>>();
+
+/**
+ * Memoizes each pack folder separately per tag with its file contents so repeated `vanillaExample` lookups are
+ * instant. An empty result (pack not checked out yet) is never cached so a later sparse checkout extension is seen.
+ */
+function readPackFiles(s: SamplesCheckout, dirName: "behavior_pack" | "resource_pack"): Promise<CachedPackFile[]> {
+  const key = `${s.tag}:${dirName}`;
+  const existing = packFileCache.get(key);
+  if (existing) return existing;
+  const p = (async () => {
+    const files = await listFiles(join(s.root, dirName), ".json");
+    if (!files.length) return [];
+    const results = new Array<CachedPackFile>(files.length);
+    let next = 0;
+    const workers = Array.from({ length: Math.min(PACK_READ_CONCURRENCY, files.length) }, async () => {
+      while (next < files.length) {
+        const idx = next++;
+        const file = files[idx]!;
+        results[idx] = {
+          rel: relative(s.root, file).split("\\").join("/"),
+          content: await readFile(file, "utf8"),
+        };
+      }
+    });
+    await Promise.all(workers);
+    return results;
+  })();
+  packFileCache.set(key, p);
+  p.then(
+    (res) => {
+      if (!res.length && packFileCache.get(key) === p) packFileCache.delete(key);
+    },
+    () => {
+      if (packFileCache.get(key) === p) packFileCache.delete(key);
+    },
+  );
+  return p;
+}
 
 function excerptAround(lines: string[], index: number, before = 2, after = 8): string {
   const start = Math.max(0, index - before);
@@ -345,32 +387,32 @@ export async function vanillaExample(opts: {
   const samples = await ensureBedrockSamples({ channel: opts.channel, offline: opts.offline, parts });
   const limit = opts.limit ?? 8;
   const identifier = opts.identifier.trim();
-  const files = await packFiles(samples);
-  const candidates = [
-    ...(pack !== "resource" ? files.behavior_pack : []),
-    ...(pack !== "behavior" ? files.resource_pack : []),
-  ];
+  const [bpFiles, rpFiles, vanilla] = await Promise.all([
+    pack !== "resource" ? readPackFiles(samples, "behavior_pack") : Promise.resolve([] as CachedPackFile[]),
+    pack !== "behavior" ? readPackFiles(samples, "resource_pack") : Promise.resolve([] as CachedPackFile[]),
+    vanillaData(samples),
+  ]);
+  const candidates = [...bpFiles, ...rpFiles];
   const quoted = `"${identifier}"`;
   const keyRe = new RegExp(`"${identifier.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"\\s*:`);
   const asKey: VanillaExample[] = [];
   const asValue: VanillaExample[] = [];
   let totalFiles = 0;
-  for (const file of candidates) {
-    const content = await readFile(file, "utf8");
+  for (const { rel, content } of candidates) {
     if (!content.includes(quoted)) continue;
     totalFiles++;
     const lines = content.split(/\r?\n/);
     const idx = lines.findIndex((l) => l.includes(quoted));
     const isKey = keyRe.test(lines[idx] ?? "");
     const ex: VanillaExample = {
-      file: relative(samples.root, file).split("\\").join("/"),
+      file: rel,
       line: idx + 1,
       asKey: isKey,
       excerpt: excerptAround(lines, idx),
     };
     (isKey ? asKey : asValue).push(ex);
   }
-  const ids = (await vanillaData(samples)).get(identifier.includes(":") ? identifier : `minecraft:${identifier}`) ?? [];
+  const ids = vanilla.get(identifier.includes(":") ? identifier : `minecraft:${identifier}`) ?? [];
   return {
     ...tagOf(samples),
     identifier,
@@ -378,4 +420,36 @@ export async function vanillaExample(opts: {
     examples: [...asKey, ...asValue].slice(0, limit),
     totalFiles,
   };
+}
+
+export interface VanillaReadResult extends LineSlice {
+  file: string;
+  channel: Channel;
+  tag: string;
+}
+
+function samplesPartFor(relPath: string): SamplesPart {
+  if (relPath.startsWith("behavior_pack/")) return "behavior_pack";
+  if (relPath.startsWith("resource_pack/")) return "resource_pack";
+  return "metadata";
+}
+
+export async function vanillaRead(opts: {
+  file: string;
+  offset?: number;
+  limit?: number;
+  channel: Channel;
+  offline?: boolean;
+}): Promise<VanillaReadResult> {
+  const cleanRel = validateRelativeInput(opts.file, "vanilla samples file");
+  const offset = opts.offset ?? 1;
+  const limit = opts.limit ?? DEFAULT_READ_LIMIT;
+  // Validate offset/limit early before touching the checkout.
+  sliceLines("", offset, limit);
+  const part = samplesPartFor(cleanRel);
+  const samples = await ensureBedrockSamples({ channel: opts.channel, offline: opts.offline, parts: [part] });
+  const { abs, rel } = await resolveContainedFile(samples.root, cleanRel, "vanilla samples file");
+  const raw = await readFile(abs, "utf8");
+  const sliced = sliceLines(raw, offset, limit);
+  return { file: rel, channel: opts.channel, tag: samples.tag, ...sliced };
 }

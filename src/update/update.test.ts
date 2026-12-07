@@ -9,7 +9,7 @@ import { autoUpdate, versionInfo } from "./auto.ts";
 import { runUpdate } from "./cli.ts";
 import { readChannel, saveChannel } from "./config.ts";
 import { rollback, update } from "./install.ts";
-import { initLayout, layout, type Layout, readCurrent, type Running } from "./layout.ts";
+import { initLayout, layout, type Layout, markInUse, prune, readCurrent, type Running } from "./layout.ts";
 import { dueForCheck, readState } from "./state.ts";
 import { compareTags, isNewer, latestTarget, newestTag } from "./tags.ts";
 
@@ -139,6 +139,34 @@ describe("layout", () => {
     expect(out.join("")).toMatch(/development checkout[\s\S]*git -C .* pull/);
   });
 
+  it("prints usage and exits 0 on -h and --help", async () => {
+    for (const flag of ["-h", "--help"]) {
+      const out: string[] = [];
+      const spy = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+        out.push(String(chunk));
+        return true;
+      });
+      try {
+        expect(await runUpdate([flag], { root: work })).toBe(0);
+        expect(out.join("")).toContain("usage: sculk update");
+      } finally {
+        spy.mockRestore();
+      }
+    }
+  });
+
+  it("returns exit code 2 (usage) when update fails at runtime", async () => {
+    const l = layout(root);
+    await initLayout(l, join(base, "missing.git"));
+    const errLines: string[] = [];
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      errLines.push(String(chunk));
+      return true;
+    });
+    expect(await runUpdate(["--check"], managed(l, "v0.1.0"))).toBe(2);
+    expect(errLines.join("")).toContain("sculk update:");
+  });
+
   it("defaults to the file pointer on Windows and the symlink elsewhere", () => {
     const platform = Object.getOwnPropertyDescriptor(process, "platform");
     try {
@@ -192,6 +220,34 @@ describe.each(["symlink", "file"] as const)("update with a %s pointer", (pointer
     expect(existsSync(join(l.versions, "v0.1.0"))).toBe(false);
     expect(existsSync(join(l.versions, "v0.2.0"))).toBe(false);
     expect(existsSync(join(l.versions, "v0.3.0"))).toBe(true);
+  });
+});
+
+describe("in-use protection and update lock errors", () => {
+  it("protects the current process's own marked version directory from prune and cleans up dead PID files", async () => {
+    const l = layout(root);
+    await initLayout(l, bare);
+    const vDir = join(l.versions, "v0.1.0");
+    await mkdir(vDir, { recursive: true });
+    const release = markInUse(vDir);
+    const deadPidFile = join(vDir, ".in-use", "999999999");
+    await writeFile(deadPidFile, "");
+    try {
+      expect(await prune(l, ["v0.2.0"])).toEqual([]);
+      expect(existsSync(vDir)).toBe(true);
+      expect(existsSync(deadPidFile)).toBe(false);
+    } finally {
+      release();
+    }
+    expect(await prune(l, ["v0.2.0"])).toEqual(["v0.1.0"]);
+    expect(existsSync(vDir)).toBe(false);
+  });
+
+  it("rethrows non-EEXIST lock errors instead of masking them as another running update", async () => {
+    const l = layout(root);
+    await initLayout(l, bare);
+    const brokenLockLayout: Layout = { ...l, lockFile: join(root, "no-such-dir", "update.lock") };
+    await expect(update(brokenLockLayout, { channel: "release", hooks: noDeps })).rejects.toMatchObject({ code: "ENOENT" });
   });
 });
 

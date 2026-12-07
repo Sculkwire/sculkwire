@@ -1,8 +1,8 @@
-import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { activeUserDir, splitCommand } from "./install.ts";
+import { activeUserDir, findInstalls, splitCommand } from "./install.ts";
 
 describe("splitCommand", () => {
   it("splits a launch command line with quotes", () => {
@@ -54,5 +54,44 @@ describe("activeUserDir", () => {
   it("falls back to the account whose options.txt changed last when no start left a trace", async () => {
     const root = await users({ "1234": { "options.txt": 2 }, "5678": { "options.txt": 1 }, Shared: { "options.txt": 0 } });
     expect(await activeUserDir(root)).toBe(mojang(root, "5678"));
+  });
+
+  it.skipIf(process.platform === "win32")("does not exclude sibling Wine prefixes sharing the mcbe-gdk-linux name prefix", async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), "sw-install-")));
+    dirs.push(home);
+    const siblingAppData = join(
+      home,
+      ".local",
+      "share",
+      "mcbe-gdk-linux-extra",
+      "compatdata",
+      "pfx",
+      "drive_c",
+      "users",
+      "steamuser",
+      "AppData",
+      "Roaming",
+      "Minecraft Bedrock",
+    );
+    await mkdir(join(siblingAppData, "Users"), { recursive: true });
+    const saved = {
+      HOME: process.env.HOME,
+      SCULKWIRE_MINECRAFT_DIR: process.env.SCULKWIRE_MINECRAFT_DIR,
+      SCULKWIRE_GDK_ROOT: process.env.SCULKWIRE_GDK_ROOT,
+      XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+    };
+    try {
+      process.env.HOME = home;
+      delete process.env.SCULKWIRE_MINECRAFT_DIR;
+      delete process.env.SCULKWIRE_GDK_ROOT;
+      delete process.env.XDG_DATA_HOME;
+      const installs = await findInstalls();
+      expect(installs.map((i) => i.appData)).toContain(siblingAppData);
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 });

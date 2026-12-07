@@ -3,8 +3,8 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { channelSchema, diagnosticSchema, ok } from "../core/mcp.ts";
 import { searchChangelogs } from "./changelog.ts";
-import { DOCS_ATTRIBUTION, searchDocs } from "./docs.ts";
-import { commandLookup, componentLookup, molangLookup, vanillaExample } from "./lookups.ts";
+import { DEFAULT_READ_LIMIT, DOCS_ATTRIBUTION, MAX_READ_LIMIT, readDoc, searchDocs } from "./docs.ts";
+import { commandLookup, componentLookup, molangLookup, vanillaExample, vanillaRead } from "./lookups.ts";
 import { formatMolangResult, MAX_SAMPLES, molangEval } from "./molangeval.ts";
 import { formatRockide } from "./rockide.ts";
 import { apiLookup } from "./scriptapi.ts";
@@ -104,6 +104,41 @@ export function register(server: McpServer): void {
         `${plural(r.hits.length, "hit")} in creator docs (${r.channel} ${r.docsVersion}). ${DOCS_ATTRIBUTION}\n${lines.join("\n")}`,
         { ...r },
       );
+    },
+  );
+
+  server.registerTool(
+    "docs_read",
+    {
+      title: "Read creator doc",
+      description:
+        "Read a local Microsoft Learn Minecraft Creator docs markdown file by relative `path` (as returned by " +
+        "`docs_search`), optionally sliced to a markdown `heading` section (`#`/`##`/`###`, or `Parent > Child` " +
+        "trail) and 1-based line range (`offset`, `limit`). Docs are CC-BY-4.0.",
+      inputSchema: {
+        path: z.string().min(1).describe("Relative path inside creator docs, as returned by docs_search"),
+        heading: z.string().optional().describe("Return only this markdown heading section"),
+        offset: z.number().int().min(1).default(1).describe("1-based starting line number"),
+        limit: z.number().int().min(1).max(MAX_READ_LIMIT).default(DEFAULT_READ_LIMIT).describe(`Maximum lines to return (1..${MAX_READ_LIMIT})`),
+        channel,
+        offline,
+      },
+      outputSchema: {
+        path: z.string(),
+        channel: z.string(),
+        commit: z.string(),
+        totalLines: z.number(),
+        startLine: z.number(),
+        endLine: z.number(),
+        truncated: z.boolean(),
+        content: z.string(),
+      },
+    },
+    async (args) => {
+      const r = await readDoc(args);
+      const range = r.startLine ? `lines ${r.startLine}-${r.endLine} of ${r.totalLines}` : `0 lines (total ${r.totalLines})`;
+      const more = r.truncated ? ` (truncated; next offset ${r.endLine + 1})` : "";
+      return ok(`${r.path} (${r.channel} @ ${r.commit.slice(0, 10)}, ${range}${more})\n${r.content}`, { ...r });
     },
   );
 
@@ -378,6 +413,39 @@ export function register(server: McpServer): void {
         `${r.identifier} appears in ${plural(r.totalFiles, "vanilla file")} (${r.channel} ${r.version})\n${lines.join("\n")}`,
         { ...r, ids: r.ids.map((i) => ({ ...i })) },
       );
+    },
+  );
+
+  server.registerTool(
+    "vanilla_read",
+    {
+      title: "Read vanilla samples file",
+      description:
+        "Read a local vanilla `bedrock-samples` file by relative `file` path (as returned by `vanilla_example`, " +
+        "e.g. `behavior_pack/entities/creeper.json`), with optional 1-based line range (`offset`, `limit`).",
+      inputSchema: {
+        file: z.string().min(1).describe("Relative path inside bedrock-samples, e.g. `behavior_pack/entities/creeper.json`"),
+        offset: z.number().int().min(1).default(1).describe("1-based starting line number"),
+        limit: z.number().int().min(1).max(MAX_READ_LIMIT).default(DEFAULT_READ_LIMIT).describe(`Maximum lines to return (1..${MAX_READ_LIMIT})`),
+        channel,
+        offline,
+      },
+      outputSchema: {
+        file: z.string(),
+        channel: z.string(),
+        tag: z.string(),
+        totalLines: z.number(),
+        startLine: z.number(),
+        endLine: z.number(),
+        truncated: z.boolean(),
+        content: z.string(),
+      },
+    },
+    async (args) => {
+      const r = await vanillaRead(args);
+      const range = r.startLine ? `lines ${r.startLine}-${r.endLine} of ${r.totalLines}` : `0 lines (total ${r.totalLines})`;
+      const more = r.truncated ? ` (truncated; next offset ${r.endLine + 1})` : "";
+      return ok(`${r.file} (${r.channel} ${r.tag}, ${range}${more})\n${r.content}`, { ...r });
     },
   );
 

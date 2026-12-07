@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readdir, realpath, rm, symlink, utimes, writeFile } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { regolithOutput } from "./regolith.ts";
+import { regolithExportFolders, regolithOutput, regolithPlan } from "./regolith.ts";
 
 let base: string;
 beforeAll(async () => {
@@ -64,5 +64,60 @@ describe("regolithOutput", () => {
     const root = await project("compat");
     const bp = await pack(join(root, ".regolith", "tmp", "BP"));
     expect(await regolithOutput(root)).toEqual({ outputs: [{ source: join(root, "packs", "BP"), built: bp }], dataDir: join(root, "src", "data") });
+  });
+
+  it("preserves absolute pack source paths instead of joining them onto root", async () => {
+    const absSrc = join(base, "external-bp");
+    const root = await project("abs-pack", { behaviorPack: absSrc, resourcePack: "./packs/RP" });
+    const bp = await pack(join(root, ".regolith", "tmp", "BP"));
+    expect(await regolithOutput(root)).toEqual({ outputs: [{ source: absSrc, built: bp }], dataDir: join(root, "src", "data") });
+  });
+});
+
+describe("regolithPlan and regolithExportFolders", () => {
+  it("ignores non-object regolith config values and disabled profile references", async () => {
+    const nullRoot = join(base, "reg-null");
+    await mkdir(nullRoot, { recursive: true });
+    await writeFile(join(nullRoot, "config.json"), JSON.stringify({ name: "x", regolith: null }));
+    expect(await regolithPlan(nullRoot)).toBeUndefined();
+
+    const arrRoot = join(base, "reg-arr");
+    await mkdir(arrRoot, { recursive: true });
+    await writeFile(join(arrRoot, "config.json"), JSON.stringify({ name: "x", regolith: [] }));
+    expect(await regolithPlan(arrRoot)).toBeUndefined();
+
+    const disabledRef = join(base, "reg-disabled-ref");
+    await mkdir(disabledRef, { recursive: true });
+    await writeFile(
+      join(disabledRef, "config.json"),
+      JSON.stringify({
+        name: "x",
+        regolith: {
+          profiles: {
+            child: { filters: [{ filter: "tsc" }] },
+            default: { filters: [{ profile: "child", disabled: true }] },
+          },
+        },
+      }),
+    );
+    expect(await regolithPlan(disabledRef)).toEqual({ profile: "default", hasFilters: false });
+  });
+
+  it("accepts only plain quoted string literals for bpName/rpName, not expressions", async () => {
+    const root = join(base, "reg-export");
+    await mkdir(root, { recursive: true });
+    await writeFile(
+      join(root, "config.json"),
+      JSON.stringify({
+        name: "demo",
+        regolith: {
+          profiles: {
+            expr: { export: { target: "development", bpName: "'foo' + '_bp'", rpName: '"bar" + "_rp"' } },
+            lit: { export: { target: "development", bpName: "'custom_bp'", rpName: '"custom_rp"' } },
+          },
+        },
+      }),
+    );
+    expect(await regolithExportFolders(root)).toEqual({ behavior: ["custom_bp"], resource: ["custom_rp"] });
   });
 });

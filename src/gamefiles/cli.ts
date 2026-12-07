@@ -27,16 +27,24 @@ function isKind(value: unknown): value is PackKind {
   return typeof value === "string" && (PACK_KINDS as readonly string[]).includes(value);
 }
 
+const BUILDS_USAGE =
+  "usage: sculk gamefiles builds [--game-dir <dir>] [--json]\n" +
+  "Installed PC (GDK) game builds: version, game directory, pack folders.";
+
 const builds: CliCommand = {
   name: "gamefiles builds",
   summary: "Installed PC (GDK) game builds: version, game directory, pack folders [--game-dir dir] [--json]",
   async run(args) {
+    if (args.includes("-h") || args.includes("--help")) {
+      out(BUILDS_USAGE);
+      return ExitCode.ok;
+    }
     const p = parse(args, { "game-dir": { type: "string" } });
     const dir = p.values["game-dir"];
     const searched = typeof dir === "string" ? [dir] : gameDirCandidates();
     const found = detectBuilds(searched);
     if (p.values.json) {
-      out(JSON.stringify({ builds: found }, null, 2));
+      out(JSON.stringify({ builds: found, searched }, null, 2));
       return found.length ? ExitCode.ok : ExitCode.usage;
     }
     if (found.length === 0) {
@@ -55,10 +63,18 @@ const builds: CliCommand = {
   },
 };
 
+const PACKS_USAGE =
+  "usage: sculk gamefiles packs [--build <key>] [--kind behavior|resource] [--all] [--json]\n" +
+  "List the versioned vanilla packs of an installed build (--all for every pack).";
+
 const packs: CliCommand = {
   name: "gamefiles packs",
   summary: "List the versioned vanilla packs of an installed build (--all for every pack, --kind behavior|resource)",
   async run(args) {
+    if (args.includes("-h") || args.includes("--help")) {
+      out(PACKS_USAGE);
+      return ExitCode.ok;
+    }
     const p = parse(args, { build: { type: "string" }, kind: { type: "string" }, all: { type: "boolean" } });
     const kind = p.values.kind;
     if (kind !== undefined && !isKind(kind)) {
@@ -73,10 +89,18 @@ const packs: CliCommand = {
   },
 };
 
+const EXTRACT_USAGE =
+  "usage: sculk gamefiles extract <pack> [--kind behavior|resource] [--out <dir>] [--force] [--build <key>] [--json]\n" +
+  "Unpack a game pack (.brarchive + loose files).";
+
 const extract: CliCommand = {
   name: "gamefiles extract",
   summary: "Unpack a game pack (.brarchive + loose files): gamefiles extract <pack> [--kind resource] [--out dir] [--force]",
   async run(args) {
+    if (args.includes("-h") || args.includes("--help")) {
+      out(EXTRACT_USAGE);
+      return ExitCode.ok;
+    }
     const p = parse(args, {
       build: { type: "string" },
       kind: { type: "string" },

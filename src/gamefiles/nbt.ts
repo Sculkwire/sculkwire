@@ -35,6 +35,33 @@ export interface LevelDat {
   root: NbtCompound;
 }
 
+const UTF8_DECODER = new TextDecoder();
+const UTF8_ENCODER = new TextEncoder();
+
+function minTagBytes(type: number): number | undefined {
+  switch (type) {
+    case TAG.Byte:
+    case TAG.Compound:
+      return 1;
+    case TAG.Short:
+    case TAG.String:
+      return 2;
+    case TAG.Int:
+    case TAG.Float:
+    case TAG.ByteArray:
+    case TAG.IntArray:
+    case TAG.LongArray:
+      return 4;
+    case TAG.List:
+      return 5;
+    case TAG.Long:
+    case TAG.Double:
+      return 8;
+    default:
+      return undefined;
+  }
+}
+
 class Reader {
   #view: DataView;
   #bytes: Uint8Array;
@@ -45,9 +72,16 @@ class Reader {
   }
   #advance(n: number): number {
     const at = this.#pos;
-    if (at + n > this.#bytes.byteLength) throw new Error(`NBT truncated at byte ${at}`);
+    if (n < 0 || at + n > this.#bytes.byteLength) throw new Error(`NBT truncated at byte ${at}`);
     this.#pos += n;
     return at;
+  }
+  #checkCount(n: number, minElemBytes: number, what: string): number {
+    if (n < 0) throw new Error(`NBT negative ${what} length ${n} at byte ${this.#pos}`);
+    if (n * minElemBytes > this.#bytes.byteLength - this.#pos) {
+      throw new Error(`NBT truncated ${what} of length ${n} at byte ${this.#pos}`);
+    }
+    return n;
   }
   byte(): number {
     return this.#view.getInt8(this.#advance(1));
@@ -61,7 +95,7 @@ class Reader {
   string(): string {
     const n = this.#view.getUint16(this.#advance(2), true);
     const at = this.#advance(n);
-    return new TextDecoder().decode(this.#bytes.subarray(at, at + n));
+    return UTF8_DECODER.decode(this.#bytes.subarray(at, at + n));
   }
   payload(type: number): NbtValue {
     switch (type) {
@@ -80,17 +114,26 @@ class Reader {
       case TAG.String:
         return this.string();
       case TAG.ByteArray: {
-        const n = this.int();
+        const n = this.#checkCount(this.int(), 1, "ByteArray");
         const at = this.#advance(n);
         return this.#bytes.slice(at, at + n);
       }
-      case TAG.IntArray:
-        return Array.from({ length: this.int() }, () => this.int());
-      case TAG.LongArray:
-        return Array.from({ length: this.int() }, () => this.long());
+      case TAG.IntArray: {
+        const n = this.#checkCount(this.int(), 4, "IntArray");
+        return Array.from({ length: n }, () => this.int());
+      }
+      case TAG.LongArray: {
+        const n = this.#checkCount(this.int(), 8, "LongArray");
+        return Array.from({ length: n }, () => this.long());
+      }
       case TAG.List: {
         const elementType = this.byte() as TagType;
         const n = this.int();
+        if (n < 0) throw new Error(`NBT negative List length ${n} at byte ${this.#pos}`);
+        if (n === 0) return { elementType, items: [] };
+        const minSize = minTagBytes(elementType);
+        if (minSize === undefined) throw new Error(`unknown NBT tag type ${elementType}`);
+        this.#checkCount(n, minSize, "List");
         return { elementType, items: Array.from({ length: n }, () => ({ type: elementType, value: this.payload(elementType) })) };
       }
       case TAG.Compound: {
@@ -130,7 +173,8 @@ class Writer {
     this.#num(8, (d) => d.setBigInt64(0, v, true));
   }
   string(s: string): void {
-    const b = new TextEncoder().encode(s);
+    const b = UTF8_ENCODER.encode(s);
+    if (b.byteLength > 0xffff) throw new Error(`NBT string exceeds 65535 bytes (${b.byteLength})`);
     this.#num(2, (d) => d.setUint16(0, b.byteLength, true));
     this.#push(b);
   }
@@ -201,6 +245,7 @@ export function tagNumber(tag: NbtTag | undefined): number | undefined {
 }
 
 export function readLevelDat(data: Uint8Array): LevelDat {
+  if (data.byteLength < 8) throw new Error(`level.dat truncated: need 8-byte header, got ${data.byteLength}`);
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const storageVersion = view.getInt32(0, true);
   const r = new Reader(data.subarray(8));

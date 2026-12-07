@@ -215,21 +215,32 @@ export async function apiLookup(opts: {
     return [];
   };
 
+  const resultType = (sym: DtsSymbol): string | undefined =>
+    /:\s*(?:[A-Za-z_$][\w$]*\.)?([A-Za-z_$][\w$]*)(?:\s*\|\s*(?:undefined|null))*\s*$/.exec(sym.signature)?.[1];
+
   let matches: { sym: DtsSymbol; inheritedFrom?: string }[] = [];
-  const [first, second] = parsed.path;
-  if (first && second) {
-    const container = variables.get(first) ?? first;
-    let found = resolveMember(container, second);
-    if (!found.length) {
-      const ci = betaTable.all.filter(
-        (s) => inModule(s) && s.name.toLowerCase() === `${container}.${second}`.toLowerCase(),
-      );
-      found = ci;
+  const [first] = parsed.path;
+  if (first && parsed.path.length >= 2) {
+    let container = variables.get(first) ?? first;
+    for (let i = 1; i < parsed.path.length; i++) {
+      const segment = parsed.path[i]!;
+      let found = resolveMember(container, segment);
+      if (!found.length) {
+        found = betaTable.all.filter(
+          (s) => inModule(s) && s.name.toLowerCase() === `${container}.${segment}`.toLowerCase(),
+        );
+      }
+      if (i === parsed.path.length - 1) {
+        matches = found.map((sym) => ({
+          sym,
+          inheritedFrom: sym.container && sym.container !== container ? sym.container : undefined,
+        }));
+        break;
+      }
+      const nextContainer = found.map(resultType).find((t): t is string => !!t);
+      if (!nextContainer) break;
+      container = nextContainer;
     }
-    matches = found.map((sym) => ({
-      sym,
-      inheritedFrom: sym.container && sym.container !== container ? sym.container : undefined,
-    }));
   } else if (first) {
     const exact = (betaTable.byName.get(first) ?? []).filter(inModule);
     const members = betaTable.all.filter((s) => inModule(s) && s.container && s.name.endsWith(`.${first}`));
@@ -272,8 +283,9 @@ export async function apiLookup(opts: {
       entry.members = betaTable.all
         .filter((m) => m.container === sym.name && m.module === sym.module)
         .map((betaMember) => {
-          const m = stableOf(betaMember) ?? betaMember;
-          return { name: m.name.slice(sym.name.length + 1), kind: m.kind, signature: m.signature, beta: m === betaMember };
+          const s = stableOf(betaMember);
+          const m = s ?? betaMember;
+          return { name: m.name.slice(sym.name.length + 1), kind: m.kind, signature: m.signature, beta: !s };
         });
     }
     return entry;

@@ -23,6 +23,14 @@ beforeAll(async () => {
   await chmod(join(b, "script"), 0o644);
   await writeFile(join(b, "noexec"), "");
   await chmod(join(b, "noexec"), 0o644);
+  await mkdir(join(b, "script.dir"));
+  await chmod(join(b, "script.dir"), 0o755);
+  await mkdir(join(b, "dirmatch"));
+  await chmod(join(b, "dirmatch"), 0o755);
+  await writeFile(join(a, "dirmatch"), "#!/bin/sh\n");
+  await chmod(join(a, "dirmatch"), 0o755);
+  await mkdir(join(a, "dirtool.exe"));
+  await writeFile(join(b, "dirtool.exe"), "");
 });
 
 afterAll(async () => {
@@ -49,6 +57,11 @@ describe("findOnPath on Windows rules", () => {
     expect(findOnPath("tool", { Path: b, PathExt: ".exe" }, "win32")).toBe(join(b, "tool.exe"));
     expect(findOnPath("tool", { path: a, pathext: ".cmd" }, "win32")).toBe(join(a, "tool.cmd"));
   });
+
+  it("strips surrounding quotes from Windows PATH segments and skips directories", () => {
+    expect(findOnPath("tool", { PATH: `"${a}";"${b}"`, PATHEXT: ".exe;.cmd" }, "win32")).toBe(join(a, "tool.cmd"));
+    expect(findOnPath("dirtool", { PATH: `${a};${b}`, PATHEXT: ".exe" }, "win32")).toBe(join(b, "dirtool.exe"));
+  });
 });
 
 // Windows has no execute bit (every file reports 0o666 or 0o444), so these need a POSIX file system.
@@ -62,5 +75,10 @@ describe.skipIf(process.platform === "win32")("findOnPath on POSIX rules", () =>
   it("ignores Windows-style keys and separators", () => {
     expect(findOnPath("script", { Path: a }, "linux")).toBeUndefined();
     expect(findOnPath("script", { PATH: `${b};${a}` }, "linux")).toBeUndefined();
+  });
+
+  it("skips directories even when they have the execute bit", () => {
+    expect(findOnPath("script.dir", { PATH: b }, "linux")).toBeUndefined();
+    expect(findOnPath("dirmatch", { PATH: `${b}:${a}` }, "linux")).toBe(join(a, "dirmatch"));
   });
 });

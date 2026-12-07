@@ -96,23 +96,29 @@ export async function newestCachedSamples(channel: Channel, parts: SamplesPart[]
 }
 
 /** Check out (or extend) the tag so it has `parts`. */
-function checkout(found: SamplesTag, parts: SamplesPart[], images: boolean): Promise<void> {
+async function checkout(found: SamplesTag, parts: SamplesPart[], images: boolean): Promise<void> {
   const root = samplesDir(found.tag);
-  return single(`samples:${found.tag}`, async () => {
-    const marker = await readMarker(root);
-    if (satisfies(marker, parts, images)) return;
-    if (!marker) {
-      progress(`checking out bedrock-samples ${found.tag} (${parts.join(", ")}${images ? ", images" : ""})`);
-      const commit = await sparseClone(root, { url: SAMPLES_REPO, ref: found.tag, patterns: patterns(parts, images) });
-      await writeSamplesMarker(root, { tag: found.tag, commit, parts, images });
-      return;
-    }
-    const allParts = [...new Set([...marker.parts, ...parts])];
-    const allImages = marker.images || images;
-    progress(`extending bedrock-samples ${found.tag} to ${allParts.join(", ")}${allImages ? ", images" : ""}`);
-    await setSparse(root, patterns(allParts, allImages));
-    await writeSamplesMarker(root, { ...marker, parts: allParts, images: allImages });
-  });
+  while (!satisfies(await readMarker(root), parts, images)) {
+    await single(`samples:${found.tag}`, async () => {
+      let marker = await readMarker(root);
+      if (satisfies(marker, parts, images)) return;
+      if (!marker) {
+        progress(`checking out bedrock-samples ${found.tag} (${parts.join(", ")}${images ? ", images" : ""})`);
+        const { commit, installed } = await sparseClone(root, { url: SAMPLES_REPO, ref: found.tag, patterns: patterns(parts, images) });
+        if (installed) {
+          await writeSamplesMarker(root, { tag: found.tag, commit, parts, images });
+          return;
+        }
+        marker = (await readMarker(root)) ?? { tag: found.tag, commit, parts: [], images: false };
+        if (satisfies(marker, parts, images)) return;
+      }
+      const allParts = [...new Set([...marker.parts, ...parts])];
+      const allImages = marker.images || images;
+      progress(`extending bedrock-samples ${found.tag} to ${allParts.join(", ")}${allImages ? ", images" : ""}`);
+      await setSparse(root, patterns(allParts, allImages));
+      await writeSamplesMarker(root, { ...marker, parts: allParts, images: allImages });
+    });
+  }
 }
 
 export async function ensureBedrockSamples(opts: EnsureSamplesOptions): Promise<SamplesCheckout> {

@@ -89,6 +89,29 @@ describe("version pins", () => {
     expect(calls.samples).toBe(2);
     expect((await readPins())?.updatedAt).toBe(new Date(T0).toISOString());
   });
+
+  it("preserves the previous changelog pin when fetching changelogs fails transiently", async () => {
+    const state = { stable: "1.26.60.5" };
+    const { upstream } = fakeUpstream(state);
+    let failChangelogs = false;
+    const withChangelog: PinsUpstream = {
+      ...upstream,
+      changelogs: async (channel) => {
+        if (failChangelogs) throw new Error("zendesk 503");
+        return {
+          articles:
+            channel === "stable"
+              ? [{ id: 1, title: "Minecraft: Bedrock Edition 26.60 Changelog", created_at: "2026-11-01T00:00:00Z", html_url: "https://example.invalid/1" }]
+              : [],
+        };
+      },
+    };
+    const first = await updatePins({ now: T0, upstream: withChangelog });
+    expect(first.channels.stable.changelog?.version).toBe("1.26.60");
+    failChangelogs = true;
+    const second = await updatePins({ now: T0 + DAY, upstream: withChangelog });
+    expect(second.channels.stable.changelog).toEqual(first.channels.stable.changelog);
+  });
 });
 
 describe("cached copies keep answering while a newer one is missing", () => {

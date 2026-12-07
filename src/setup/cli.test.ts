@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { firewallCheck } from "./cli.ts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { commands, firewallCheck } from "./cli.ts";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("firewallCheck", () => {
   it("adds no check off Windows or when detection could not run", () => {
@@ -15,5 +19,24 @@ describe("firewallCheck", () => {
       detail: "no Windows Firewall rules for the Bedrock Dedicated Server, Windows asks once for each server folder (bds-instances\\slot-0 and up)",
       fix: "sculk setup",
     });
+  });
+});
+
+describe("setup and doctor --help", () => {
+  it.each(["setup", "doctor"])("%s prints usage and exits 0 on -h and --help", async (name) => {
+    const cmd = commands.find((c) => c.name === name)!;
+    for (const flag of ["-h", "--help"]) {
+      const out: string[] = [];
+      const spy = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+        out.push(String(chunk));
+        return true;
+      });
+      try {
+        expect(await cmd.run([flag])).toBe(0);
+        expect(out.join("")).toContain(`usage: sculk ${name}`);
+      } finally {
+        spy.mockRestore();
+      }
+    }
   });
 });

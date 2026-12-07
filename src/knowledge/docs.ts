@@ -4,13 +4,14 @@
  * The MCP server re-checks a checkout at most once a day in the background (`git ls-remote` of `main`, plus the
  * stable pin); when either moved, the checkout is fetched and re-indexed in the background and later calls use it.
  */
-import { readdir, readFile } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { backgroundDownloadsAllowed } from "../core/background.ts";
+import { UsageError } from "../core/errors.ts";
 import { cacheDir } from "../core/paths.ts";
 import { readJsonOr, writeJsonAtomic } from "../core/fs.ts";
 import { type Channel, compareTuples, parseGameVersion } from "../core/version.ts";
-import { fetchAndCheckout, headCommit, sparseClone } from "./git.ts";
+import { headCommit, sparseClone } from "./git.ts";
 import { OfflineMissingError, progress, runOk, single } from "./net.ts";
 import { chunkMarkdown, excerpt, type IndexedDoc, INDEX_FORMAT, SearchIndex } from "./search.ts";
 import { CHECK_INTERVAL_MS, upstreamBackoff } from "./tracked.ts";
@@ -76,6 +77,36 @@ async function stableCommit(dir: string, stableVersion: string): Promise<{ commi
 
 const readMarker = (dir: string): Promise<Marker | undefined> => readJsonOr<Marker>(join(dir, MARKER));
 
+const channelLocks = new Map<Channel, Promise<unknown>>();
+
+/**
+ * Serialize worktree mutations (`git checkout`, marker updates) and worktree reads (`buildDocsIndex`, `readDoc`)
+ * per channel so a background refresh cannot rewrite files while indexing or reading is in progress.
+ */
+export async function withDocsLock<T>(channel: Channel, fn: () => Promise<T>): Promise<T> {
+  const prev = channelLocks.get(channel) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((done) => {
+    release = done;
+  });
+  const tail = prev.then(() => next);
+  channelLocks.set(channel, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (channelLocks.get(channel) === tail) channelLocks.delete(channel);
+  }
+}
+
+function checkoutFromMarker(root: string, channel: Channel, marker: Marker): DocsCheckout {
+  const v = parseGameVersion(marker.docsVersion);
+  const version =
+    channel === "preview" ? docsGameVersion(marker.docsVersion) : v ? `${v.major}.${v.minor}.${v.patch}` : "";
+  return { root, channel, version, docsVersion: marker.docsVersion, commit: marker.commit };
+}
+
 /** Compare `main` and the stable pin with the checkout; fetch and re-index when either moved. */
 async function checkForUpdate(channel: Channel, marker: Marker): Promise<void> {
   const { stdout } = await runOk("git", ["ls-remote", DOCS_REPO, "refs/heads/main"]);
@@ -85,10 +116,10 @@ async function checkForUpdate(channel: Channel, marker: Marker): Promise<void> {
   const moved = head !== marker.head || (channel === "stable" && !!stable && stable !== marker.stable);
   if (!moved) {
     // Under the checkout's lock, so a refresh running at the same time is not overwritten with the older marker.
-    await single(`docs:${channel}`, async () => {
-      const checked: Marker = { ...marker, checkedAt: new Date().toISOString() };
+    await withDocsLock(channel, async () => {
+      const current = (await readMarker(docsDir(channel))) ?? marker;
+      const checked: Marker = { ...current, checkedAt: new Date().toISOString() };
       await writeJsonAtomic(join(docsDir(channel), MARKER), checked);
-      return checked;
     });
     return;
   }
@@ -105,38 +136,41 @@ export async function ensureCreatorDocs(opts: {
   const dir = docsDir(opts.channel);
   // A cached checkout answers at once; only a first checkout or a refresh takes the per-channel lock.
   const cached = opts.refresh ? undefined : await readMarker(dir);
-  const marker = cached ?? await single(`docs:${opts.channel}`, async () => {
-    let marker = await readMarker(dir);
-    if (!marker || opts.refresh) {
-      if (opts.offline) {
-        if (!marker) throw new OfflineMissingError(`minecraft-creator docs (${opts.channel})`);
-      } else {
-        const pins = await getPins();
-        if (!(await headCommit(dir))) {
-          progress(`checking out minecraft-creator docs (${opts.channel})`);
-          await sparseClone(dir, { url: DOCS_REPO, ref: "main", patterns: DOCS_PATTERNS, history: true });
+  const marker = cached ?? await single(`docs:${opts.channel}`, () =>
+    withDocsLock(opts.channel, async () => {
+      let marker = await readMarker(dir);
+      if (!marker || opts.refresh) {
+        if (opts.offline) {
+          if (!marker) throw new OfflineMissingError(`minecraft-creator docs (${opts.channel})`);
         } else {
-          progress(`updating minecraft-creator docs (${opts.channel})`);
-          await runOk("git", ["fetch", "--quiet", "--filter=blob:none", "origin", "main:refs/remotes/origin/main"], dir);
+          const pins = await getPins();
+          if (!(await headCommit(dir))) {
+            progress(`checking out minecraft-creator docs (${opts.channel})`);
+            await sparseClone(dir, { url: DOCS_REPO, ref: "main", patterns: DOCS_PATTERNS, history: true });
+          } else {
+            progress(`updating minecraft-creator docs (${opts.channel})`);
+            await runOk("git", ["fetch", "--quiet", "--filter=blob:none", "origin", "main:refs/remotes/origin/main"], dir);
+          }
+          const head = (await runOk("git", ["rev-parse", "refs/remotes/origin/main"], dir)).stdout.trim();
+          const stable = pins.channels.stable.samples.version;
+          let commit: string;
+          let docsVersion: string;
+          if (opts.channel === "preview") {
+            commit = head;
+            await runOk("git", ["checkout", "--quiet", "--detach", commit], dir);
+            docsVersion = await docsVersionAt(dir, commit);
+          } else {
+            ({ commit, docsVersion } = await stableCommit(dir, stable));
+            await runOk("git", ["checkout", "--quiet", "--detach", commit], dir);
+          }
+          marker = { commit, docsVersion, head, stable, checkedAt: new Date().toISOString() };
+          await writeJsonAtomic(join(dir, MARKER), marker);
         }
-        const head = (await runOk("git", ["rev-parse", "refs/remotes/origin/main"], dir)).stdout.trim();
-        const stable = pins.channels.stable.samples.version;
-        let commit: string;
-        let docsVersion: string;
-        if (opts.channel === "preview") {
-          commit = await fetchAndCheckout(dir, "main");
-          docsVersion = await docsVersionAt(dir, commit);
-        } else {
-          ({ commit, docsVersion } = await stableCommit(dir, stable));
-          await runOk("git", ["checkout", "--quiet", "--detach", commit], dir);
-        }
-        marker = { commit, docsVersion, head, stable, checkedAt: new Date().toISOString() };
-        await writeJsonAtomic(join(dir, MARKER), marker);
       }
-    }
-    if (!marker) throw new OfflineMissingError(`minecraft-creator docs (${opts.channel})`);
-    return marker;
-  });
+      if (!marker) throw new OfflineMissingError(`minecraft-creator docs (${opts.channel})`);
+      return marker;
+    }),
+  );
   const due = !marker.checkedAt || !(Date.now() - Date.parse(marker.checkedAt) < CHECK_INTERVAL_MS);
   if (!opts.offline && due && backgroundDownloadsAllowed()) {
     upstreamBackoff.background(
@@ -145,10 +179,7 @@ export async function ensureCreatorDocs(opts: {
       (reason) => `minecraft-creator docs (${opts.channel}) update failed (${reason}); keeping ${marker.docsVersion}`,
     );
   }
-  const v = parseGameVersion(marker.docsVersion);
-  const version =
-    opts.channel === "preview" ? docsGameVersion(marker.docsVersion) : v ? `${v.major}.${v.minor}.${v.patch}` : "";
-  return { root: dir, channel: opts.channel, version, docsVersion: marker.docsVersion, commit: marker.commit };
+  return checkoutFromMarker(dir, opts.channel, marker);
 }
 
 /** The docs checkout's marker without network, for status reports. */
@@ -181,21 +212,35 @@ export function learnUrl(path: string): string {
   return `https://learn.microsoft.com/en-us/minecraft/${path.replace(/\.md$/, "").replace(/\/index$/, "/").toLowerCase()}`;
 }
 
+const DOCS_READ_CONCURRENCY = 32;
+
 async function buildDocsIndex(checkout: DocsCheckout): Promise<SearchIndex<DocChunk>> {
-  const chunks: DocChunk[] = [];
-  for (const file of await listMarkdown(join(checkout.root, "creator"))) {
-    const path = relative(checkout.root, file).split("\\").join("/");
-    if (SKIP_DIRS.some((d) => path.startsWith(d))) continue;
-    const { title, body } = frontMatter(await readFile(file, "utf8"));
-    const pageTitle = title ?? /^#\s+(.+)$/m.exec(body)?.[1] ?? path;
-    for (const [n, c] of chunkMarkdown(body).entries()) {
-      chunks.push({ id: `${path}#${n}`, title: pageTitle, heading: c.heading, text: c.text, path, url: learnUrl(path) });
+  const files = (await listMarkdown(join(checkout.root, "creator")))
+    .map((file) => ({ file, path: relative(checkout.root, file).split("\\").join("/") }))
+    .filter(({ path }) => !SKIP_DIRS.some((d) => path.startsWith(d)));
+  const perFile = new Array<DocChunk[]>(files.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(DOCS_READ_CONCURRENCY, files.length) }, async () => {
+    while (next < files.length) {
+      const idx = next++;
+      const { file, path } = files[idx]!;
+      const { title, body } = frontMatter(await readFile(file, "utf8"));
+      const pageTitle = title ?? /^#\s+(.+)$/m.exec(body)?.[1] ?? path;
+      perFile[idx] = chunkMarkdown(body).map((c, n) => ({
+        id: `${path}#${n}`,
+        title: pageTitle,
+        heading: c.heading,
+        text: c.text,
+        path,
+        url: learnUrl(path),
+      }));
     }
-  }
-  return SearchIndex.build(`${checkout.commit}:${INDEX_FORMAT}`, chunks);
+  });
+  await Promise.all(workers);
+  return SearchIndex.build(`${checkout.commit}:${INDEX_FORMAT}`, perFile.flat());
 }
 
-const indexCache = new Map<string, Promise<SearchIndex<DocChunk>>>();
+const indexCache = new Map<string, Promise<{ checkout: DocsCheckout; index: SearchIndex<DocChunk> }>>();
 
 export async function docsIndex(
   channel: Channel,
@@ -203,23 +248,33 @@ export async function docsIndex(
 ): Promise<{ checkout: DocsCheckout; index: SearchIndex<DocChunk> }> {
   const checkout = await ensureCreatorDocs({ channel, offline });
   const key = `${checkout.commit}:${INDEX_FORMAT}`;
-  let p = indexCache.get(channel);
-  if (p) {
-    const idx = await p;
-    if (idx.key === key) return { checkout, index: idx };
+  const cached = indexCache.get(channel);
+  if (cached) {
+    const entry = await cached;
+    if (entry.index.key === key) return entry;
   }
-  p = single(`docs-index:${key}`, async () => {
+  const built = single(`docs-index:${channel}`, async () => {
     const path = cacheDir("knowledge", "index", `docs-${channel}`);
     const loaded = await SearchIndex.load<DocChunk>(path, key);
-    if (loaded) return loaded;
-    progress(`indexing minecraft-creator docs (${channel})`);
-    const built = await buildDocsIndex(checkout);
-    await built.save(path);
-    return built;
+    if (loaded) return { checkout, index: loaded };
+    return withDocsLock(channel, async () => {
+      // Re-read the marker under the lock so the index matches the worktree commit actually on disk.
+      const current = await readMarker(checkout.root);
+      const actual = current ? checkoutFromMarker(checkout.root, channel, current) : checkout;
+      const actualKey = `${actual.commit}:${INDEX_FORMAT}`;
+      const loadedLocked = await SearchIndex.load<DocChunk>(path, actualKey);
+      if (loadedLocked) return { checkout: actual, index: loadedLocked };
+      progress(`indexing minecraft-creator docs (${channel})`);
+      const index = await buildDocsIndex(actual);
+      await index.save(path);
+      return { checkout: actual, index };
+    });
   });
-  indexCache.set(channel, p);
-  p.catch(() => indexCache.delete(channel));
-  return { checkout, index: await p };
+  indexCache.set(channel, built);
+  built.catch(() => {
+    if (indexCache.get(channel) === built) indexCache.delete(channel);
+  });
+  return built;
 }
 
 export interface DocsHit {
@@ -279,4 +334,184 @@ export async function searchDocs(opts: {
       excerpt: excerpt(h.doc.text, opts.query),
     })),
   };
+}
+
+export const DEFAULT_READ_LIMIT = 200;
+export const MAX_READ_LIMIT = 1000;
+
+function escapesRoot(rel: string): boolean {
+  return !rel || rel === "." || rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel);
+}
+
+/** Validates lexical relative path safety (rejecting empty, null bytes, absolute paths and `..` traversal). */
+export function validateRelativeInput(inputPath: string, label: string): string {
+  const trimmed = inputPath.trim();
+  if (!trimmed || trimmed.includes("\0")) throw new UsageError(`invalid ${label} path: ${JSON.stringify(inputPath)}`);
+  if (isAbsolute(trimmed) || /^[a-zA-Z]:/.test(trimmed) || trimmed.startsWith("/") || trimmed.startsWith("\\")) {
+    throw new UsageError(`${label} path must be relative: ${inputPath}`);
+  }
+  const normalized = trimmed.replaceAll("\\", "/");
+  // Resolve against a synthetic non-root folder so any `..` escaping the root produces a `..` relative path.
+  const probeRoot = join(resolve("/"), "__sculkwire_root__");
+  const rel = relative(probeRoot, resolve(probeRoot, normalized));
+  if (escapesRoot(rel)) throw new UsageError(`${label} path escapes root: ${inputPath}`);
+  return rel.split("\\").join("/");
+}
+
+/**
+ * Resolves a relative path inside `baseRoot`, verifying both lexical containment and symlink containment (`realpath`)
+ * and confirming the target is a regular file.
+ */
+export async function resolveContainedFile(
+  baseRoot: string,
+  inputPath: string,
+  label: string,
+): Promise<{ abs: string; rel: string }> {
+  const cleanRel = validateRelativeInput(inputPath, label);
+  const root = resolve(baseRoot);
+  const candidate = resolve(root, cleanRel);
+  const rel = relative(root, candidate);
+  if (escapesRoot(rel)) throw new UsageError(`${label} path escapes root: ${inputPath}`);
+  let realRoot: string;
+  let realTarget: string;
+  try {
+    [realRoot, realTarget] = await Promise.all([realpath(root), realpath(candidate)]);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new Error(`${label} not found: ${rel.split("\\").join("/")}`);
+    }
+    throw err;
+  }
+  const realRel = relative(realRoot, realTarget);
+  if (escapesRoot(realRel)) throw new UsageError(`${label} path escapes root: ${inputPath}`);
+  const st = await stat(realTarget);
+  if (!st.isFile()) throw new UsageError(`${label} path is not a file: ${rel.split("\\").join("/")}`);
+  return { abs: realTarget, rel: rel.split("\\").join("/") };
+}
+
+export interface LineSlice {
+  totalLines: number;
+  startLine: number;
+  endLine: number;
+  truncated: boolean;
+  content: string;
+}
+
+/** 1-based line slice with `offset` (default 1) and `limit` (default 200, max 1000). */
+export function sliceLines(text: string, offset = 1, limit = DEFAULT_READ_LIMIT): LineSlice {
+  if (!Number.isInteger(offset) || offset < 1) throw new UsageError("offset must be a positive integer");
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_READ_LIMIT) {
+    throw new UsageError(`limit must be an integer between 1 and ${MAX_READ_LIMIT}`);
+  }
+  const normalized = text.replace(/\r\n/g, "\n");
+  const lines = normalized === "" ? [] : normalized.split("\n");
+  if (lines.length > 0 && lines.at(-1) === "") lines.pop();
+  const totalLines = lines.length;
+  const startIdx = offset - 1;
+  const picked = lines.slice(startIdx, startIdx + limit);
+  const startLine = picked.length > 0 ? offset : 0;
+  const endLine = picked.length > 0 ? offset + picked.length - 1 : 0;
+  const truncated = picked.length > 0 && endLine < totalLines;
+  return { totalLines, startLine, endLine, truncated, content: picked.join("\n") };
+}
+
+function trimTrailingBlankLines(lines: string[]): string[] {
+  let end = lines.length;
+  while (end > 0 && lines[end - 1]!.trim() === "") end--;
+  return lines.slice(0, end);
+}
+
+/**
+ * Extracts a markdown heading section (`#`..`######`, matched by heading text or `Parent > Child` trail,
+ * case-insensitive) up to the next heading of the same or shallower level, ignoring front matter and fenced code.
+ */
+export function extractHeadingSection(markdown: string, heading: string): { content: string } | { available: string[] } {
+  const { body } = frontMatter(markdown);
+  const normalized = body.replace(/\r\n/g, "\n");
+  const lines = normalized === "" ? [] : normalized.split("\n");
+  if (lines.length > 0 && lines.at(-1) === "") lines.pop();
+
+  const target = heading
+    .trim()
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/[*_`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+
+  const trail: string[] = [];
+  const available: string[] = [];
+  let fence = false;
+  let matchStart = -1;
+  let matchLevel = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (/^\s*(```|~~~)/.test(line)) {
+      fence = !fence;
+      continue;
+    }
+    if (fence) continue;
+    const h = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+    if (!h?.[1] || h[2] === undefined) continue;
+    const level = h[1].length;
+    const clean = h[2].replace(/[*_`]/g, "").replace(/\s+/g, " ").trim();
+    if (matchStart !== -1) {
+      if (level <= matchLevel) {
+        return { content: trimTrailingBlankLines(lines.slice(matchStart, i)).join("\n") };
+      }
+      continue;
+    }
+    trail.length = level - 1;
+    trail[level - 1] = clean;
+    const fullTrail = trail.filter(Boolean).join(" > ");
+    available.push(fullTrail);
+    if (clean.toLowerCase() === target || fullTrail.toLowerCase() === target) {
+      matchStart = i;
+      matchLevel = level;
+    }
+  }
+  if (matchStart !== -1) {
+    return { content: trimTrailingBlankLines(lines.slice(matchStart)).join("\n") };
+  }
+  return { available };
+}
+
+export interface DocsReadResult extends LineSlice {
+  path: string;
+  channel: Channel;
+  commit: string;
+}
+
+export async function readDoc(opts: {
+  path: string;
+  heading?: string;
+  offset?: number;
+  limit?: number;
+  channel: Channel;
+  offline?: boolean;
+}): Promise<DocsReadResult> {
+  validateRelativeInput(opts.path, "creator doc");
+  const offset = opts.offset ?? 1;
+  const limit = opts.limit ?? DEFAULT_READ_LIMIT;
+  // Validate offset/limit early before touching the checkout.
+  sliceLines("", offset, limit);
+  const checkout = await ensureCreatorDocs({ channel: opts.channel, offline: opts.offline });
+  return withDocsLock(opts.channel, async () => {
+    const current = await readMarker(checkout.root);
+    const commit = current?.commit ?? checkout.commit;
+    const { abs, rel } = await resolveContainedFile(checkout.root, opts.path, "creator doc");
+    const raw = await readFile(abs, "utf8");
+    let source = raw;
+    if (opts.heading !== undefined && opts.heading.trim() !== "") {
+      const section = extractHeadingSection(raw, opts.heading);
+      if ("available" in section) {
+        const list = section.available.slice(0, 20).join(", ") || "none";
+        throw new Error(`heading ${JSON.stringify(opts.heading)} not found in ${rel}; available: ${list}`);
+      }
+      source = section.content;
+    }
+    const sliced = sliceLines(source, offset, limit);
+    return { path: rel, channel: opts.channel, commit, ...sliced };
+  });
 }

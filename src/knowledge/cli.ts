@@ -5,8 +5,8 @@ import { ExitCode } from "../core/diagnostic.ts";
 import { errorMessage, UsageError } from "../core/errors.ts";
 import { type Channel, CHANNELS, isChannel } from "../core/version.ts";
 import { searchChangelogs } from "./changelog.ts";
-import { DOCS_ATTRIBUTION, searchDocs } from "./docs.ts";
-import { componentLookup } from "./lookups.ts";
+import { DOCS_ATTRIBUTION, MAX_READ_LIMIT, readDoc, searchDocs } from "./docs.ts";
+import { componentLookup, vanillaRead } from "./lookups.ts";
 import { formatMolangResult, molangEval, type MolangValue } from "./molangeval.ts";
 import { formatRockide } from "./rockide.ts";
 import { apiLookup } from "./scriptapi.ts";
@@ -141,6 +141,90 @@ export const commands: CliCommand[] = [
     emit(p.json, r, text);
     return r.hits.length ? ExitCode.ok : ExitCode.findings;
   }),
+  command(
+    "docs read",
+    "Read a local creator docs markdown file (by relative path from `sculk docs`)",
+    `<path> [--heading <section>] [--offset N] [--limit N] [--channel stable|preview] [--offline] [--json]`,
+    async (args) => {
+      const { values, positionals } = parseArgs({
+        args,
+        allowPositionals: true,
+        options: {
+          heading: { type: "string" },
+          offset: { type: "string" },
+          limit: { type: "string", short: "n" },
+          channel: { type: "string", short: "c", default: "stable" },
+          offline: { type: "boolean", default: false },
+          json: { type: "boolean", default: false },
+        },
+      });
+      const path = positionals[0]?.trim();
+      if (!path || positionals.length > 1) throw new UsageError("give one docs path");
+      const channel = String(values.channel);
+      if (!isChannel(channel)) throw new UsageError(`--channel must be stable or preview, got ${channel}`);
+      const offset = values.offset === undefined ? undefined : Number(values.offset);
+      if (offset !== undefined && (!Number.isInteger(offset) || offset < 1)) {
+        throw new UsageError("--offset must be a positive integer");
+      }
+      const limit = values.limit === undefined ? undefined : Number(values.limit);
+      if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > MAX_READ_LIMIT)) {
+        throw new UsageError(`--limit must be an integer between 1 and ${MAX_READ_LIMIT}`);
+      }
+      const r = await readDoc({
+        path,
+        heading: typeof values.heading === "string" ? values.heading : undefined,
+        offset,
+        limit,
+        channel,
+        offline: values.offline === true,
+      });
+      const range = r.startLine ? `lines ${r.startLine}-${r.endLine} of ${r.totalLines}` : `0 lines (total ${r.totalLines})`;
+      const more = r.truncated ? ` (truncated; next --offset ${r.endLine + 1})` : "";
+      emit(values.json === true, r, `${r.path} (${r.channel} @ ${r.commit.slice(0, 10)}, ${range}${more})\n${r.content}`);
+      return ExitCode.ok;
+    },
+  ),
+  command(
+    "vanilla read",
+    "Read a local vanilla bedrock-samples file (e.g. behavior_pack/entities/creeper.json)",
+    `<file> [--offset N] [--limit N] [--channel stable|preview] [--offline] [--json]`,
+    async (args) => {
+      const { values, positionals } = parseArgs({
+        args,
+        allowPositionals: true,
+        options: {
+          offset: { type: "string" },
+          limit: { type: "string", short: "n" },
+          channel: { type: "string", short: "c", default: "stable" },
+          offline: { type: "boolean", default: false },
+          json: { type: "boolean", default: false },
+        },
+      });
+      const file = positionals[0]?.trim();
+      if (!file || positionals.length > 1) throw new UsageError("give one vanilla samples file path");
+      const channel = String(values.channel);
+      if (!isChannel(channel)) throw new UsageError(`--channel must be stable or preview, got ${channel}`);
+      const offset = values.offset === undefined ? undefined : Number(values.offset);
+      if (offset !== undefined && (!Number.isInteger(offset) || offset < 1)) {
+        throw new UsageError("--offset must be a positive integer");
+      }
+      const limit = values.limit === undefined ? undefined : Number(values.limit);
+      if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > MAX_READ_LIMIT)) {
+        throw new UsageError(`--limit must be an integer between 1 and ${MAX_READ_LIMIT}`);
+      }
+      const r = await vanillaRead({
+        file,
+        offset,
+        limit,
+        channel,
+        offline: values.offline === true,
+      });
+      const range = r.startLine ? `lines ${r.startLine}-${r.endLine} of ${r.totalLines}` : `0 lines (total ${r.totalLines})`;
+      const more = r.truncated ? ` (truncated; next --offset ${r.endLine + 1})` : "";
+      emit(values.json === true, r, `${r.file} (${r.channel} ${r.tag}, ${range}${more})\n${r.content}`);
+      return ExitCode.ok;
+    },
+  ),
   command("api", "Look up a Script API symbol (Entity.applyDamage)", `<symbol> ${COMMON}`, async (args) => {
     const p = parse(args);
     const r = await apiLookup({ query: query(p, "symbol"), channel: p.channel, limit: p.limit, offline: p.offline });

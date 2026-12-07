@@ -1,6 +1,7 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import { parse as parseJsonc } from "jsonc-parser";
+import { isPlainObject } from "./json.ts";
 
 export type PackKind = "behavior" | "resource" | "skin" | "world_template" | "unknown";
 
@@ -90,7 +91,7 @@ async function readRegolith(root: string): Promise<ProjectLayout["regolith"]> {
     return undefined;
   }
   const config = parseJsonc(text, [], { allowTrailingComma: true }) as Record<string, unknown> | undefined;
-  if (!config || typeof config.regolith !== "object") return undefined;
+  if (!config || !isPlainObject(config.regolith)) return undefined;
   const packs = (config.packs ?? {}) as Record<string, unknown>;
   const result: NonNullable<ProjectLayout["regolith"]> = { configPath };
   if (typeof packs.behaviorPack === "string") result.behaviorPack = join(root, packs.behaviorPack);

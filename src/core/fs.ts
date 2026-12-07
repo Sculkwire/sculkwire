@@ -1,6 +1,8 @@
 /** File helpers every feature shares: atomic writes and tolerant reads. */
-import { access, chmod, mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+
+let tmpCounter = 0;
 
 /**
  * Write via a sibling temp file and rename, so concurrent readers never see a partial file. `mode` sets the file's
@@ -8,10 +10,15 @@ import { dirname, join } from "node:path";
  */
 export async function writeFileAtomic(path: string, data: string | Uint8Array, options: { mode?: number } = {}): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(tmp, data, options.mode === undefined ? {} : { mode: options.mode });
-  if (options.mode !== undefined) await chmod(tmp, options.mode);
-  await rename(tmp, path);
+  const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpCounter}.tmp`;
+  try {
+    await writeFile(tmp, data, options.mode === undefined ? {} : { mode: options.mode });
+    if (options.mode !== undefined) await chmod(tmp, options.mode);
+    await rename(tmp, path);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
 }
 
 export async function writeJsonAtomic(path: string, value: unknown): Promise<void> {

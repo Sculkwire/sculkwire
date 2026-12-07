@@ -64,6 +64,10 @@ async function install(args: Args): Promise<number> {
 }
 
 export async function runUpdate(argv: string[], running: Running = detectRunning()): Promise<number> {
+  if (argv.includes("-h") || argv.includes("--help")) {
+    out(USAGE);
+    return ExitCode.ok;
+  }
   const args = parse(argv);
   if (typeof args === "string") {
     err(`${args}\n${USAGE}`);
@@ -110,7 +114,7 @@ export async function runUpdate(argv: string[], running: Running = detectRunning
     return ExitCode.ok;
   } catch (e) {
     err(`sculk update: ${errorMessage(e)}`);
-    return ExitCode.findings;
+    return ExitCode.usage;
   }
 }
 

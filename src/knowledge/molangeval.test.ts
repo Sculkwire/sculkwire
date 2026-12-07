@@ -113,4 +113,14 @@ describe("evaluateMolang", () => {
     const roll = () => value("math.random(0, 100) + math.die_roll_integer(3, 1, 6)", { seed: 7 });
     expect(roll()).toBe(roll());
   });
+
+  it("caps math.die_roll and math.die_roll_integer counts and rejects negative or non-finite counts", () => {
+    expect(value("math.die_roll(0, 1, 6)")).toBe(0);
+    expect(evaluateMolang({ expression: "math.die_roll(-1, 1, 6)" }).diagnostics[0]?.code).toBe("molang.arguments");
+    expect(evaluateMolang({ expression: "math.die_roll_integer(math.exp(100), 1, 6)" }).diagnostics[0]?.code).toBe("molang.arguments");
+    expect(evaluateMolang({ expression: "math.die_roll(2000000, 1, 6)" }).diagnostics[0]?.code).toBe("molang.loop-limit");
+    expect(
+      evaluateMolang({ expression: "loop(20, { math.die_roll_integer(100000, 1, 6); }); return 1;" }).diagnostics[0]?.code,
+    ).toBe("molang.loop-limit");
+  });
 });

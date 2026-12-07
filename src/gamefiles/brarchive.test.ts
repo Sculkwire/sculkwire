@@ -45,8 +45,15 @@ describe("brarchive", () => {
     expect(() => parseBrarchive(good.subarray(0, good.length - 1))).toThrowError(BrarchiveError);
   });
 
-  it("rejects path traversal in entry names", () => {
-    const bad = buildBrarchive([{ name: "../escape.json", data: enc("{}") }]);
-    expect(() => parseBrarchive(bad)).toThrowError(expect.objectContaining({ reason: "bad-entry" }));
+  it("rejects path traversal, Windows separators, drive prefixes, dot segments and invalid UTF-8 in entry names", () => {
+    for (const name of ["../escape.json", "a\\b.json", "C:evil.json", "./a.json", "a/./b.json"]) {
+      const bad = buildBrarchive([{ name, data: enc("{}") }]);
+      expect(() => parseBrarchive(bad), name).toThrowError(expect.objectContaining({ reason: "bad-entry" }));
+    }
+    const invalidUtf8 = buildBrarchive([{ name: "abcd.json", data: enc("{}") }]);
+    // Overwrite name bytes at offset 16 + 1 with invalid UTF-8 sequence.
+    invalidUtf8[17] = 0xff;
+    invalidUtf8[18] = 0xfe;
+    expect(() => parseBrarchive(invalidUtf8)).toThrowError(expect.objectContaining({ reason: "bad-entry" }));
   });
 });

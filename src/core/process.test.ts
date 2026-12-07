@@ -48,6 +48,14 @@ describe("run", () => {
     expect(r).toMatchObject({ code: 0, stdout: "bye", timedOut: true });
   });
 
+  it.skipIf(process.platform === "win32")("escalates to SIGKILL when a child ignores a gentle timeout signal", async () => {
+    const script = "process.on('SIGTERM', () => {}); setTimeout(() => {}, 60_000)";
+    const started = Date.now();
+    const r = await run(node, ["-e", script], { timeoutMs: 200, killSignal: "SIGTERM", killGraceMs: 200 });
+    expect(r).toMatchObject({ code: null, timedOut: true });
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
   it.skipIf(process.platform === "win32")("reports a signal-ended child as exit 1 when unattended", async () => {
     const r = await runUnattended(node, ["-e", "process.kill(process.pid, 'SIGKILL')"], { timeoutMs: 10_000 });
     expect(r.code).toBe(1);

@@ -62,27 +62,27 @@ export async function updateKnowledge(channels: readonly Channel[] = CHANNELS): 
       if (r.stale) throw new Error(`update failed (${r.stale}); kept ${r.release.version}`);
       return `${r.release.version} (${r.release.commit.slice(0, 10)})`;
     }),
-    ...channels.map(async (channel) => {
+    ...channels.flatMap((channel) => [
       // The pinned tag itself: without `version` a cached older tag would answer and the new one would wait.
-      await step(channel, "samples", async () => (await ensureBedrockSamples({ channel, version: pins.channels[channel].samples.version })).tag);
-      await step(channel, "typings", async () => (await ensureTypings({ channel })).packages["@minecraft/server"] ?? "");
-      await step(
+      step(channel, "samples", async () => (await ensureBedrockSamples({ channel, version: pins.channels[channel].samples.version })).tag),
+      step(channel, "typings", async () => (await ensureTypings({ channel })).packages["@minecraft/server"] ?? ""),
+      step(
         channel,
         "typings-beta",
         async () => (await ensureTypings({ channel, beta: true })).packages["@minecraft/server"] ?? "",
-      );
-      await step(channel, "docs", async () => {
+      ),
+      step(channel, "docs", async () => {
         await ensureCreatorDocs({ channel, refresh: true });
         const { checkout, index } = await docsIndex(channel);
         return `${checkout.docsVersion} (${index.docs.size} chunks)`;
-      });
-      await step(channel, "changelogs", async () => {
+      }),
+      step(channel, "changelogs", async () => {
         const articles = await fetchChangelogs(channel);
         const index = await changelogIndex(channel, articles);
         return `${articles.length} articles (${index.docs.size} chunks)`;
-      });
-      for (const source of storeSources) await step(channel, source.step, () => source.update(channel, progress));
-    }),
+      }),
+      ...storeSources.map((source) => step(channel, source.step, () => source.update(channel, progress))),
+    ]),
   ]);
   return { pins, steps };
 }
@@ -100,8 +100,14 @@ export interface SourceStatus {
   note?: string;
 }
 
-/** Every external source, read from the cache only (no network). */
-export async function sourceStatus(pins?: VersionPins): Promise<SourceStatus[]> {
+interface PreloadedStatus {
+  rockide?: Awaited<ReturnType<typeof rockideStatus>>;
+  docs?: Partial<Record<Channel, Awaited<ReturnType<typeof docsStatus>>>>;
+  changelogs?: Partial<Record<Channel, Awaited<ReturnType<typeof changelogStatus>>>>;
+}
+
+async function buildSourceStatus(pins?: VersionPins, preloaded?: PreloadedStatus): Promise<SourceStatus[]> {
+  const rockide = preloaded && "rockide" in preloaded ? preloaded.rockide : await rockideStatus();
   const out: SourceStatus[] = [
     {
       source: "version pins",
@@ -109,43 +115,56 @@ export async function sourceStatus(pins?: VersionPins): Promise<SourceStatus[]> 
       checkedAt: pins?.updatedAt,
       note: "bedrock-samples tags, npm builds, BDS links and changelog titles; samples, typings, BDS and changelogs follow them",
     },
+    {
+      source: "rockide/schemas",
+      inUse: rockide?.release.version,
+      latest: rockide ? (rockide.latest ?? rockide.release.version) : undefined,
+      checkedAt: rockide?.checkedAt,
+      note: rockide?.error ? `update failed: ${rockide.error}` : undefined,
+    },
   ];
-  const rockide = await rockideStatus();
-  out.push({
-    source: "rockide/schemas",
-    inUse: rockide?.release.version,
-    latest: rockide ? (rockide.latest ?? rockide.release.version) : undefined,
-    checkedAt: rockide?.checkedAt,
-    note: rockide?.error ? `update failed: ${rockide.error}` : undefined,
-  });
-  for (const channel of CHANNELS) {
-    const pin = pins?.channels[channel];
-    const checkedAt = pins?.updatedAt;
-    out.push({ source: "bedrock-samples", channel, inUse: (await newestCachedSamples(channel))?.tag, latest: pin?.samples.tag, checkedAt });
-    const npm = pin?.npm["@minecraft/server"];
-    for (const beta of [false, true]) {
-      const latest = (beta ? (npm?.beta ?? npm?.default) : (npm?.default ?? npm?.beta))?.version;
-      out.push({
-        source: beta ? "@minecraft/* typings (beta)" : "@minecraft/* typings",
-        channel,
-        inUse: (await typingsStatus(channel, beta, latest))?.["@minecraft/server"],
-        latest,
-        checkedAt,
-      });
-    }
-    const docs = await docsStatus(channel);
-    out.push({
-      source: "minecraft-creator docs",
-      channel,
-      inUse: docs?.docsVersion,
-      latest: docs?.head ? `main@${docs.head.slice(0, 10)}` : undefined,
-      checkedAt: docs?.checkedAt,
-      note: docs ? `checkout ${docs.commit.slice(0, 10)}` : undefined,
-    });
-    out.push({ source: "changelogs", channel, inUse: (await changelogStatus(channel))?.newest, latest: pin?.changelog?.version, checkedAt });
-    for (const s of storeSources) out.push({ source: s.source, channel, inUse: await s.inUse(channel), latest: s.latest(pin), checkedAt });
-  }
+  const perChannel = await Promise.all(
+    CHANNELS.map(async (channel) => {
+      const pin = pins?.channels[channel];
+      const checkedAt = pins?.updatedAt;
+      const npm = pin?.npm["@minecraft/server"];
+      const latestStable = (npm?.default ?? npm?.beta)?.version;
+      const latestBeta = (npm?.beta ?? npm?.default)?.version;
+      const [samples, typingsStable, typingsBeta, docs, changelogs, extras] = await Promise.all([
+        newestCachedSamples(channel),
+        typingsStatus(channel, false, latestStable),
+        typingsStatus(channel, true, latestBeta),
+        preloaded?.docs && channel in preloaded.docs ? Promise.resolve(preloaded.docs[channel]) : docsStatus(channel),
+        preloaded?.changelogs && channel in preloaded.changelogs
+          ? Promise.resolve(preloaded.changelogs[channel])
+          : changelogStatus(channel),
+        Promise.all(storeSources.map(async (s) => ({ source: s.source, channel, inUse: await s.inUse(channel), latest: s.latest(pin), checkedAt }))),
+      ]);
+      const rows: SourceStatus[] = [
+        { source: "bedrock-samples", channel, inUse: samples?.tag, latest: pin?.samples.tag, checkedAt },
+        { source: "@minecraft/* typings", channel, inUse: typingsStable?.["@minecraft/server"], latest: latestStable, checkedAt },
+        { source: "@minecraft/* typings (beta)", channel, inUse: typingsBeta?.["@minecraft/server"], latest: latestBeta, checkedAt },
+        {
+          source: "minecraft-creator docs",
+          channel,
+          inUse: docs?.docsVersion,
+          latest: docs?.head ? `main@${docs.head.slice(0, 10)}` : undefined,
+          checkedAt: docs?.checkedAt,
+          note: docs ? `checkout ${docs.commit.slice(0, 10)}` : undefined,
+        },
+        { source: "changelogs", channel, inUse: changelogs?.newest, latest: pin?.changelog?.version, checkedAt },
+        ...extras,
+      ];
+      return rows;
+    }),
+  );
+  for (const rows of perChannel) out.push(...rows);
   return out;
+}
+
+/** Every external source, read from the cache only (no network). */
+export async function sourceStatus(pins?: VersionPins): Promise<SourceStatus[]> {
+  return buildSourceStatus(pins);
 }
 
 /** Text lines for `sourceStatus`, shared by the CLI and `knowledge_versions`. */
@@ -174,25 +193,42 @@ export interface KnowledgeStatus {
 }
 
 export async function knowledgeStatus(): Promise<KnowledgeStatus> {
-  const pins = await readPins();
+  const [pins, r, perChannel] = await Promise.all([
+    readPins(),
+    rockideStatus(),
+    Promise.all(
+      CHANNELS.map(async (channel) => {
+        const [samples, docs, changelogs] = await Promise.all([
+          samplesStatus(channel),
+          docsStatus(channel),
+          changelogStatus(channel),
+        ]);
+        return { channel, samples, docs, changelogs };
+      }),
+    ),
+  ]);
+  const docsByChannel: PreloadedStatus["docs"] = {};
+  const changelogsByChannel: PreloadedStatus["changelogs"] = {};
   const channels: ChannelStatus[] = [];
-  for (const channel of CHANNELS) {
+  for (const { channel, samples, docs, changelogs } of perChannel) {
+    docsByChannel[channel] = docs;
+    changelogsByChannel[channel] = changelogs;
     const pin = pins?.channels[channel];
-    const status: ChannelStatus = { channel, samples: [] };
+    const status: ChannelStatus = {
+      channel,
+      samples: samples.map(({ tag, parts }) => (parts ? { tag, cached: true, parts } : { tag, cached: false })),
+    };
     if (pin) {
       status.version = pin.version;
       status.pin = pin;
     }
-    for (const { tag, parts } of await samplesStatus(channel)) status.samples.push(parts ? { tag, cached: true, parts } : { tag, cached: false });
-    const docs = await docsStatus(channel);
     if (docs) status.docs = { docsVersion: docs.docsVersion, commit: docs.commit };
-    const changelogs = await changelogStatus(channel);
     if (changelogs) status.changelogs = changelogs.count;
     channels.push(status);
   }
-  const result: KnowledgeStatus = { cacheDir: cacheDir("knowledge"), channels, sources: await sourceStatus(pins) };
+  const sources = await buildSourceStatus(pins, { rockide: r, docs: docsByChannel, changelogs: changelogsByChannel });
+  const result: KnowledgeStatus = { cacheDir: cacheDir("knowledge"), channels, sources };
   if (pins) result.updatedAt = pins.updatedAt;
-  const r = await rockideStatus();
   if (r) result.rockide = { release: r.release.version, commit: r.release.commit, fetchedAt: r.fetchedAt, checkedAt: r.checkedAt, latest: r.latest ?? r.release.version };
   return result;
 }

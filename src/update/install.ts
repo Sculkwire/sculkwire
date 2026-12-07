@@ -83,8 +83,16 @@ async function withLock<T>(l: Layout, fn: () => Promise<T>): Promise<T> {
       await handle.close();
       break;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST" || attempt > 0) throw new Error("another sculkwire update is running");
-      const age = Date.now() - (await stat(l.lockFile)).mtimeMs;
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      if (attempt > 2) throw new Error("another sculkwire update is running");
+      let mtimeMs: number;
+      try {
+        mtimeMs = (await stat(l.lockFile)).mtimeMs;
+      } catch (statErr) {
+        if ((statErr as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw statErr;
+      }
+      const age = Date.now() - mtimeMs;
       if (age < 15 * 60 * 1000) throw new Error("another sculkwire update is running");
       await unlink(l.lockFile).catch(() => {});
     }

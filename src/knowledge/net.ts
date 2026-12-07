@@ -1,4 +1,5 @@
 /** Shared plumbing for the knowledge layer: HTTP, child processes, progress on stderr. */
+import { existsSync } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { USER_AGENT } from "../core/meta.ts";
@@ -38,8 +39,13 @@ export async function httpBytes(url: string): Promise<Uint8Array> {
 }
 
 /** Runs a binary without a shell; git never prompts. Rejects with stderr in the message unless it exits 0. */
-export async function runOk(cmd: string, args: string[], cwd?: string): Promise<RunResult> {
-  const r = await run(cmd, args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+export async function runOk(cmd: string, args: string[], cwd?: string, timeoutMs = 180_000): Promise<RunResult> {
+  const r = await run(cmd, args, {
+    cwd,
+    timeoutMs,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" },
+  });
+  if (r.timedOut) throw new Error(`${cmd} ${args.join(" ")} timed out after ${Math.round(timeoutMs / 1000)} s`);
   if (r.code !== 0) throw new Error(`${cmd} ${args.join(" ")} failed: ${r.stderr.trim() || `exit ${r.code}`}`);
   return r;
 }
@@ -55,7 +61,7 @@ export async function installDir(tmp: string, target: string): Promise<boolean> 
     return true;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOTEMPTY" || code === "EEXIST") {
+    if (code === "ENOTEMPTY" || code === "EEXIST" || ((code === "EPERM" || code === "EACCES") && existsSync(target))) {
       await rm(tmp, { recursive: true, force: true });
       return false;
     }

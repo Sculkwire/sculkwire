@@ -77,8 +77,13 @@ export function firewallCheck(present: boolean | undefined): Check | undefined {
 }
 
 export async function runChecks(): Promise<Check[]> {
+  const [version, installs, bds, firewallPresent] = await Promise.all([
+    versionInfo().catch(() => undefined),
+    findInstalls().catch(() => []),
+    listInstalled().catch(() => []),
+    firewallRulesPresent(),
+  ]);
   const checks: Check[] = [];
-  const version = await versionInfo().catch(() => undefined);
   if (version) checks.push({ name: "version", level: "optional", ok: !version.lastError, detail: describeVersion(version), fix: "sculk update" });
   const [major = 0, minor = 0] = process.versions.node.split(".").map(Number);
   checks.push({
@@ -89,7 +94,6 @@ export async function runChecks(): Promise<Check[]> {
     fix: `install Node.js 22.18 or newer: ${fixFor("node")}`,
   });
 
-  const installs = await findInstalls().catch(() => []);
   checks.push({
     name: "game",
     level: "feature",
@@ -98,7 +102,6 @@ export async function runChecks(): Promise<Check[]> {
     fix: "install the GDK build (see docs/client.md) or set SCULKWIRE_MINECRAFT_DIR to its 'Minecraft Bedrock' data folder",
   });
 
-  const bds = await listInstalled().catch(() => []);
   checks.push({
     name: "bds",
     level: "feature",
@@ -107,7 +110,7 @@ export async function runChecks(): Promise<Check[]> {
     fix: fixFor("bds"),
   });
 
-  const firewall = firewallCheck(await firewallRulesPresent());
+  const firewall = firewallCheck(firewallPresent);
   if (firewall) checks.push(firewall);
   return checks;
 }
@@ -117,10 +120,20 @@ export function formatCheck(c: Check): string {
   return `${tag.padEnd(8)}${c.name.padEnd(10)}${c.detail}${!c.ok && c.fix ? `. Fix: ${c.fix}` : ""}`;
 }
 
+const DOCTOR_USAGE = [
+  "usage: sculk doctor",
+  "",
+  "Check the machine: Node, game client, BDS and, on Windows, the firewall rules.",
+].join("\n");
+
 const doctor: CliCommand = {
   name: "doctor",
   summary: "Check the machine: Node, game client, BDS and, on Windows, the firewall rules",
   async run(args) {
+    if (args.includes("-h") || args.includes("--help")) {
+      out(DOCTOR_USAGE);
+      return ExitCode.ok;
+    }
     if (args.length) {
       err("usage: sculk doctor");
       return ExitCode.usage;
@@ -218,6 +231,10 @@ const setup: CliCommand = {
   name: "setup",
   summary: "Set up: check the machine, add the Windows Firewall rules, register sculkwire with MCP clients",
   async run(args) {
+    if (args.includes("-h") || args.includes("--help")) {
+      out(SETUP_USAGE);
+      return ExitCode.ok;
+    }
     const opts = parseSetup(args);
     if (typeof opts === "string") {
       err(`${opts}\n${SETUP_USAGE}`);

@@ -181,13 +181,23 @@ export function markInUse(versionDir: string): () => void {
 }
 
 async function inUse(versionDir: string): Promise<boolean> {
+  const dir = join(versionDir, IN_USE_DIR);
   let pids: string[];
   try {
-    pids = await readdir(join(versionDir, IN_USE_DIR));
+    pids = await readdir(dir);
   } catch {
     return false;
   }
-  return pids.some((p) => Number(p) !== process.pid && alive(Number(p)));
+  let anyAlive = false;
+  for (const p of pids) {
+    const pid = Number(p);
+    if (Number.isInteger(pid) && pid > 0 && alive(pid)) {
+      anyAlive = true;
+    } else {
+      await rm(join(dir, p), { force: true }).catch(() => {});
+    }
+  }
+  return anyAlive;
 }
 
 /** Remove version directories outside `keep` that no live process uses, and stale staging directories. */
@@ -202,7 +212,14 @@ export async function prune(l: Layout, keep: readonly string[]): Promise<string[
   for (const name of entries) {
     const dir = join(l.versions, name);
     if (name.startsWith(".staging-")) {
-      const age = Date.now() - (await stat(dir)).mtimeMs;
+      let mtimeMs: number;
+      try {
+        mtimeMs = (await stat(dir)).mtimeMs;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw err;
+      }
+      const age = Date.now() - mtimeMs;
       if (age > 60 * 60 * 1000) await rm(dir, { recursive: true, force: true });
       continue;
     }

@@ -1,7 +1,7 @@
 /** BM25 full-text index (MiniSearch) over knowledge chunks, persisted next to the data it was built from. */
 import { readFile } from "node:fs/promises";
-import MiniSearch from "minisearch";
-import { writeFileAtomic, writeJsonAtomic } from "../core/fs.ts";
+import MiniSearch, { type AsPlainObject } from "minisearch";
+import { writeFileAtomic } from "../core/fs.ts";
 import { tokenize } from "./tokenize.ts";
 
 export interface IndexedDoc {
@@ -52,12 +52,18 @@ export class SearchIndex<D extends IndexedDoc> {
     return new SearchIndex(key, docs, mini);
   }
 
-  /** Load a persisted index if its key matches; undefined when absent or stale. */
+  /** Load a persisted index if its key matches on both files; undefined when absent, corrupt or stale. */
   static async load<D extends IndexedDoc>(path: string, key: string): Promise<SearchIndex<D> | undefined> {
     try {
-      const meta = JSON.parse(await readFile(`${path}.docs.json`, "utf8")) as { key: string; docs: D[] };
-      if (meta.key !== key) return undefined;
-      const mini = await MiniSearch.loadJSONAsync<D>(await readFile(`${path}.index.json`, "utf8"), options());
+      const [docsText, indexText] = await Promise.all([
+        readFile(`${path}.docs.json`, "utf8"),
+        readFile(`${path}.index.json`, "utf8"),
+      ]);
+      const meta = JSON.parse(docsText) as { key?: string; docs?: D[] };
+      if (meta.key !== key || !Array.isArray(meta.docs)) return undefined;
+      const wrapped = JSON.parse(indexText) as { key?: string; index?: AsPlainObject };
+      if (wrapped.key !== key || !wrapped.index) return undefined;
+      const mini = await MiniSearch.loadJSAsync<D>(wrapped.index, options());
       return new SearchIndex(key, meta.docs, mini);
     } catch {
       return undefined;
@@ -65,8 +71,8 @@ export class SearchIndex<D extends IndexedDoc> {
   }
 
   async save(path: string): Promise<void> {
-    await writeFileAtomic(`${path}.index.json`, JSON.stringify(this.#mini));
-    await writeJsonAtomic(`${path}.docs.json`, { key: this.key, docs: [...this.docs.values()] });
+    await writeFileAtomic(`${path}.index.json`, JSON.stringify({ key: this.key, index: this.#mini }));
+    await writeFileAtomic(`${path}.docs.json`, JSON.stringify({ key: this.key, docs: [...this.docs.values()] }));
   }
 
   /**

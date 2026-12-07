@@ -12,9 +12,11 @@ export interface RunOptions {
   timeoutMs?: number;
   /**
    * The signal a timeout sends. Default: SIGKILL. With any other signal the child gets to shut down, and the result
-   * comes once it has exited.
+   * comes once it has exited (escalating to SIGKILL after `killGraceMs`, default 5 s).
    */
   killSignal?: NodeJS.Signals;
+  /** How long to wait after a non-SIGKILL timeout signal before escalating to SIGKILL. Default: 5000 ms. */
+  killGraceMs?: number;
   /** Written to the child's stdin, which is then closed. Default: stdin closed right away. */
   input?: string;
   /** Keep only the last this many characters of each output (`stdout`, `stderr`, `output`). Default: everything. */
@@ -67,11 +69,20 @@ export function run(command: string, args: readonly string[], options: RunOption
     stderr = keep(stderr, chunk);
     output = keep(output, chunk);
   });
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
   const settle = (code: number | null) => {
     if (settled) return;
     settled = true;
     clearTimeout(timer);
+    clearTimeout(killTimer);
     resolve({ code, stdout, stderr, output, timedOut, ...(startError ? { startError } : {}) });
+  };
+  const forceKill = () => {
+    child.kill("SIGKILL");
+    // Release the pipes: a grandchild that inherited them would otherwise keep this process waiting.
+    child.stdout.destroy();
+    child.stderr.destroy();
+    settle(null);
   };
   const timer =
     options.timeoutMs === undefined
@@ -79,12 +90,13 @@ export function run(command: string, args: readonly string[], options: RunOption
       : setTimeout(() => {
           timedOut = true;
           const signal = options.killSignal ?? "SIGKILL";
+          if (signal === "SIGKILL") {
+            forceKill();
+            return;
+          }
           child.kill(signal);
-          if (signal !== "SIGKILL") return;
-          // Release the pipes: a grandchild that inherited them would otherwise keep this process waiting.
-          child.stdout.destroy();
-          child.stderr.destroy();
-          settle(null);
+          killTimer = setTimeout(forceKill, options.killGraceMs ?? 5_000);
+          killTimer.unref();
         }, options.timeoutMs);
   child.on("error", (err) => {
     startError = err;

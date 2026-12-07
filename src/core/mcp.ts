@@ -47,15 +47,17 @@ export function diagText(diagnostics: readonly Diagnostic[], max = 20): string {
   return lines.join("\n");
 }
 
-const position = z.object({ line: z.number(), column: z.number() });
+const position = z.object({ line: z.number().int(), column: z.number().int() });
+const range = z.object({ start: position, end: position });
 export const diagnosticSchema = z.object({
   severity: z.enum(["error", "warning", "info"]),
   code: z.string(),
   message: z.string(),
   source: z.string(),
   file: z.string().optional(),
-  range: z.object({ start: position, end: position }).optional(),
+  range: range.optional(),
   pointer: z.string().optional(),
   hint: z.string().optional(),
+  related: z.array(z.object({ file: z.string(), range: range.optional(), message: z.string() })).optional(),
 });
 export const summarySchema = z.object({ errors: z.number(), warnings: z.number(), infos: z.number() });

@@ -10,7 +10,7 @@
 import { existsSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { roamingDir } from "../core/paths.ts";
 import { formatGameVersion } from "../core/version.ts";
 import { findOnPath } from "../core/which.ts";
@@ -241,7 +241,7 @@ async function fromWinePrefixes(): Promise<ClientInstall[]> {
   const gdk = installerRoot();
   return Promise.all(
     wineAppDataDirs(homedir())
-      .filter((a) => !a.startsWith(gdk))
+      .filter((a) => a !== gdk && !a.startsWith(gdk + sep))
       .map(async (appData) => {
         // wineAppDataDirs only returns folders under a `drive_c`.
         const prefix = winePrefix(appData) ?? appData;

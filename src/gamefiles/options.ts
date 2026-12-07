@@ -3,8 +3,8 @@
  * values in a restore record, so `restore` puts back exactly those keys even after the game rewrote the file.
  */
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { readFile, rm } from "node:fs/promises";
+import { writeFileAtomic, writeJsonAtomic } from "../core/fs.ts";
 import { dataDir } from "../core/paths.ts";
 
 export type Options = Map<string, string>;
@@ -31,19 +31,27 @@ function lines(text: string): { lines: string[]; join: (lines: string[]) => stri
   return { lines: out, join: (l) => (l.length ? `${l.join(eol)}${final ? eol : ""}` : "") };
 }
 
-/** Replace values in place (keeping line order, unknown lines and line endings); append keys that are missing. */
+/** Replace values in place (keeping line order, unknown lines and line endings, deduplicating updated keys); append keys that are missing. */
 export function applyOptions(text: string, values: Readonly<Record<string, string>>): string {
   const pending = new Map(Object.entries(values));
   const file = lines(text);
-  const out = file.lines.map((line) => {
+  const out: string[] = [];
+  for (const line of file.lines) {
     const i = line.indexOf(":");
-    if (i <= 0) return line;
+    if (i <= 0) {
+      out.push(line);
+      continue;
+    }
     const key = line.slice(0, i);
+    if (!Object.hasOwn(values, key)) {
+      out.push(line);
+      continue;
+    }
     const v = pending.get(key);
-    if (v === undefined) return line;
+    if (v === undefined) continue;
     pending.delete(key);
-    return `${key}:${v}`;
-  });
+    out.push(`${key}:${v}`);
+  }
   for (const [k, v] of pending) out.push(`${k}:${v}`);
   return file.join(out);
 }
@@ -113,18 +121,21 @@ async function readRecord(): Promise<RestoreRecord> {
  */
 export async function setOptions(files: readonly string[], values: Readonly<Record<string, string>>): Promise<void> {
   const record = await readRecord();
+  const pendingWrites: { file: string; text: string }[] = [];
   for (const file of files) {
     if (!existsSync(file)) continue;
     const text = await readFile(file, "utf8");
     const backup = `${file}.sculkwire-backup`;
-    if (!existsSync(backup)) await writeFile(backup, text);
+    if (!existsSync(backup)) await writeFileAtomic(backup, text);
     const current = parseOptions(text);
     const saved = (record.files[file] ??= {});
     for (const key of Object.keys(values)) if (!(key in saved)) saved[key] = current.get(key) ?? null;
-    await writeFile(file, applyOptions(text, values));
+    pendingWrites.push({ file, text: applyOptions(text, values) });
   }
-  await mkdir(dirname(restorePath()), { recursive: true });
-  await writeFile(restorePath(), `${JSON.stringify(record, null, 2)}\n`);
+  await writeJsonAtomic(restorePath(), record);
+  for (const { file, text } of pendingWrites) {
+    await writeFileAtomic(file, text);
+  }
 }
 
 /** Put back every key `setOptions` changed. Returns the restored keys per file. Call after the game has exited. */
@@ -141,7 +152,7 @@ export async function restoreOptions(): Promise<Record<string, string[]>> {
       else set[k] = v;
     }
     text = removeOptions(applyOptions(text, set), absent);
-    await writeFile(file, text);
+    await writeFileAtomic(file, text);
     restored[file] = Object.keys(keys);
   }
   await rm(restorePath(), { force: true });

@@ -58,6 +58,8 @@ const PROBE_SCRIPT = [
 
 let probed: WindowsGameProbe | undefined;
 
+export const WINDOWS_PROBE_TIMEOUT_MS = 8_000;
+
 /** Ask Windows once per process (PowerShell, about a second); empty when it cannot answer. */
 export function windowsGameProbe(): WindowsGameProbe {
   if (probed) return probed;
@@ -65,7 +67,7 @@ export function windowsGameProbe(): WindowsGameProbe {
     const encoded = Buffer.from(PROBE_SCRIPT, "utf16le").toString("base64");
     const text = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
       encoding: "utf8",
-      timeout: 30_000,
+      timeout: WINDOWS_PROBE_TIMEOUT_MS,
       windowsHide: true,
       stdio: ["ignore", "pipe", "ignore"],
     });
@@ -110,8 +112,12 @@ export function gameDirCandidates(
   dirs.push(p.join(gdkLinux, "game"));
   const pointer = p.join(gdkLinux, "game-dir");
   if (existsSync(pointer)) {
-    const target = readFileSync(pointer, "utf8").trim();
-    if (target) dirs.push(target);
+    try {
+      const target = readFileSync(pointer, "utf8").trim();
+      if (target) dirs.push(target);
+    } catch {
+      // unreadable pointer file
+    }
   }
   dirs.push(...wineGameDirs(home));
   for (const part of (env.SCULKWIRE_GAME_DIRS ?? "").split(p.delimiter)) if (part.trim()) dirs.push(part.trim());
@@ -137,7 +143,13 @@ export function readManifest(root: string): { appxVersion?: string; packageName?
   for (const name of ["appxmanifest.xml", "AppxManifest.xml"]) {
     const file = join(root, name);
     if (!existsSync(file)) continue;
-    const identity = /<Identity\b[^>]*>/.exec(readFileSync(file, "utf8"))?.[0];
+    let text: string;
+    try {
+      text = readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    const identity = /<Identity\b[^>]*>/.exec(text)?.[0];
     if (!identity) return {};
     const out: { appxVersion?: string; packageName?: string } = {};
     const version = /\bVersion="([^"]+)"/.exec(identity)?.[1];
@@ -153,7 +165,11 @@ export function readManifest(root: string): { appxVersion?: string; packageName?
 export function inspectBuild(dir: string): GameBuild | undefined {
   const root = resolve(dir);
   const exe = join(root, GAME_EXE);
-  if (!existsSync(exe) || !statSync(exe).isFile()) return undefined;
+  try {
+    if (!statSync(exe).isFile()) return undefined;
+  } catch {
+    return undefined;
+  }
   const { appxVersion, packageName } = readManifest(root);
   const parsed = appxVersion ? appxToGameVersion(appxVersion) : undefined;
   const version = parsed ? formatGameVersion(parsed) : undefined;

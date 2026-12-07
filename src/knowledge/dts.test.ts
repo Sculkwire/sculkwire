@@ -63,4 +63,20 @@ describe("parseDts", () => {
     expect(by("world")).toMatchObject({ kind: "variable", signature: "const world: World" });
     expect(by("Map")?.kind).toBe("type");
   });
+
+  it("handles multi-line container headers, empty interfaces, escaped quotes and // comments", () => {
+    const tricky = [
+      "export interface Empty {}",
+      "export class Derived",
+      "    extends Base {",
+      "    readonly label: 'it\\'s (fine'; // unmatched ( in comment",
+      "    run(x: string): void;",
+      "}",
+    ].join("\n");
+    const parsed = parseDts(tricky, "@minecraft/server");
+    expect(parsed.find((s) => s.name === "Empty")).toMatchObject({ kind: "interface", signature: "interface Empty" });
+    expect(parsed.find((s) => s.name === "Derived")).toMatchObject({ kind: "class", bases: ["Base"] });
+    expect(parsed.find((s) => s.name === "Derived.label")?.kind).toBe("property");
+    expect(parsed.find((s) => s.name === "Derived.run")?.kind).toBe("method");
+  });
 });

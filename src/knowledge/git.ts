@@ -13,8 +13,8 @@ export interface SparseCloneOptions {
   history?: boolean;
 }
 
-/** Clone into a temp sibling and move it into `target` atomically. Returns the checked-out commit. */
-export async function sparseClone(target: string, opts: SparseCloneOptions): Promise<string> {
+/** Clone into a temp sibling and move it into `target` atomically. Returns the checked-out commit and whether our clone won the install race. */
+export async function sparseClone(target: string, opts: SparseCloneOptions): Promise<{ commit: string; installed: boolean }> {
   const parent = dirname(target);
   await mkdir(parent, { recursive: true });
   const tmp = await mkdtemp(join(parent, `.${basename(target)}-`));
@@ -26,8 +26,8 @@ export async function sparseClone(target: string, opts: SparseCloneOptions): Pro
     await setSparse(tmp, opts.patterns);
     await runOk("git", ["checkout", "--quiet"], tmp);
     const commit = (await runOk("git", ["rev-parse", "HEAD"], tmp)).stdout.trim();
-    await installDir(tmp, target);
-    return commit;
+    const installed = await installDir(tmp, target);
+    return { commit, installed };
   } catch (err) {
     await rm(tmp, { recursive: true, force: true });
     throw err;

@@ -86,7 +86,7 @@ function variableKey(name: string): string {
 // Math functions: [min args, max args, implementation on 32-bit inputs]
 
 type Rng = () => number;
-type MathFn = (a: number[], rng: Rng) => number;
+type MathFn = (a: number[], env: Env, pos: number) => number;
 
 const c1 = 1.70158;
 const c2 = c1 * 1.525;
@@ -153,6 +153,17 @@ const randomInt = (lo: number, hi: number, rng: Rng) => {
   const b = Math.round(Math.max(lo, hi));
   return a + Math.floor(rng() * (b - a + 1));
 };
+const dieRollCount = (n: number, env: Env, pos: number): number => {
+  if (!Number.isFinite(n) || n < 0) {
+    throw new MolangError("molang.arguments", `math.die_roll count must be a finite non-negative number, got ${n}`, pos);
+  }
+  const count = Math.ceil(n);
+  env.iterations += count;
+  if (env.iterations > MAX_ITERATIONS) {
+    throw new MolangError("molang.loop-limit", `loops ran over ${MAX_ITERATIONS.toLocaleString("en")} iterations; stopped`, pos);
+  }
+  return count;
+};
 
 const MATH: Record<string, [number, number, MathFn]> = {
   abs: [1, 1, ([x]) => Math.abs(x!)],
@@ -164,14 +175,16 @@ const MATH: Record<string, [number, number, MathFn]> = {
   clamp: [3, 3, ([x, lo, hi]) => Math.min(Math.max(x!, lo!), hi!)],
   copy_sign: [2, 2, ([a, b]) => Math.abs(a!) * (b! < 0 || Object.is(b, -0) ? -1 : 1)],
   cos: [1, 1, ([x]) => Math.cos(x! * DEG)],
-  die_roll: [3, 3, ([n, lo, hi], rng) => {
+  die_roll: [3, 3, ([n, lo, hi], env, pos) => {
+    const count = dieRollCount(n!, env, pos);
     let sum = 0;
-    for (let i = 0; i < n!; i++) sum += lo! + rng() * (hi! - lo!);
+    for (let i = 0; i < count; i++) sum += lo! + env.rng() * (hi! - lo!);
     return sum;
   }],
-  die_roll_integer: [3, 3, ([n, lo, hi], rng) => {
+  die_roll_integer: [3, 3, ([n, lo, hi], env, pos) => {
+    const count = dieRollCount(n!, env, pos);
     let sum = 0;
-    for (let i = 0; i < n!; i++) sum += randomInt(lo!, hi!, rng);
+    for (let i = 0; i < count; i++) sum += randomInt(lo!, hi!, env.rng);
     return sum;
   }],
   exp: [1, 1, ([x]) => Math.exp(x!)],
@@ -187,8 +200,8 @@ const MATH: Record<string, [number, number, MathFn]> = {
   mod: [2, 2, ([a, b]) => a! % b!],
   pi: [0, 0, () => Math.PI],
   pow: [2, 2, ([a, b]) => a! ** b!],
-  random: [2, 2, ([lo, hi], rng) => lo! + rng() * (hi! - lo!)],
-  random_integer: [2, 2, ([lo, hi], rng) => randomInt(lo!, hi!, rng)],
+  random: [2, 2, ([lo, hi], env) => lo! + env.rng() * (hi! - lo!)],
+  random_integer: [2, 2, ([lo, hi], env) => randomInt(lo!, hi!, env.rng)],
   round: [1, 1, ([x]) => Math.sign(x!) * Math.round(Math.abs(x!))],
   sign: [1, 1, ([x]) => (x! >= 0 ? 1 : -1)],
   sin: [1, 1, ([x]) => Math.sin(x! * DEG)],
@@ -538,7 +551,7 @@ function evaluate(node: Node, env: Env): MolangValue {
       if (RANDOM_FUNCTIONS[node.name] && env.rng === Math.random) {
         env.notes.add("math.random/die_roll give a new value on each call; pass `seed` for repeatable results");
       }
-      return f(node.fn(args, env.rng));
+      return f(node.fn(args, env, node.pos));
     }
     case "unary": {
       const a = num(evaluate(node.a, env), node.pos);

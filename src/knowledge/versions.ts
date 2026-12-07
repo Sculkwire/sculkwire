@@ -343,11 +343,12 @@ export function updatePins(opts: { now?: number; upstream?: PinsUpstream } = {})
   const up = opts.upstream ?? liveUpstream;
   return single("pins", async () => {
     progress("resolving stable and preview versions (bedrock-samples tags, npm, BDS, changelogs)");
-    const [remote, bds, packuments, ...changelogs] = await Promise.all([
+    const [remote, bds, packuments, changelogs, branchVersions] = await Promise.all([
       up.samples(),
       settle("BDS download links", up.bdsLinks()),
       Promise.all(TYPINGS_PACKAGES.map(async (p) => [p, await settle(`npm ${p}`, up.packument(p))] as const)),
-      ...CHANNELS.map((c) => settle(`changelogs ${c}`, up.changelogs(c))),
+      Promise.all(CHANNELS.map((c) => settle(`changelogs ${c}`, up.changelogs(c)))),
+      Promise.all(CHANNELS.map((c) => settle(`bedrock-samples ${c} version.json`, up.branchVersion(c)))),
     ]);
     const previous = await readPins();
     const channels = {} as Record<Channel, ChannelPin>;
@@ -357,7 +358,7 @@ export function updatePins(opts: { now?: number; upstream?: PinsUpstream } = {})
         remote.tags.find((t) => t.commit === head) ?? remote.tags.find((t) => t.channel === channel);
       if (!samples) throw new Error(`no bedrock-samples tag found for ${channel}`);
       let date: string | undefined;
-      const branchVersion = await settle(`bedrock-samples ${channel} version.json`, up.branchVersion(channel));
+      const branchVersion = branchVersions[i];
       if (branchVersion?.latest?.version === samples.version) date = toIsoDate(branchVersion.latest.date);
 
       const links = bds?.result.links ?? [];
@@ -403,6 +404,8 @@ export function updatePins(opts: { now?: number; upstream?: PinsUpstream } = {})
           date: article.a.created_at,
           url: article.a.html_url,
         };
+      } else if (!changelogs[i] && previous?.channels[channel]?.changelog) {
+        pin.changelog = previous.channels[channel].changelog;
       }
       channels[channel] = pin;
     }

@@ -1,5 +1,5 @@
 import { ExitCode } from "./diagnostic.ts";
-import { UsageError } from "./errors.ts";
+import { PrerequisiteError, UsageError } from "./errors.ts";
 
 /**
  * Contract for CLI command groups. Each feature exports `commands: CliCommand[]` from `src/<feature>/cli.ts`;
@@ -29,8 +29,8 @@ function isArgsError(error: unknown): error is Error {
 }
 
 /**
- * Runs an entry point's `main` and sets the exit code it returns. A thrown `UsageError` or a bad command line
- * (`parseArgs`) prints its message, anything else its stack, on stderr; all exit with `ExitCode.usage`.
+ * Runs an entry point's `main` and sets the exit code it returns. A thrown `UsageError`, `PrerequisiteError` or bad
+ * command line (`parseArgs`) prints its message, anything else its stack, on stderr; all exit with `ExitCode.usage`.
  */
 export function runMain(main: () => Promise<number>): Promise<void> {
   return main().then(
@@ -38,7 +38,7 @@ export function runMain(main: () => Promise<number>): Promise<void> {
       process.exitCode = code;
     },
     (error: unknown) => {
-      const usage = error instanceof UsageError || isArgsError(error);
+      const usage = error instanceof UsageError || error instanceof PrerequisiteError || isArgsError(error);
       err(usage ? error.message : error instanceof Error ? (error.stack ?? error.message) : String(error));
       process.exitCode = ExitCode.usage;
     },

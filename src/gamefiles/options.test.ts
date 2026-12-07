@@ -26,6 +26,13 @@ describe("options.txt", () => {
     const restored = removeOptions(applyOptions(changed, { websockets_enabled: "0" }), ["script_debugger_port"]);
     expect(restored).toBe(text);
   });
+
+  it("deduplicates repeated occurrences of updated keys so trailing duplicates do not override", () => {
+    const text = "websockets_enabled:0\ngfx_vsync:1\nwebsockets_enabled:0\nother:a\nother:b\n";
+    const changed = applyOptions(text, { websockets_enabled: "1" });
+    expect(changed).toBe("websockets_enabled:1\ngfx_vsync:1\nother:a\nother:b\n");
+    expect(parseOptions(changed).get("websockets_enabled")).toBe("1");
+  });
 });
 
 describe("options.txt line endings", () => {
