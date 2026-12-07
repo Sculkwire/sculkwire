@@ -4,6 +4,8 @@ Release notes for sculkwire. Each `## vX.Y.Z` section becomes the GitHub release
 
 ## Unreleased
 
+## v0.1.17
+
 - Major runtime and startup speedups: removed the unconditional 5 s `/connect` wait on `game_launch`, the 2.5 s `#dialogSince` attach sleep, the 8 s wait after `"not reading the mouse"` in `recoverJoin`, and the 180 s debugger attach hang on scriptless `bds_session_start`; routed `game_command` through `engine.command` when attached (plus pipelined debugger batches); overlapped `engine.prepare()` with default `game_launch`; reused `WindowsInputHelper` for Windows screenshots; switched `bds_check`/`gametest_run` to symlink pack mode with copy fallback; lazy-loaded CLI features (`sculk --version` ~47 ms); pruned auto-generated `screenshots/` and `queries/` files (newest 50 kept).
 - New tools and options: `docs_read` and `vanilla_read` (MCP + `sculk docs read`/`sculk vanilla read`), `bds_session_list`, `game_query` `queries` single-tick batching, `game_worlds` `backups` and `restore_backup`, `player_act` `drop_item` and `look_at` `toleranceDeg`/`timeoutMs`, `validate_pack`/`validate_file` `game_version`/`profile`/`assets_optional`, and BDS `experiments`/`repeatCount`/`timeoutTicks`/`keep`/`instanceDir`.
 - Validator accuracy and speed: preserved UTF-8 BOMs on read (`json.bom`, `lang.bom`, Regolith `buildNote`), fixed `mcfunction` non-`execute` `run` false errors, fixed missing `format_version` compiling all rockide versions, fixed `vscodeMerge` local/transitive `$ref`s and `discriminatedUnions` optional `const`, eliminated `vanilla.ts` double indexing, skipped irrelevant checks (including `tsc`) on `validate_file`, and added `regolith.stale-build`, `lang.unlisted`, internal `.texture_set.json`, and BP dialogue/animation `/function` checks.
