@@ -171,7 +171,11 @@ export async function ensureCreatorDocs(opts: {
       return marker;
     }),
   );
-  const due = !marker.checkedAt || !(Date.now() - Date.parse(marker.checkedAt) < CHECK_INTERVAL_MS);
+  const pinnedStable = opts.channel === "stable" ? (await readPins())?.channels.stable.samples.version : undefined;
+  const due =
+    (!!pinnedStable && pinnedStable !== marker.stable) ||
+    !marker.checkedAt ||
+    !(Date.now() - Date.parse(marker.checkedAt) < CHECK_INTERVAL_MS);
   if (!opts.offline && due && backgroundDownloadsAllowed()) {
     upstreamBackoff.background(
       `docs:${opts.channel}`,

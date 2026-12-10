@@ -3,7 +3,7 @@
  * vanilla packs (usage examples), plus component definitions from rockide/schemas (newest release, checked daily).
  */
 import { readFile } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { join, posix, relative } from "node:path";
 import { memoAsync } from "../core/memo.ts";
 import { type Channel, compareDotted } from "../core/version.ts";
 import { DEFAULT_READ_LIMIT, type LineSlice, resolveContainedFile, sliceLines, validateRelativeInput } from "./docs.ts";
@@ -221,29 +221,91 @@ export interface ComponentSchemaRef {
   description?: string;
 }
 
+/** Component-table schemas whose `properties` map `minecraft:*` component ids to `$ref` files (often non-`minecraft_*` names). */
+const COMPONENT_TABLES = new Set([
+  "Block Components.json",
+  "Item Components.json",
+  "Component.json",
+  "Entity component definitions.json",
+  "particle_effect component.json",
+]);
+
 const engineSchemas = memo(async (s) => {
   const out = new Map<string, ComponentSchemaRef[]>();
-  const byKey = new Map<string, { id: string; scope: string; versions: { fv: string; path: string }[] }>();
-  for (const { scope, formatVersion, name, rel } of await listEngineSchemas(join(s.root, "metadata", "json_schemas"))) {
-    if (!name.startsWith("minecraft_")) continue;
-    const id = `minecraft:${name.slice("minecraft_".length, -".json".length)}`;
-    const key = `${id}|${scope}`;
-    const entry = byKey.get(key) ?? { id, scope, versions: [] };
-    entry.versions.push({ fv: formatVersion, path: `metadata/json_schemas/${rel}` });
-    byKey.set(key, entry);
-  }
+  const byKey = new Map<
+    string,
+    { id: string; scope: string; byPath: Map<string, { fv: string; path: string; desc?: string }> }
+  >();
   // `beta` sorts after every numbered folder.
-  const cmp = (a: string, b: string) => (a === "beta" || b === "beta" ? Number(a === "beta") - Number(b === "beta") : compareDotted(a, b));
+  const cmp = (a: string, b: string) =>
+    a === "beta" || b === "beta" ? Number(a === "beta") - Number(b === "beta") : compareDotted(a, b);
+  const record = (id: string, scope: string, fv: string, path: string, desc?: string) => {
+    const key = `${id}|${scope}`;
+    let entry = byKey.get(key);
+    if (!entry) byKey.set(key, (entry = { id, scope, byPath: new Map() }));
+    const prev = entry.byPath.get(path);
+    if (!prev || cmp(fv, prev.fv) < 0) {
+      entry.byPath.set(path, desc ? { fv, path, desc } : prev?.desc ? { fv, path, desc: prev.desc } : { fv, path });
+    } else if (desc && !prev.desc) {
+      prev.desc = desc;
+    }
+  };
+
+  const schemasBase = join(s.root, "metadata", "json_schemas");
+  const files = await listEngineSchemas(schemasBase);
+  const existing = new Set(files.map((f) => f.rel));
+
+  for (const { scope, formatVersion, name, rel } of files) {
+    if (name.startsWith("minecraft_")) {
+      const id = `minecraft:${name.slice("minecraft_".length, -".json".length)}`;
+      record(id, scope, formatVersion, `metadata/json_schemas/${rel}`);
+    }
+  }
+
+  for (const { scope, formatVersion, name, rel } of files) {
+    if (!COMPONENT_TABLES.has(name)) continue;
+    let doc: { properties?: Record<string, { $ref?: string; description?: string }> };
+    try {
+      doc = await readJson(join(schemasBase, ...rel.split("/")));
+    } catch {
+      continue;
+    }
+    const dir = posix.dirname(rel);
+    for (const [id, prop] of Object.entries(doc.properties ?? {})) {
+      if (!id.startsWith("minecraft:") || !prop || typeof prop !== "object") continue;
+      const desc = typeof prop.description === "string" && prop.description.trim() ? prop.description.trim() : undefined;
+      if (typeof prop.$ref === "string") {
+        let targetRel: string;
+        try {
+          targetRel = posix.normalize(posix.join(dir, decodeURIComponent(prop.$ref.split("#")[0] ?? "")));
+        } catch {
+          targetRel = posix.normalize(posix.join(dir, prop.$ref.split("#")[0] ?? ""));
+        }
+        if (existing.has(targetRel)) {
+          const targetFv = targetRel.split("/")[2] ?? formatVersion;
+          record(id, scope, targetFv, `metadata/json_schemas/${targetRel}`, desc);
+          continue;
+        }
+      }
+      record(id, scope, formatVersion, `metadata/json_schemas/${rel}`, desc);
+    }
+  }
+
   for (const e of byKey.values()) {
-    e.versions.sort((a, b) => cmp(a.fv, b.fv));
-    const stable = e.versions.filter((v) => v.fv !== "beta");
-    const latest = (stable.at(-1) ?? e.versions.at(-1))!;
-    const ref: ComponentSchemaRef = { scope: e.scope, formatVersions: e.versions.map((v) => v.fv), latest: latest.path };
+    const versions = [...e.byPath.values()].sort((a, b) => cmp(a.fv, b.fv));
+    const stable = versions.filter((v) => v.fv !== "beta");
+    const latest = (stable.at(-1) ?? versions.at(-1))!;
+    const ref: ComponentSchemaRef = {
+      scope: e.scope,
+      formatVersions: [...new Set(versions.map((v) => v.fv))],
+      latest: latest.path,
+    };
     try {
       const schema = await readJson<{ description?: string }>(join(s.root, latest.path));
       if (schema.description) ref.description = schema.description;
+      else if (latest.desc) ref.description = latest.desc;
     } catch {
-      // unreadable schema: keep the reference without a description
+      if (latest.desc) ref.description = latest.desc;
     }
     const list = out.get(e.id) ?? [];
     list.push(ref);

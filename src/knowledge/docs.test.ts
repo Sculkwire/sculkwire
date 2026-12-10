@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { commands as knowledgeCommands } from "./cli.ts";
 import { docsIndex, extractHeadingSection, frontMatter, readDoc, sliceLines, withDocsLock } from "./docs.ts";
-import { vanillaRead } from "./lookups.ts";
+import { componentLookup, vanillaRead } from "./lookups.ts";
 import { writeSamplesMarker } from "./samples.ts";
 import { type PinsUpstream, updatePins } from "./versions.ts";
 
@@ -385,5 +385,31 @@ describe("readDoc, vanillaRead, docs lock, and CLI read commands", () => {
       truncated: true,
       content: '  "id": "minecraft:wolf"',
     });
+  });
+
+  it("componentLookup resolves non-minecraft_ engine schemas from component tables", async () => {
+    await seedSamples("v1.26.70.3", "1.26.70.3", ["metadata"], {
+      "metadata/json_schemas/server/block_components/1.26.70/Block Components.json": JSON.stringify({
+        properties: {
+          "minecraft:jukebox_playlist_source": {
+            $ref: "./Jukebox%20Playlist%20Source.json",
+            description: "Table fallback description",
+          },
+        },
+      }),
+      "metadata/json_schemas/server/block_components/1.26.70/Jukebox Playlist Source.json": JSON.stringify({
+        description: "Allows a jukebox below this block to use its container as a playlist source.",
+        type: "object",
+      }),
+    });
+    const res = await componentLookup({ id: "minecraft:jukebox_playlist_source", channel: "stable", offline: true });
+    expect(res.engineSchemas).toEqual([
+      {
+        scope: "server/block_components",
+        formatVersions: ["1.26.70"],
+        latest: "metadata/json_schemas/server/block_components/1.26.70/Jukebox Playlist Source.json",
+        description: "Allows a jukebox below this block to use its container as a playlist source.",
+      },
+    ]);
   });
 });
