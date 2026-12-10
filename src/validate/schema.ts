@@ -61,7 +61,7 @@ export function engineSchemasBase(opts: SchemaOptions): string | undefined {
 }
 
 const MAX_ERRORS_PER_FILE = 20;
-const CALIBRATION_VERSION = 6;
+const CALIBRATION_VERSION = 7;
 const DATA_KEYS: Record<string, true> = { enum: true, const: true, default: true, examples: true, defaultSnippets: true };
 
 interface EngineRoot {
@@ -205,8 +205,27 @@ export async function chooseSchema(
   // Source precedence, measured on bedrock-samples 1.26.60.5 (`docs/tools.md`, validate_pack): rockide first
   // catches unknown components and fields the engine dump admits (86% vs 18% of injected entity/block/item
   // errors) for +9 held-out vanilla false positives in 3816 files (24 vs 15); engine covers what rockide does not
-  // route.
-  return (await rockideChoice(packKind, rel, opts)) ?? (await engineChoice(kind, value, opts));
+  // route, and takes over when a file targets a format_version newer than rockide's LATEST_GAME_VERSION and the
+  // engine dump ships a schema newer than rockide's.
+  const rockide = await rockideChoice(packKind, rel, opts);
+  const engine = await engineChoice(kind, value, opts);
+  if (rockide && engine && opts.rockideSchemasDir) {
+    const fv = formatVersionOf(value);
+    const fvTuple = fv ? versionTuple(fv) : [];
+    const rockideLatest = await rockideLatestVersion(opts.rockideSchemasDir);
+    const rockideTuple = rockideLatest ? versionTuple(rockideLatest) : [];
+    const engineTuple = versionTuple(engine.version ?? "");
+    if (
+      fvTuple.length &&
+      rockideTuple.length &&
+      engineTuple.length &&
+      compareTuples(fvTuple, rockideTuple) > 0 &&
+      compareTuples(engineTuple, rockideTuple) > 0
+    ) {
+      return engine;
+    }
+  }
+  return rockide ?? engine;
 }
 
 async function engineChoice(kind: FileKind, value: unknown, opts: SchemaOptions): Promise<SchemaChoice | undefined> {
@@ -947,9 +966,14 @@ export async function knownFormatVersions(packKind: PackKind, rel: string, kind:
     }
   }
   const engineBase = engineSchemasBase(opts);
-  if (!found.size && engineBase) {
+  if (engineBase) {
+    const rockideMax = found.size
+      ? [...found].sort((a, b) => compareTuples(versionTuple(a), versionTuple(b))).at(-1)
+      : undefined;
+    const rockideMaxTuple = rockideMax ? versionTuple(rockideMax) : [];
     for (const c of (await engineIndex(engineBase)).get(kind) ?? []) {
-      if (c.versionText !== "legacy" && subtreeExists(value, c.root.pointer)) found.add(c.versionText);
+      if (c.versionText === "legacy" || !subtreeExists(value, c.root.pointer)) continue;
+      if (!rockideMaxTuple.length || compareTuples(c.version, rockideMaxTuple) > 0) found.add(c.versionText);
     }
   }
   return [...found].sort((a, b) => compareTuples(versionTuple(a), versionTuple(b)));

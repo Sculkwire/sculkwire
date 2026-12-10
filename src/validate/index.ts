@@ -32,7 +32,7 @@ export function unknownChecks(names: readonly string[]): string[] {
 }
 
 /** Newest game version known without game metadata (the newest release when this was written). */
-const OFFLINE_VERSION_ESTIMATE = [1, 26, 60];
+const OFFLINE_VERSION_ESTIMATE = [1, 26, 70];
 
 export interface ValidateOptions {
   channel?: Channel;

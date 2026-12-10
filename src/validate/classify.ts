@@ -32,6 +32,8 @@ export type FileKind =
   | "processor_list"
   | "template_pool"
   | "structure"
+  | "poi_block"
+  | "poi_tag"
   // resource pack
   | "client_entity"
   | "attachable"
@@ -148,6 +150,11 @@ export function classifyFile(packKind: PackKind, relPath: string): FileKind {
       if (sub === "structure_sets") return "structure_set";
       if (sub === "processors") return "processor_list";
       if (sub === "template_pools") return "template_pool";
+    }
+    if (top === "poi" && JSON_EXT.test(rel)) {
+      const sub = rel.split("/")[1];
+      if (sub === "blocks") return "poi_block";
+      if (sub === "tags") return "poi_tag";
     }
     const kind = BP_DIRS[top];
     if (kind && JSON_EXT.test(rel)) return kind;

@@ -575,3 +575,51 @@ describe("validate MCP tools (validate_pack and validate_file)", () => {
     ]);
   });
 });
+
+describe("26.70 POI and voxel shape collision_box references", () => {
+  it("validates poi/blocks block references and block collision_box voxel_shape references", async () => {
+    const dir = join(tmp, "poi-voxel");
+    put(dir, "BP/manifest.json", manifest("data", 1));
+    put(dir, "BP/shapes/pillar.json", {
+      format_version: "1.21.110",
+      "minecraft:voxel_shape": { description: { identifier: "ns:pillar" }, shape: { boxes: [{ min: [2, 0, 2], max: [14, 16, 14] }] } },
+    });
+    put(dir, "BP/blocks/board.json", {
+      format_version: "1.26.70",
+      "minecraft:block": {
+        description: { identifier: "ns:board" },
+        components: { "minecraft:collision_box": "ns:pillar" },
+      },
+    });
+    put(dir, "BP/blocks/builtin_shape.json", {
+      format_version: "1.26.70",
+      "minecraft:block": {
+        description: { identifier: "ns:builtin_shape" },
+        components: { "minecraft:collision_box": "minecraft:unit_cube" },
+      },
+    });
+    put(dir, "BP/blocks/bad_shape.json", {
+      format_version: "1.26.70",
+      "minecraft:block": {
+        description: { identifier: "ns:bad_shape" },
+        components: { "minecraft:collision_box": "ns:missing_shape" },
+      },
+    });
+    put(dir, "BP/poi/blocks/quest_board.json", {
+      format_version: "1.26.40",
+      "minecraft:poi_block": {
+        description: { identifier: "ns:quest_board" },
+        blocks: ["ns:board", "ns:missing_block"],
+      },
+    });
+    put(dir, "BP/poi/tags/interactable.json", {
+      format_version: "1.26.40",
+      "minecraft:poi_tag": { description: { identifier: "ns:interactable" } },
+    });
+    const r = await validateProject(dir, { checks: ["reference"] });
+    expect(r.diagnostics.map((d) => [d.code, d.file, d.pointer])).toEqual([
+      ["reference.voxel-shape-missing", "BP/blocks/bad_shape.json", "/minecraft:block/components/minecraft:collision_box"],
+      ["reference.block-missing", "BP/poi/blocks/quest_board.json", "/minecraft:poi_block/blocks/1"],
+    ]);
+  });
+});

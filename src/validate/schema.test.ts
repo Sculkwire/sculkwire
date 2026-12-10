@@ -5,7 +5,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { E, writeRockideTree } from "../testing/rockidetree.ts";
 import { validateProject } from "./index.ts";
 import { parseJson } from "./jsonc.ts";
-import { calibration, checkSchemaFile, chooseSchema, globToRegExp } from "./schema.ts";
+import { calibration, checkSchemaFile, chooseSchema, globToRegExp, knownFormatVersions } from "./schema.ts";
 
 // A tiny hand-written engine-schema tree in the bedrock-samples `metadata/json_schemas` layout.
 const root = mkdtempSync(join(tmpdir(), "sculk-schema-test-"));
@@ -222,5 +222,34 @@ describe("validator routing with rockide", () => {
     const used = await validateProject(project, { checks: ["schema"], resolveRockide: async () => ({ root: tree, commit: COMMIT }) });
     expect(used.rockide).toEqual({ root: tree, commit: COMMIT });
     expect(used.diagnostics.map((d) => d.code)).toContain("schema.unevaluated-properties");
+  });
+
+  it("prefers newer engine schemas when rockide LATEST_GAME_VERSION lags behind format_version and includes them in knownFormatVersions", async () => {
+    const lagRockide = join(root, "rockide-lag");
+    writeRockideTree(lagRockide);
+    writeFileSync(
+      join(lagRockide, "scripts", "format_version_range.ts"),
+      'export class FormatVersionRange {\n\tprivate static readonly LATEST_GAME_VERSION = "1.26.60";\n}\n',
+    );
+    const newerEngine = join(root, "engine-newer");
+    mkdirSync(join(newerEngine, "server", "entity", "1.26.70"), { recursive: true });
+    writeFileSync(
+      join(newerEngine, "server", "entity", "1.26.70", "ActorDocument.json"),
+      JSON.stringify({ type: "object", properties: { components: { type: "object" } } }),
+    );
+    const opts = { rockideSchemasDir: lagRockide, engineSchemasDir: newerEngine };
+    // 1.26.60 stays on rockide
+    const atRockide = await chooseSchema("behavior", "entities/a.json", "entity", { format_version: "1.26.60", "minecraft:entity": { components: {} } }, opts);
+    expect(atRockide?.source).toBe("rockide");
+    // 1.26.70 switches to newer 1.26.70 engine schema
+    const newer = await chooseSchema("behavior", "entities/a.json", "entity", { format_version: "1.26.70", "minecraft:entity": { components: {} } }, opts);
+    expect(newer?.source).toBe("engine");
+    expect(newer?.version).toBe("1.26.70");
+    // Engine older than rockide's latest does not override rockide even for 1.26.70
+    const olderEngine = await chooseSchema("behavior", "entities/a.json", "entity", { format_version: "1.26.70", "minecraft:entity": { components: {} } }, { rockideSchemasDir: lagRockide, engineSchemasDir: engine });
+    expect(olderEngine?.source).toBe("rockide");
+    // knownFormatVersions includes 1.26.70 from engine beyond rockide's max
+    const versions = await knownFormatVersions("behavior", "entities/a.json", "entity", { format_version: "1.26.60", "minecraft:entity": { components: {} } }, opts);
+    expect(versions).toContain("1.26.70");
   });
 });

@@ -15,7 +15,7 @@ import { classifyFile, type FileKind, JSON_EXT } from "./classify.ts";
 import { Context, loadPack, mapConcurrent, type Pack } from "./context.ts";
 import { ReferenceChecker, type RefKind, type VanillaNames } from "./references.ts";
 
-const CACHE_VERSION = 1;
+const CACHE_VERSION = 2;
 
 /** `metadata/vanilladata_modules` files whose ids count as vanilla names, and the kind each one names. */
 const VANILLADATA_KINDS: Record<string, keyof VanillaNames> = {

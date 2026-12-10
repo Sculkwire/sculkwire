@@ -34,7 +34,10 @@ export type RefKind =
   | "particle"
   | "lang"
   | "rp_item"
-  | "block_rp";
+  | "block_rp"
+  | "voxel_shape"
+  | "poi_block"
+  | "poi_tag";
 
 /** kind -> name -> where it is defined. */
 export type Index = Map<RefKind, Map<string, { pack: Pack; rel: string }[]>>;
@@ -60,6 +63,9 @@ const BP_INDEX_DIRS: Record<string, true> = {
   trading: true,
   animations: true,
   animation_controllers: true,
+  shapes: true,
+  voxel_shapes: true,
+  poi: true,
 };
 const RP_INDEX_DIRS: Record<string, true> = {
   entity: true,
@@ -79,7 +85,7 @@ const RP_INDEX_FILES: Record<string, true> = {
 };
 const RECIPE_ITEM_KEYS = ["key", "ingredients", "result", "input", "output", "base", "addition", "template", "unlock", "reagent"];
 /** Kinds whose names are namespaced identifiers (`ns:name`). */
-const IDENTIFIER_KINDS: RefKind[] = ["entity", "client_entity", "item", "block", "particle", "attachable"];
+const IDENTIFIER_KINDS: RefKind[] = ["entity", "client_entity", "item", "block", "particle", "attachable", "voxel_shape", "poi_block", "poi_tag"];
 
 const LABEL: Record<RefKind, string> = {
   entity: "entity",
@@ -105,6 +111,9 @@ const LABEL: Record<RefKind, string> = {
   lang: "lang key",
   rp_item: "resource-pack item",
   block_rp: "blocks.json entry",
+  voxel_shape: "voxel shape",
+  poi_block: "POI block type",
+  poi_tag: "POI tag",
 };
 
 /** Stable code slug per kind: `reference.<slug>-missing`. */
@@ -132,6 +141,9 @@ const SLUG: Record<RefKind, string> = {
   lang: "lang-key",
   rp_item: "item",
   block_rp: "block",
+  voxel_shape: "voxel-shape",
+  poi_block: "poi-block",
+  poi_tag: "poi-tag",
 };
 
 
@@ -226,6 +238,13 @@ export async function indexPacks(ctx: Context, packs: readonly Pack[], idx: Inde
       else if (top === "animations") for (const k of Object.keys(obj(d?.animations) ?? {})) add("animation_bp", k, pack, rel);
       else if (top === "animation_controllers")
         for (const k of Object.keys(obj(d?.animation_controllers) ?? {})) add("animation_controller_bp", k, pack, rel);
+      else if (top === "shapes" || top === "voxel_shapes")
+        add("voxel_shape", desc(data, "minecraft:voxel_shape")[1]?.identifier, pack, rel);
+      else if (top === "poi") {
+        const sub = norm.split("/")[1];
+        if (sub === "blocks") add("poi_block", desc(data, "minecraft:poi_block")[1]?.identifier, pack, rel);
+        else if (sub === "tags") add("poi_tag", desc(data, "minecraft:poi_tag")[1]?.identifier, pack, rel);
+      }
     } else {
       if (top === "entity") add("client_entity", desc(data, "minecraft:client_entity")[1]?.identifier, pack, rel);
       else if (top === "attachables") add("attachable", desc(data, "minecraft:attachable")[1]?.identifier, pack, rel);
@@ -517,6 +536,9 @@ export class ReferenceChecker {
       }
     } else if (top === "trading") {
       for (const [pointer, s] of walkStrings(d)) if (pointer.endsWith("/item")) await this.item(pack, rel, pointer, s);
+    } else if (top === "poi" && norm.startsWith("poi/blocks/")) {
+      const blocks = arr(obj(d["minecraft:poi_block"])?.blocks);
+      for (let i = 0; i < blocks.length; i++) await this.need(pack, rel, `/minecraft:poi_block/blocks/${i}`, "block", blocks[i]);
     }
   }
 
@@ -678,6 +700,10 @@ export class ReferenceChecker {
           if (typeof tex === "string")
             await this.need(pack, rel, `${pointerJoin(`${base}/minecraft:material_instances`, k)}/texture`, "terrain_texture", tex);
         }
+      }
+      const col = comps["minecraft:collision_box"];
+      if (typeof col === "string" && col !== "minecraft:empty" && col !== "minecraft:unit_cube") {
+        await this.need(pack, rel, `${base}/minecraft:collision_box`, "voxel_shape", col);
       }
     }
     const ident = d?.identifier;
