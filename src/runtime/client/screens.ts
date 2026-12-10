@@ -1387,3 +1387,137 @@ export async function respawn(io: RecoveryIO, opts: RespawnOptions): Promise<Res
     pressed = io.now();
   }
 }
+
+export interface WebsocketTrustIO {
+  /** Agent UI route, when attached. */
+  ui?: (sleep: (ms: number) => Promise<void>) => UiRecovery | undefined;
+  /** Host keyboard fallback when the agent UI cannot send keys. */
+  key?: (keys: string) => Promise<void>;
+  /** Screenshot PNG for verifying the modal's green keyboard focus when controls cannot be read. */
+  screenshot?: (label: string) => Promise<{ png: Buffer } | undefined>;
+  sleep: (ms: number) => Promise<void>;
+  now: () => number;
+}
+
+export interface WebsocketTrustOptions {
+  /** Stop looking after this long (default 9000 ms). */
+  timeoutMs?: number;
+  /** Stops immediately once the `/connect` client has attached. */
+  connected?: () => boolean;
+}
+
+export interface WebsocketTrustResult {
+  accepted: boolean;
+  via?: "control" | "focus";
+}
+
+function isTrustAcceptControl(c: UiControl, controls: readonly UiControl[]): boolean {
+  if (!c.enabled) return false;
+  const text = c.text?.trim() ?? "";
+  if (/^i trust this server$/i.test(text) || c.name === "websocket.button.accept") return true;
+  // Non-English builds: accept `left` / `modal_left_button` only when another label names our loopback websocket prompt.
+  if (c.name === "left" || c.name === "modal_left_button") {
+    return controls.some((o) => /websocket|127\.0\.0\.1|localhost/i.test(o.text ?? ""));
+  }
+  return false;
+}
+
+function isCenteredModalCancel(box: Box, image: Pixels): boolean {
+  const centerX = box.x + box.width / 2;
+  return (
+    box.width >= image.width * 0.2 &&
+    box.width <= image.width * 0.65 &&
+    Math.abs(centerX - image.width / 2) <= image.width * 0.06 &&
+    box.y >= image.height * 0.5
+  );
+}
+
+/**
+ * Confirm Minecraft's "Websocket Server Request" ("I trust this server" / "Cancel") modal right after sculkwire
+ * itself sent `/connect localhost:<port>` to its own loopback listener.
+ *
+ * 1. Through the agent's `ui.controls`: presses the enabled "I trust this server" control by name.
+ * 2. When controls are unavailable (no agent, or a build whose UI tree is unreadable): looks for the modal's centered
+ *    green focused "Cancel" button in a screenshot, presses Up once, confirms the green focus moved strictly onto the
+ *    button directly above it ("I trust this server"), and only then presses Return. Never presses Return blind and
+ *    never acts on a store screen.
+ */
+export async function acceptWebsocketTrust(
+  io: WebsocketTrustIO,
+  opts: WebsocketTrustOptions = {},
+): Promise<WebsocketTrustResult> {
+  const timeoutMs = opts.timeoutMs ?? 9_000;
+  const deadline = io.now() + timeoutMs;
+  const connected = (): boolean => opts.connected?.() === true;
+  const wait = async (ms: number): Promise<boolean> => {
+    const end = Math.min(deadline, io.now() + ms);
+    while (!connected() && io.now() < end) await io.sleep(Math.min(100, end - io.now()));
+    return connected();
+  };
+  // Give an already-trusted or promptless /connect a moment to attach before polling UI or taking a screenshot.
+  if (await wait(300)) return { accepted: false };
+  let focusAttempts = 0;
+  while (!connected() && io.now() < deadline) {
+    const ui = io.ui?.(io.sleep);
+    if (ui) {
+      const screen = await ui.screen().catch(() => undefined);
+      if (screen && isStoreScreen(screen.name)) return { accepted: false };
+      const controls = await ui.controls().catch(() => [] as UiControl[]);
+      const accept = controls.find((c) => isTrustAcceptControl(c, controls));
+      if (accept) {
+        try {
+          await ui.press(accept.name);
+          return { accepted: true, via: "control" };
+        } catch {
+          // Fall through to keyboard focus if direct press failed.
+        }
+      }
+    }
+    const sendKey =
+      ui && io.key
+        ? async (k: string) => {
+            try {
+              await ui.key(k);
+            } catch {
+              await io.key!(k);
+            }
+          }
+        : ui
+          ? (k: string) => ui.key(k)
+          : io.key;
+    if (sendKey && io.screenshot && focusAttempts < 2) {
+      const shot1 = await io.screenshot("websocket-trust").catch(() => undefined);
+      const img1 = shot1 ? decodePng(shot1.png) : undefined;
+      const box1 = img1 ? focusedButton(img1) : undefined;
+      if (img1 && box1 && isCenteredModalCancel(box1, img1)) {
+        focusAttempts++;
+        try {
+          await sendKey("Up");
+        } catch {
+          if (await wait(250)) return { accepted: false };
+          continue;
+        }
+        if (await wait(250)) return { accepted: false };
+        const shot2 = await io.screenshot("websocket-trust-up").catch(() => undefined);
+        const img2 = shot2 ? decodePng(shot2.png) : undefined;
+        const box2 = img2 ? focusedButton(img2) : undefined;
+        const movedUp =
+          img2 !== undefined &&
+          box2 !== undefined &&
+          box2.y < box1.y - Math.max(8, Math.round(box1.height * 0.5)) &&
+          Math.abs(box2.x + box2.width / 2 - (box1.x + box1.width / 2)) <= img2.width * 0.06 &&
+          Math.abs(box2.width - box1.width) <= Math.max(12, Math.round(box1.width * 0.15));
+        if (movedUp) {
+          try {
+            await sendKey("Return");
+            return { accepted: true, via: "focus" };
+          } catch {
+            // Retry once if key delivery failed.
+          }
+        }
+      }
+    }
+    if (await wait(250)) return { accepted: false };
+  }
+  return { accepted: false };
+}

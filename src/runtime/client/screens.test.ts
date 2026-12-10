@@ -3,6 +3,7 @@ import { drawPicture, fill, frame, png, testPicture } from "../../testing/screen
 import type { UiControl } from "../engine/ui.ts";
 import { decodePng, type Pixels } from "./png.ts";
 import {
+  acceptWebsocketTrust,
   currentScreen,
   arrowTowards,
   focusedButton,
@@ -1333,5 +1334,126 @@ describe("respawn on the death screen", () => {
     const r = await leaveWorld(game.io);
     expect(r).toMatchObject({ left: false, reason: expect.stringMatching(/respawn first/) });
     expect(game.inputs).toEqual([]);
+  });
+});
+
+describe("acceptWebsocketTrust on the Websocket Server Request modal", () => {
+  const GREEN: [number, number, number] = [40, 175, 45];
+  const GREY: [number, number, number] = [180, 180, 180];
+  function wsModalPng(focused: "cancel" | "trust" | "none"): Buffer {
+    const f = frame(1280, 720, 30);
+    fill(f, { x: 442, y: 396, width: 396, height: 56 }, focused === "trust" ? GREEN : GREY);
+    fill(f, { x: 442, y: 461, width: 396, height: 56 }, focused === "cancel" ? GREEN : GREY);
+    return png(f);
+  }
+
+  it("presses 'I trust this server' directly when agent ui.controls lists it", async () => {
+    let clock = 0;
+    const pressed: string[] = [];
+    const r = await acceptWebsocketTrust(
+      {
+        ui: () => ({
+          screen: async () => ({ name: "modal_screen", stack: ["hud_screen", "modal_screen"], modal: true }),
+          controls: async () => [
+            { name: "left", type: "button", rect: [442, 396, 396, 56], text: "I trust this server", enabled: true },
+            { name: "right", type: "button", rect: [442, 461, 396, 56], text: "Cancel", enabled: true },
+          ],
+          press: async (name) => void pressed.push(name),
+          key: async () => {},
+          click: async () => {},
+        }),
+        sleep: async (ms) => void (clock += ms),
+        now: () => clock,
+      },
+      { timeoutMs: 3000 },
+    );
+    expect(r).toEqual({ accepted: true, via: "control" });
+    expect(pressed).toEqual(["left"]);
+  });
+
+  it("moves focus Up from Cancel to I trust this server and presses Return when controls are unavailable", async () => {
+    let clock = 0;
+    let focus: "cancel" | "trust" = "cancel";
+    const keys: string[] = [];
+    const r = await acceptWebsocketTrust(
+      {
+        key: async (k) => {
+          keys.push(k);
+          if (k === "Up") focus = "trust";
+        },
+        screenshot: async () => ({ png: wsModalPng(focus) }),
+        sleep: async (ms) => void (clock += ms),
+        now: () => clock,
+      },
+      { timeoutMs: 3000 },
+    );
+    expect(r).toEqual({ accepted: true, via: "focus" });
+    expect(keys).toEqual(["Up", "Return"]);
+  });
+
+  it("never presses Return when Up does not move focus onto a button above Cancel", async () => {
+    let clock = 0;
+    const keys: string[] = [];
+    const r = await acceptWebsocketTrust(
+      {
+        key: async (k) => void keys.push(k),
+        screenshot: async () => ({ png: wsModalPng("cancel") }),
+        sleep: async (ms) => void (clock += ms),
+        now: () => clock,
+      },
+      { timeoutMs: 1500 },
+    );
+    expect(r).toEqual({ accepted: false });
+    expect(keys).not.toContain("Return");
+  });
+
+  it("exits immediately without acting when /connect already attached", async () => {
+    let clock = 0;
+    let called = false;
+    const r = await acceptWebsocketTrust(
+      {
+        key: async () => void (called = true),
+        screenshot: async () => {
+          called = true;
+          return { png: wsModalPng("cancel") };
+        },
+        sleep: async (ms) => void (clock += ms),
+        now: () => clock,
+      },
+      { timeoutMs: 3000, connected: () => true },
+    );
+    expect(r).toEqual({ accepted: false });
+    expect(called).toBe(false);
+  });
+
+  it("falls back to host io.key when attached agent ui.key throws", async () => {
+    let clock = 0;
+    let focus: "cancel" | "trust" = "cancel";
+    const hostKeys: string[] = [];
+    const r = await acceptWebsocketTrust(
+      {
+        ui: () => ({
+          screen: async () => ({ name: "modal_screen", stack: ["hud_screen", "modal_screen"], modal: true }),
+          controls: async () => [],
+          press: async () => {
+            throw new Error("anchor_missing");
+          },
+          key: async () => {
+            throw new Error("anchor_missing");
+          },
+          click: async () => {},
+        }),
+        key: async (k) => {
+          hostKeys.push(k);
+          if (k === "Up") focus = "trust";
+        },
+        screenshot: async () => ({ png: wsModalPng(focus) }),
+        sleep: async (ms) => void (clock += ms),
+        now: () => clock,
+      },
+      { timeoutMs: 3000 },
+    );
+    expect(r).toEqual({ accepted: true, via: "focus" });
+    expect(hostKeys).toEqual(["Up", "Return"]);
   });
 });

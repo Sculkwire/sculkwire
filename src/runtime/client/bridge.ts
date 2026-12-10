@@ -95,6 +95,7 @@ import { readDevWorld, type DevWorld } from "./devworld.ts";
 import { listenExplained } from "./portowner.ts";
 import type { Difficulty } from "../../gamefiles/worlds.ts";
 import {
+  acceptWebsocketTrust,
   currentScreen,
   LEAVE_TIMEOUT_MS,
   leaveWorld,
@@ -108,6 +109,7 @@ import {
   type RecoveryResult,
   type ScreenState,
   type UiRecovery,
+  type WebsocketTrustIO,
 } from "./screens.ts";
 
 /**
@@ -1241,8 +1243,8 @@ export class ClientBridge {
     if (this.#connectWanted && connect.clients().length === 0 && !game.encrypted) {
       const r = await engine.chat(lines.connect).catch((e: unknown) => ({ ok: false as const, message: errorMessage(e) }));
       if (!r.ok) failed(lines.connect, r.message);
-      // Typed once per dial: wait for the game to dial in rather than type it again on the next look.
-      else await connect.waitForClient(ATTACH_DIAL_WAIT_MS).catch((e: unknown) => failed(lines.connect, e));
+      // Typed once per dial: auto-confirm the loopback Websocket Server Request modal while waiting for the client.
+      else await this.#waitForConnectWithTrust(connect, ATTACH_DIAL_WAIT_MS, this.#agentTrustIO()).catch((e: unknown) => failed(lines.connect, e));
     }
     game.dialledFor = this.#dialKey(game);
     game.dialledAt = Date.now();
@@ -1870,10 +1872,10 @@ export class ClientBridge {
     await this.waitForPrint((p) => p.message.includes(HELPER_MARK.spawned), 60_000).catch(() => undefined);
     const errors: string[] = [];
     for (let attempt = 0; attempt < 2 && connect.clients().length === 0; attempt++) {
-      await sleep(attempt === 0 ? 3000 : 5000);
+      await sleep(attempt === 0 ? 1500 : 3000);
       try {
         await typeChatCommand(state, line);
-        await connect.waitForClient(10_000);
+        await this.#waitForConnectWithTrust(connect, 10_000, this.#recoveryIO(state));
         this.#connectMethod = "chat";
       } catch (e) {
         errors.push(errorMessage(e));
@@ -1881,6 +1883,52 @@ export class ClientBridge {
     }
     if (connect.clients().length === 0) {
       this.#connectStep = `/connect did not attach (${errors.join("; ")}): type "/${line}" in the game chat to enable it (commands use the script debugger until then)`;
+    }
+  }
+
+  /** Trust-dialog IO for an attached game (agent UI + agent screenshot, no host keyboard needed). */
+  #agentTrustIO(): WebsocketTrustIO {
+    const shots = dataDir("client", "screenshots");
+    return {
+      ui: agentUi,
+      ...(engine.attached
+        ? {
+            screenshot: async (label: string) => {
+              const path = `${shots}/${label}-${Date.now()}-${++this.#shotSeq}.png`;
+              const taken = await engine.screenshot(path);
+              if (!taken.ok) throw new Error(taken.message);
+              const shot = await readShot(taken.value.path);
+              void pruneDir(shots);
+              return shot;
+            },
+          }
+        : {}),
+      sleep: (ms) => sleep(ms),
+      now: () => Date.now(),
+    };
+  }
+
+  /** Wait for a `/connect` client while auto-confirming Minecraft's "Websocket Server Request" modal if it pops up. */
+  async #waitForConnectWithTrust(connect: ConnectServer, timeoutMs: number, io: WebsocketTrustIO): Promise<void> {
+    let settled = false;
+    const wait = connect.waitForClient(timeoutMs);
+    void wait.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    const trust = acceptWebsocketTrust(io, {
+      timeoutMs: Math.max(1_000, timeoutMs - 500),
+      connected: () => settled || connect.clients().length > 0,
+    }).catch(() => undefined);
+    try {
+      await wait;
+    } finally {
+      settled = true;
+      await trust;
     }
   }
 
