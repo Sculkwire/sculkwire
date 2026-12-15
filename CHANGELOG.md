@@ -4,6 +4,10 @@ Release notes for sculkwire. Each `## vX.Y.Z` section becomes the GitHub release
 
 ## Unreleased
 
+## v0.1.19
+
+- CI and tests only (no runtime behavior change): the weekly macOS `ci` run is green again — BDS MCP/CLI tests run on Linux only, the fake BDS server emits one command's lines together instead of racing the quiet timer, the agent connection-dedupe test waits for the agent to accept every socket, and the strafing look test runs on fake time.
+
 ## v0.1.18
 
 - Auto-trust WebSocket prompt for `/connect`: after sculkwire sends `/connect localhost:<port>` to its own loopback listener (in both launched and attached sessions), it automatically confirms Minecraft's *"Websocket Server Request"* (*"I trust this server"*) dialog — pressing the control by name through the in-game agent when controls are readable, or moving keyboard focus `Up` from the centered green `Cancel` button, verifying focus moved onto the button above it, and pressing `Return` (falling back to host keyboard input if agent key delivery fails). Never acts on store screens and exits immediately if `/connect` already attached.
