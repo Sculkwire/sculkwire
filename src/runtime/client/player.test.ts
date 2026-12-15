@@ -398,10 +398,12 @@ describe("PlayerController", () => {
   });
 
   it("walks while keeping the crosshair on an entity off to the side, strafing", async () => {
+    // On fake time: the camera tracks a moving target at 120 Hz, and the view must not depend on the runner's timer tick.
+    vi.useFakeTimers();
     const cow: EntityInfo = { id: "cow", typeId: "minecraft:cow", location: { x: 6, y: 0, z: 4 }, health: { current: 10, max: 10 } };
     const { world, held, pressed, s } = fakeWorld(0.26, { latencyMs: 40, entities: [cow] });
-    const pc = new PlayerController(world);
-    const r = await pc.moveTo({ x: 0, z: 6 }, 0.7, false, 10_000, { look: "cow" });
+    const pc = new PlayerController(world, { clock: fakeClock, random: seededRandom(1) });
+    const r = await drive(pc.moveTo({ x: 0, z: 6 }, 0.7, false, 10_000, { look: "cow" }));
     expect(r.ok).toBe(true);
     expect(r.message).toMatch(/looking at cow/);
     expect(Math.hypot(s.location.x, s.location.z - 6)).toBeLessThanOrEqual(0.7);
