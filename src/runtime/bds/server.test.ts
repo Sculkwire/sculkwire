@@ -107,13 +107,14 @@ describe("BdsServer lifecycle", () => {
   });
 
   it.skipIf(process.platform === "win32")("serializes concurrent command() calls and settles quiet() immediately on exit", async () => {
+    // Both lines of a command go out together: the quiet window decides when a command is done, and a slow runner
+    // must not be able to expire it between begin and end.
     const dir = fakeServerDir(
       [
         'echo "Server started."',
         "while IFS= read -r cmd; do",
         '  if [ "$cmd" = "stop" ]; then exit 0; fi',
         '  echo "begin:$cmd"',
-        "  sleep 0.05",
         '  echo "end:$cmd"',
         "done",
       ].join("\n"),

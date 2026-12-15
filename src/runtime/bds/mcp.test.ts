@@ -122,7 +122,9 @@ describe("BDS MCP tool schemas and bds_session_list", () => {
     expect(z.object(listTool.outputSchema).strict().parse(res.structuredContent)).toEqual({ sessions: [] });
   });
 
-  it.skipIf(process.platform === "win32")("passes experiments, repeatCount, timeoutTicks, keep and returns instanceDir across MCP tools", async () => {
+  // Goes through resolveBds, which refuses macOS (no BDS build), and the fake server is a POSIX shell script:
+  // Linux only.
+  it.skipIf(process.platform !== "linux")("passes experiments, repeatCount, timeoutTicks, keep and returns instanceDir across MCP tools", async () => {
     const tmp = await realpath(await mkdtemp(join(tmpdir(), "sculk-bds-mcp-")));
     try {
       const { projectDir } = await setupFakeBdsEnv(tmp);
@@ -227,7 +229,7 @@ describe("BDS CLI --experiment flag", () => {
     }
   });
 
-  it.skipIf(process.platform === "win32")("applies repeatable --experiment flags in bds check and bds gametest", async () => {
+  it.skipIf(process.platform !== "linux")("applies repeatable --experiment flags in bds check and bds gametest", async () => {
     const tmp = await realpath(await mkdtemp(join(tmpdir(), "sculk-bds-cli-")));
     try {
       const { projectDir } = await setupFakeBdsEnv(tmp);

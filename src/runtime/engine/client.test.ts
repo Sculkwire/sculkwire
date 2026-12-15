@@ -277,6 +277,12 @@ describe("AgentClient failures", () => {
     expect(a).toBe(client);
     expect(b).toBe(client);
     expect(c).toBe(client);
+    // The client resolves on its own TCP connect, before the fake agent's accept callback has run in the same loop.
+    // A round trip guarantees the agent has accepted every socket opened by the concurrent calls.
+    const ping = client.ping();
+    await agent.waitForRequests(1);
+    agent.write('{"jsonrpc":"2.0","id":1,"result":"pong"}\n');
+    await expect(ping).resolves.toBe("pong");
     expect(agent.connections).toBe(1);
   });
 
