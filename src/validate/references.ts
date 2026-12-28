@@ -7,7 +7,8 @@ import { posix, resolve } from "node:path";
 import type { Severity } from "../core/diagnostic.ts";
 import { isPlainObject, type JsonObject } from "../core/json.ts";
 import { IMAGE_EXT, SOUND_EXT, unsubpack } from "./classify.ts";
-import { type Context, mapConcurrent, type Pack } from "./context.ts";
+import { mapConcurrent } from "../core/async.ts";
+import { type Context, type Pack } from "./context.ts";
 import { pointerJoin } from "./jsonc.ts";
 import { parseMcfunctionLine } from "./mcfunction.ts";
 
@@ -525,21 +526,37 @@ export class ReferenceChecker {
     else if (top === "dialogue") await this.bpDialogue(pack, rel, d);
     else if (top === "animations") await this.bpAnimation(pack, rel, d);
     else if (top === "animation_controllers") await this.bpAnimationController(pack, rel, d);
-    else if (top === "loot_tables") {
-      const pools = arr(d.pools);
-      for (let pi = 0; pi < pools.length; pi++) {
-        const entries = arr(obj(pools[pi])?.entries);
-        for (let ei = 0; ei < entries.length; ei++) {
-          const e = obj(entries[ei]);
-          if (e?.type === "item") await this.item(pack, rel, `/pools/${pi}/entries/${ei}/name`, e.name);
-        }
-      }
-    } else if (top === "trading") {
+    else if (top === "loot_tables") await this.lootPools(pack, rel, "/pools", d.pools);
+    else if (top === "trading") {
       for (const [pointer, s] of walkStrings(d)) if (pointer.endsWith("/item")) await this.item(pack, rel, pointer, s);
     } else if (top === "poi" && norm.startsWith("poi/blocks/")) {
       const blocks = arr(obj(d["minecraft:poi_block"])?.blocks);
       for (let i = 0; i < blocks.length; i++) await this.need(pack, rel, `/minecraft:poi_block/blocks/${i}`, "block", blocks[i]);
     }
+  }
+
+  async lootPools(pack: Pack, rel: string, base: string, val: unknown): Promise<void> {
+    const pools = arr(val);
+    for (let pi = 0; pi < pools.length; pi++) {
+      const entries = arr(obj(pools[pi])?.entries);
+      for (let ei = 0; ei < entries.length; ei++) {
+        await this.lootEntry(pack, rel, `${base}/${pi}/entries/${ei}`, entries[ei]);
+      }
+    }
+  }
+
+  async lootEntry(pack: Pack, rel: string, pointer: string, val: unknown): Promise<void> {
+    const e = obj(val);
+    if (!e) return;
+    const kind = typeof e.type === "string" ? e.type.replace(/^minecraft:/, "") : "";
+    if (kind === "item") await this.item(pack, rel, `${pointer}/name`, e.name);
+    else if (kind === "alternatives") {
+      const children = arr(e.children);
+      for (let ci = 0; ci < children.length; ci++) {
+        await this.lootEntry(pack, rel, `${pointer}/children/${ci}`, children[ci]);
+      }
+    }
+    if ("pools" in e) await this.lootPools(pack, rel, `${pointer}/pools`, e.pools);
   }
 
   async commandString(pack: Pack, rel: string, pointer: string, s: string, requireSlash: boolean): Promise<void> {

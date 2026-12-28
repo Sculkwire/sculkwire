@@ -622,4 +622,36 @@ describe("26.70 POI and voxel shape collision_box references", () => {
       ["reference.block-missing", "BP/poi/blocks/quest_board.json", "/minecraft:poi_block/blocks/1"],
     ]);
   });
+
+  it("validates 1.27.0 namespaced loot entry types and nested alternatives children", async () => {
+    const dir = join(tmp, "loot-127");
+    put(dir, "BP/manifest.json", manifest("data", 1));
+    put(dir, "BP/items/gem.json", { format_version: "1.26.70", "minecraft:item": { description: { identifier: "ns:gem" }, components: {} } });
+    put(dir, "BP/loot_tables/chest.json", {
+      format_version: "1.27.0",
+      pools: [
+        {
+          rolls: 1,
+          entries: [
+            {
+              type: "minecraft:alternatives",
+              children: [
+                { type: "minecraft:item", name: "ns:gem" },
+                {
+                  type: "alternatives",
+                  children: [{ type: "minecraft:item", name: "ns:missing_nested" }],
+                },
+              ],
+            },
+            { type: "minecraft:item", name: "ns:missing_direct" },
+          ],
+        },
+      ],
+    });
+    const r = await validateProject(dir, { checks: ["reference"] });
+    expect(r.diagnostics.map((d) => [d.code, d.file, d.pointer])).toEqual([
+      ["reference.item-missing", "BP/loot_tables/chest.json", "/pools/0/entries/0/children/1/children/0/name"],
+      ["reference.item-missing", "BP/loot_tables/chest.json", "/pools/0/entries/1/name"],
+    ]);
+  });
 });
