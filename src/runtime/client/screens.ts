@@ -1432,6 +1432,60 @@ function isCenteredModalCancel(box: Box, image: Pixels): boolean {
   );
 }
 
+function makeTrustKeySender(
+  ui: UiRecovery | undefined,
+  fallback: ((keys: string) => Promise<void>) | undefined,
+): ((keys: string) => Promise<void>) | undefined {
+  if (!ui) return fallback;
+  if (!fallback) return (k) => ui.key(k);
+  return async (k) => {
+    try {
+      await ui.key(k);
+    } catch {
+      await fallback(k);
+    }
+  };
+}
+
+async function readFocusedButton(
+  screenshot: NonNullable<WebsocketTrustIO["screenshot"]>,
+  label: string,
+): Promise<{ image: Pixels; box: Box } | undefined> {
+  const shot = await screenshot(label).catch(() => undefined);
+  const image = shot ? decodePng(shot.png) : undefined;
+  if (!image) return undefined;
+  const box = focusedButton(image);
+  return box ? { image, box } : undefined;
+}
+
+async function tryFocusTrust(
+  sendKey: (keys: string) => Promise<void>,
+  screenshot: NonNullable<WebsocketTrustIO["screenshot"]>,
+  wait: (ms: number) => Promise<boolean>,
+): Promise<"accepted" | "attempted" | "idle"> {
+  const before = await readFocusedButton(screenshot, "websocket-trust");
+  if (!before || !isCenteredModalCancel(before.box, before.image)) return "idle";
+  try {
+    await sendKey("Up");
+  } catch {
+    return "attempted";
+  }
+  if (await wait(250)) return "attempted";
+  const after = await readFocusedButton(screenshot, "websocket-trust-up");
+  if (!after) return "attempted";
+  const movedUp =
+    after.box.y < before.box.y - Math.max(8, Math.round(before.box.height * 0.5)) &&
+    Math.abs(after.box.x + after.box.width / 2 - (before.box.x + before.box.width / 2)) <= after.image.width * 0.06 &&
+    Math.abs(after.box.width - before.box.width) <= Math.max(12, Math.round(before.box.width * 0.15));
+  if (!movedUp) return "attempted";
+  try {
+    await sendKey("Return");
+    return "accepted";
+  } catch {
+    return "attempted";
+  }
+}
+
 /**
  * Confirm Minecraft's "Websocket Server Request" ("I trust this server" / "Cancel") modal right after sculkwire
  * itself sent `/connect localhost:<port>` to its own loopback listener.
@@ -1446,8 +1500,7 @@ export async function acceptWebsocketTrust(
   io: WebsocketTrustIO,
   opts: WebsocketTrustOptions = {},
 ): Promise<WebsocketTrustResult> {
-  const timeoutMs = opts.timeoutMs ?? 9_000;
-  const deadline = io.now() + timeoutMs;
+  const deadline = io.now() + (opts.timeoutMs ?? 9_000);
   const connected = (): boolean => opts.connected?.() === true;
   const wait = async (ms: number): Promise<boolean> => {
     const end = Math.min(deadline, io.now() + ms);
@@ -1473,49 +1526,11 @@ export async function acceptWebsocketTrust(
         }
       }
     }
-    const sendKey =
-      ui && io.key
-        ? async (k: string) => {
-            try {
-              await ui.key(k);
-            } catch {
-              await io.key!(k);
-            }
-          }
-        : ui
-          ? (k: string) => ui.key(k)
-          : io.key;
+    const sendKey = makeTrustKeySender(ui, io.key);
     if (sendKey && io.screenshot && focusAttempts < 2) {
-      const shot1 = await io.screenshot("websocket-trust").catch(() => undefined);
-      const img1 = shot1 ? decodePng(shot1.png) : undefined;
-      const box1 = img1 ? focusedButton(img1) : undefined;
-      if (img1 && box1 && isCenteredModalCancel(box1, img1)) {
-        focusAttempts++;
-        try {
-          await sendKey("Up");
-        } catch {
-          if (await wait(250)) return { accepted: false };
-          continue;
-        }
-        if (await wait(250)) return { accepted: false };
-        const shot2 = await io.screenshot("websocket-trust-up").catch(() => undefined);
-        const img2 = shot2 ? decodePng(shot2.png) : undefined;
-        const box2 = img2 ? focusedButton(img2) : undefined;
-        const movedUp =
-          img2 !== undefined &&
-          box2 !== undefined &&
-          box2.y < box1.y - Math.max(8, Math.round(box1.height * 0.5)) &&
-          Math.abs(box2.x + box2.width / 2 - (box1.x + box1.width / 2)) <= img2.width * 0.06 &&
-          Math.abs(box2.width - box1.width) <= Math.max(12, Math.round(box1.width * 0.15));
-        if (movedUp) {
-          try {
-            await sendKey("Return");
-            return { accepted: true, via: "focus" };
-          } catch {
-            // Retry once if key delivery failed.
-          }
-        }
-      }
+      const outcome = await tryFocusTrust(sendKey, io.screenshot, wait);
+      if (outcome === "accepted") return { accepted: true, via: "focus" };
+      if (outcome === "attempted") focusAttempts++;
     }
     if (await wait(250)) return { accepted: false };
   }
