@@ -127,4 +127,51 @@ describe("instance slots", () => {
     expect(next.n).toBe(0);
     await releaseSlot(next);
   });
+
+  it("writes per-module allow_eval permissions only for behavior packs declaring script_eval", async () => {
+    await mkdir(join(install.dir, "config", "default"), { recursive: true });
+    await writeFile(join(install.dir, "config", "default", "permissions.json"), JSON.stringify({ allowed_modules: ["@minecraft/server"] }));
+
+    const evalPack = join(dir, "bp-eval");
+    const plainPack = join(dir, "bp-plain");
+    const evalModUuid = "11111111-2222-4333-8444-555555555555";
+    const plainModUuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    await mkdir(evalPack, { recursive: true });
+    await mkdir(plainPack, { recursive: true });
+    await writeFile(
+      join(evalPack, "manifest.json"),
+      JSON.stringify({
+        format_version: 2,
+        header: { name: "eval", uuid: "00000000-0000-4000-8000-000000000001", version: [1, 0, 0] },
+        modules: [{ type: "script", uuid: evalModUuid, version: [1, 0, 0], entry: "scripts/main.js" }],
+        capabilities: ["script_eval"],
+      }),
+    );
+    await writeFile(
+      join(plainPack, "manifest.json"),
+      JSON.stringify({
+        format_version: 2,
+        header: { name: "plain", uuid: "00000000-0000-4000-8000-000000000002", version: [1, 0, 0] },
+        modules: [{ type: "script", uuid: plainModUuid, version: [1, 0, 0], entry: "scripts/main.js" }],
+      }),
+    );
+
+    const instance = await createInstance({
+      install,
+      noWorld: true,
+      packs: [
+        { kind: "behavior", dir: evalPack, relDir: "bp-eval", uuid: "00000000-0000-4000-8000-000000000001", version: "1.0.0" },
+        { kind: "behavior", dir: plainPack, relDir: "bp-plain", uuid: "00000000-0000-4000-8000-000000000002", version: "1.0.0" },
+      ],
+    });
+    try {
+      const modPerms = JSON.parse(await readFile(join(instance.dir, "config", evalModUuid, "permissions.json"), "utf8"));
+      expect(modPerms).toEqual({ allowed_modules: ["@minecraft/server"], allow_eval: true });
+      expect(existsSync(join(instance.dir, "config", plainModUuid, "permissions.json"))).toBe(false);
+      // Shared install config must stay untouched.
+      expect(existsSync(join(install.dir, "config", evalModUuid))).toBe(false);
+    } finally {
+      await disposeInstance(instance);
+    }
+  });
 });

@@ -12,8 +12,10 @@ import { copyFile, cp, link, mkdir, open, readdir, readFile, rename, rm, stat, s
 import { createServer } from "node:net";
 import { basename, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { parse as parseJsonc } from "jsonc-parser";
 import { errorMessage } from "../../core/errors.ts";
-import { writeFileAtomic } from "../../core/fs.ts";
+import { readJsonOr, writeFileAtomic } from "../../core/fs.ts";
+import { isPlainObject } from "../../core/json.ts";
 import type { PackInfo } from "../../core/project.ts";
 import { dataDir } from "../../core/paths.ts";
 import type { BdsInstall } from "./install.ts";
@@ -269,15 +271,17 @@ export async function linkDir(src: string, dst: string, platform: NodeJS.Platfor
   }
 }
 
-async function linkInstall(from: string, to: string): Promise<void> {
+async function linkInstall(from: string, to: string, copyConfig = false): Promise<void> {
   await mkdir(to, { recursive: true });
   const entries = (await readdir(from, { withFileTypes: true })).filter((e) => !SKIP.has(e.name));
   await Promise.all(
     entries.map(async (entry) => {
       const src = join(from, entry.name);
       const dst = join(to, entry.name);
-      if (entry.isDirectory()) await linkDir(src, dst);
-      else if (COPY_FILES[entry.name]) await copyFile(src, dst);
+      if (entry.isDirectory()) {
+        if (copyConfig && entry.name === "config") await cp(src, dst, { recursive: true });
+        else await linkDir(src, dst);
+      } else if (COPY_FILES[entry.name]) await copyFile(src, dst);
       else {
         try {
           await link(src, dst);
@@ -285,6 +289,45 @@ async function linkInstall(from: string, to: string): Promise<void> {
           await copyFile(src, dst);
         }
       }
+    }),
+  );
+}
+
+/** Script module UUIDs of loaded behavior packs that declare `capabilities: ["script_eval"]`. */
+async function scriptEvalModules(packs: readonly PackInfo[]): Promise<string[]> {
+  const uuids = new Set<string>();
+  await Promise.all(
+    packs
+      .filter((p) => p.kind === "behavior")
+      .map(async (pack) => {
+        let text: string;
+        try {
+          text = await readFile(join(pack.dir, "manifest.json"), "utf8");
+        } catch {
+          return;
+        }
+        const manifest = parseJsonc(text, [], { allowTrailingComma: true }) as unknown;
+        if (!isPlainObject(manifest) || !Array.isArray(manifest.capabilities) || !manifest.capabilities.includes("script_eval")) return;
+        if (!Array.isArray(manifest.modules)) return;
+        for (const mod of manifest.modules) {
+          if (isPlainObject(mod) && (mod.type === "script" || mod.type === "javascript") && typeof mod.uuid === "string" && mod.uuid) {
+            uuids.add(mod.uuid);
+          }
+        }
+      }),
+  );
+  return [...uuids];
+}
+
+/** Grant `allow_eval: true` per script module UUID (required by BDS 1.27.0+ for `script_eval`). */
+async function writeScriptEvalPermissions(instanceDir: string, moduleUuids: readonly string[]): Promise<void> {
+  const defaults = await readJsonOr<Record<string, unknown>>(join(instanceDir, "config", "default", "permissions.json"));
+  const perms = JSON.stringify({ ...(isPlainObject(defaults) ? defaults : {}), allow_eval: true }, null, 2);
+  await Promise.all(
+    moduleUuids.map(async (uuid) => {
+      const modDir = join(instanceDir, "config", uuid);
+      await mkdir(modDir, { recursive: true });
+      await writeFile(join(modDir, "permissions.json"), perms);
     }),
   );
 }
@@ -309,7 +352,9 @@ export async function createInstance(opts: InstanceOptions): Promise<BdsInstance
 }
 
 async function fillInstance(opts: InstanceOptions, id: string, slot: SlotClaim, dir: string): Promise<BdsInstance> {
-  await linkInstall(opts.install.dir, dir);
+  const evalModules = await scriptEvalModules(opts.packs ?? []);
+  await linkInstall(opts.install.dir, dir, evalModules.length > 0);
+  if (evalModules.length > 0) await writeScriptEvalPermissions(dir, evalModules);
 
   const port = await freeUdpPort();
   let portV6 = await freeUdpPort();
