@@ -110,7 +110,7 @@ export async function serveStdio(): Promise<void> {
   const running = detectRunning();
   // A managed install's `sculk update` (here or in another process) must not prune the version this server runs.
   if (running.managed) markInUse(join(running.managed.layout.versions, running.managed.version));
-  // A managed install checks for an update in the background (at most once a day). Never awaited: startup and tool
+  // A managed install checks for an update in the background on startup. Never awaited: startup and tool
   // calls do not wait for the network, and the running session keeps its version.
   void autoUpdate({ running, notify: (data) => server.server.sendLoggingMessage({ level: "notice", logger: "sculkwire", data }) });
   // The agent client went away: stop anything sculkwire started (the game, BDS) before exiting.

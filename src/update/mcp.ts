@@ -25,7 +25,7 @@ export function register(server: McpServer): void {
       title: "sculkwire version",
       description:
         "Report the running sculkwire version, the update channel, whether it runs from a managed install (updated " +
-        "automatically, at most once a day) or a development checkout, the newest version seen and whether an " +
+        "automatically on startup) or a development checkout, the newest version seen and whether an " +
         "installed update waits for the next session. Does not contact the network.",
       inputSchema: {},
       outputSchema: versionShape,

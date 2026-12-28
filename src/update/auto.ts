@@ -1,14 +1,14 @@
 /**
  * Version report (`sculkwire_version`, `sculk doctor`) and the automatic update a managed MCP server starts in the
- * background: at most once per 24 h, never awaited by startup or a tool call, silent apart from one stderr line.
+ * background on startup: never awaited by startup or a tool call, silent apart from one stderr line.
  * The running server keeps its version; the next session starts the new one through the launcher.
  */
 import { errorMessage } from "../core/errors.ts";
 import { VERSION } from "../core/meta.ts";
 import { autoUpdateDisabled, readChannel, type UpdateChannel } from "./config.ts";
-import { type Hooks, update, type UpdateResult } from "./install.ts";
+import { type Hooks, UpdateBusyError, update, type UpdateResult } from "./install.ts";
 import { detectRunning, readCurrent, type Running } from "./layout.ts";
-import { dueForCheck, readState } from "./state.ts";
+import { readState } from "./state.ts";
 
 export interface VersionInfo {
   /** package.json version of the running code. */
@@ -70,8 +70,9 @@ export interface AutoUpdateOptions {
 }
 
 /**
- * Check and apply an update for a managed install when one is due. Never throws: a failure (offline, missing
+ * Check and apply an update for a managed install on startup. Never throws: a failure (offline, missing
  * credentials for a repository that needs them, a broken release) logs one line and leaves the current version in place.
+ * If another update already holds the lock, skips quietly.
  */
 export async function autoUpdate(options: AutoUpdateOptions = {}): Promise<UpdateResult | undefined> {
   const log = options.log ?? ((line: string) => process.stderr.write(`${line}\n`));
@@ -83,7 +84,6 @@ export async function autoUpdate(options: AutoUpdateOptions = {}): Promise<Updat
     const channel = await readChannel();
     if (channel === "off") return undefined;
     const now = options.now ?? Date.now();
-    if (!dueForCheck(await readState(l), now)) return undefined;
     const result = await update(l, { channel, now, hooks: { log: () => {}, ...options.hooks } });
     if (result.action === "updated") {
       const message = `sculkwire ${result.current} installed, restart the session to use it`;
@@ -96,6 +96,7 @@ export async function autoUpdate(options: AutoUpdateOptions = {}): Promise<Updat
     }
     return result;
   } catch (err) {
+    if (err instanceof UpdateBusyError) return undefined;
     log(`sculkwire: automatic update check failed: ${errorMessage(err)}`);
     return undefined;
   }

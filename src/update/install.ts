@@ -73,6 +73,14 @@ async function installVersion(l: Layout, repo: string, target: Target, hooks: Ho
   }
 }
 
+/** Thrown when `update.lock` is held by another live update process. */
+export class UpdateBusyError extends Error {
+  constructor() {
+    super("another sculkwire update is running");
+    this.name = "UpdateBusyError";
+  }
+}
+
 /** Hold `update.lock` while `fn` runs. A lock older than 15 minutes belongs to a dead run. */
 async function withLock<T>(l: Layout, fn: () => Promise<T>): Promise<T> {
   await mkdir(l.root, { recursive: true });
@@ -84,7 +92,7 @@ async function withLock<T>(l: Layout, fn: () => Promise<T>): Promise<T> {
       break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      if (attempt > 2) throw new Error("another sculkwire update is running");
+      if (attempt > 2) throw new UpdateBusyError();
       let mtimeMs: number;
       try {
         mtimeMs = (await stat(l.lockFile)).mtimeMs;
@@ -93,7 +101,7 @@ async function withLock<T>(l: Layout, fn: () => Promise<T>): Promise<T> {
         throw statErr;
       }
       const age = Date.now() - mtimeMs;
-      if (age < 15 * 60 * 1000) throw new Error("another sculkwire update is running");
+      if (age < 15 * 60 * 1000) throw new UpdateBusyError();
       await unlink(l.lockFile).catch(() => {});
     }
   }

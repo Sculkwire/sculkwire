@@ -10,7 +10,7 @@ import { runUpdate } from "./cli.ts";
 import { readChannel, saveChannel } from "./config.ts";
 import { rollback, update } from "./install.ts";
 import { initLayout, layout, type Layout, markInUse, prune, readCurrent, type Running } from "./layout.ts";
-import { dueForCheck, readState } from "./state.ts";
+import { readState } from "./state.ts";
 import { compareTags, isNewer, latestTarget, newestTag } from "./tags.ts";
 
 /** Answers `--help` and a minimal MCP `initialize` + `tools/list`, like the real CLI. Plain JS is valid TS. */
@@ -267,15 +267,7 @@ describe("a broken release", () => {
 });
 
 describe("automatic updates", () => {
-  it("checks at most once per 24 h", () => {
-    const day = 24 * 60 * 60 * 1000;
-    expect(dueForCheck({}, 1000)).toBe(true);
-    expect(dueForCheck({ lastCheck: 1000 }, 1000 + day - 1)).toBe(false);
-    expect(dueForCheck({ lastCheck: 1000 }, 1000 + day)).toBe(true);
-    expect(dueForCheck({ lastCheck: 5000 }, 1000)).toBe(true);
-  });
-
-  it("updates in the background without writing to stdout, and is throttled afterwards", async () => {
+  it("updates in the background on every start without writing to stdout", async () => {
     const l = layout(root);
     await initLayout(l, bare);
     await update(l, { channel: "release", hooks: noDeps, now: 0 });
@@ -292,24 +284,35 @@ describe("automatic updates", () => {
     expect(lines).toHaveLength(1);
     expect(await versionInfo(running)).toMatchObject({ managed: true, current: "v1.0.0", updateReady: true, channel: "release" });
 
-    // Within 24 h nothing is checked, even with a newer tag waiting.
+    // A subsequent start immediately checks again and picks up a newer tag without waiting 24 h.
     await release("v1.1.0");
-    expect(await autoUpdate({ running, now: now + 60_000, hooks: noDeps, log, env: {} })).toBeUndefined();
-    expect(await readCurrent(l)).toBe("v1.0.0");
+    const second = await autoUpdate({ running, now: now + 60_000, hooks: noDeps, log, env: {} });
+    expect(second).toMatchObject({ action: "updated", current: "v1.1.0" });
+    expect(await readCurrent(l)).toBe("v1.1.0");
+    expect(lines).toHaveLength(2);
+
+    // A concurrent update holding the lock skips quietly without logging an error.
+    await writeFile(l.lockFile, String(process.pid));
+    try {
+      expect(await autoUpdate({ running, now: now + 61_000, hooks: noDeps, log, env: {} })).toBeUndefined();
+      expect(lines).toHaveLength(2);
+    } finally {
+      await rm(l.lockFile, { force: true });
+    }
 
     // Offline or no credentials: one stderr line, no throw, current version kept.
     await writeFile(l.installFile, JSON.stringify({ repo: join(base, "missing.git"), createdAt: "x" }));
-    expect(await autoUpdate({ running, now: now + 25 * 60 * 60 * 1000, hooks: noDeps, log, env: {} })).toBeUndefined();
+    expect(await autoUpdate({ running, now: now + 62_000, hooks: noDeps, log, env: {} })).toBeUndefined();
     expect(lines.at(-1)).toMatch(/^sculkwire: automatic update check failed: git ls-remote failed/);
-    expect(lines).toHaveLength(2);
-    expect(await readCurrent(l)).toBe("v1.0.0");
+    expect(lines).toHaveLength(3);
+    expect(await readCurrent(l)).toBe("v1.1.0");
 
     // Channel off and SCULKWIRE_AUTO_UPDATE=0 skip the check.
     await saveChannel("off");
-    expect(await autoUpdate({ running, now: now + 50 * 60 * 60 * 1000, log, env: {} })).toBeUndefined();
+    expect(await autoUpdate({ running, now: now + 63_000, log, env: {} })).toBeUndefined();
     await saveChannel("release");
-    expect(await autoUpdate({ running, now: now + 50 * 60 * 60 * 1000, log, env: { SCULKWIRE_AUTO_UPDATE: "0" } })).toBeUndefined();
-    expect(lines).toHaveLength(2);
+    expect(await autoUpdate({ running, now: now + 63_000, log, env: { SCULKWIRE_AUTO_UPDATE: "0" } })).toBeUndefined();
+    expect(lines).toHaveLength(3);
     expect(stdout).not.toHaveBeenCalled();
   });
 

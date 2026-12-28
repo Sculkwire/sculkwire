@@ -126,7 +126,7 @@ The first knowledge request downloads docs and samples. This takes about a minut
 
 ## Updating
 
-- An installed sculkwire updates itself, at most once a day, in the background.
+- An installed sculkwire checks for updates in the background on startup.
 - The new version starts with your next session.
 - Docs, typings, samples and the test server also update on their own. Offline, the last copy keeps working.
 

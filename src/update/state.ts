@@ -2,8 +2,6 @@
 import { readJsonOr, writeJsonAtomic } from "../core/fs.ts";
 import type { Layout } from "./layout.ts";
 
-const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
-
 export interface UpdateState {
   /** Version that was current before the last switch (`update --rollback` target). */
   previous?: string;
@@ -25,9 +23,4 @@ export async function patchState(l: Layout, patch: Partial<UpdateState>): Promis
   const next = { ...(await readState(l)), ...patch };
   await writeJsonAtomic(l.stateFile, next);
   return next;
-}
-
-/** Once a check is due: never checked, 24 h passed, or the clock went backwards. */
-export function dueForCheck(state: UpdateState, now: number = Date.now(), intervalMs: number = CHECK_INTERVAL_MS): boolean {
-  return state.lastCheck === undefined || now < state.lastCheck || now - state.lastCheck >= intervalMs;
 }

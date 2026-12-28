@@ -112,7 +112,7 @@ Releases are git tags `vX.Y.Z`. The channel is set in `config.json` in the sculk
 | `main` | The head of the main branch |
 | `off` | No automatic updates. `sculk update` still installs the newest release when run by hand |
 
-Automatic updates run in a managed MCP server after it starts. The check happens at most once every 24 hours, in the background, and never delays startup or a tool call. Every network step has a timeout (20 s for the tag lookup, 3 minutes for the download). A failure writes one line to stderr and keeps the current version. After an update the server sends an MCP logging notice (`sculkwire X.Y.Z installed, restart the session to use it`). The running server keeps its version and the next session starts the new one. `SCULKWIRE_AUTO_UPDATE=0` turns the automatic check off for one process.
+Automatic updates run in a managed MCP server after it starts. The check runs in the background on startup and never delays startup or a tool call. Every network step has a timeout (20 s for the tag lookup, 3 minutes for the download). A failure writes one line to stderr and keeps the current version. After an update the server sends an MCP logging notice (`sculkwire X.Y.Z installed, restart the session to use it`). The running server keeps its version and the next session starts the new one. `SCULKWIRE_AUTO_UPDATE=0` turns the automatic check off for one process.
 
 | Command | Effect |
 |---|---|
@@ -131,4 +131,4 @@ Automatic updates run in a managed MCP server after it starts. The check happens
 2. Commit, then tag `vX.Y.Z` and push the tag.
 3. The `release` workflow runs tsc and vitest, checks that the tag matches `package.json`, builds the in-game agent from `native/` (without `debug-rpc`), and creates the GitHub release with the changelog section as its notes and `sculkwire-agent-<version>-x86_64-windows.zip` plus its `.sha256` as assets. `engine_attach` downloads that archive when no cargo is installed.
 
-Managed installs pick up the tag on their next daily check.
+Managed installs pick up the tag on their next session start.

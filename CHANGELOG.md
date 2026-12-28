@@ -6,6 +6,7 @@ Release notes for sculkwire. Each `## vX.Y.Z` section becomes the GitHub release
 
 ## v0.1.20
 
+- Automatic updates now check on every managed MCP server startup in the background instead of throttling to once every 24 hours; concurrent startups that hit an active `update.lock` skip quietly.
 - BDS 1.27.0+ `script_eval` support: disposable BDS instances automatically copy `config/` and write per-module `config/<script-module-uuid>/permissions.json` with `"allow_eval": true` (preserving `default/permissions.json` `allowed_modules`) for behavior packs declaring `capabilities: ["script_eval"]`, while leaving packs without `script_eval` at BDS's default denial and never modifying the shared BDS install.
 - Bedrock 1.27.0 loot-table reference checks: `validate_pack` and `validate_file` now validate `minecraft:`-namespaced loot entry types (`minecraft:item`, `minecraft:alternatives`) and recurse into `alternatives` `children` and nested entry `pools`.
 - Validator and `component_lookup` speedups: `chooseSchema` skips indexing engine schemas when `rockide/schemas` already covers the file's `format_version`; `component_lookup` reads engine component-table schemas and descriptions with bounded concurrency (`mapConcurrent` promoted to `core/async.ts`).

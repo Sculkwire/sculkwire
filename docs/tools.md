@@ -1174,7 +1174,7 @@ Unpacks one pack of a build into a normal folder: its `__brarchive/*.brarchive` 
 
 ### sculkwire_version
 
-Reports the running version, the update channel (`release`, `main` or `off`) and whether sculkwire runs from a managed install or a development checkout. A managed install checks for a new release at most once a day in the background and installs it for the next session. When that happened, `updateReady` is true and `current` names the installed version. The tool never contacts the network. See [Install and Update](install.md).
+Reports the running version, the update channel (`release`, `main` or `off`) and whether sculkwire runs from a managed install or a development checkout. A managed install checks for a new release in the background on startup and installs it for the next session. When that happened, `updateReady` is true and `current` names the installed version. The tool never contacts the network. See [Install and Update](install.md).
 
 No inputs.
 

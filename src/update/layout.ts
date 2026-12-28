@@ -4,7 +4,7 @@
  * - `current`: symlink to `versions/<version>` (Unix), or `current.txt` holding the version name (Windows).
  * - `bin/sculk` and `bin/sculk.cmd`: stable launchers that run `node <current>/src/cli.ts`. MCP clients are registered
  *   with them, so an update never changes a client config.
- * - `install.json` (repo URL, marks the layout as managed), `update.json` (throttle, previous version, last result).
+ * - `install.json` (repo URL, marks the layout as managed), `update.json` (previous version, last check and result).
  *
  * A version directory is never changed in place: a new version is cloned to a staging directory, checked, then
  * renamed, and `current` switches atomically. A running MCP server keeps its version until it restarts.
