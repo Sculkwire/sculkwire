@@ -11,22 +11,6 @@ import { type JsonDocument, LineIndex, parseJson, parseJsonValue, rangeAtPointer
 const SKIP_DIRS: Record<string, true> = { ".git": true, node_modules: true, ".regolith": true, __pycache__: true };
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 
-/** Run an async mapper over `items` with at most `limit` concurrent operations, preserving order. */
-export async function mapConcurrent<T, R>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let next = 0;
-  const workers = Math.min(Math.max(1, limit), items.length);
-  await Promise.all(
-    Array.from({ length: workers }, async () => {
-      while (next < items.length) {
-        const i = next++;
-        out[i] = await fn(items[i] as T, i);
-      }
-    }),
-  );
-  return out;
-}
-
 /** A diagnostic as a check reports it: `source` defaults to the one its code names (`sourceOf`). */
 export type Finding = Omit<Diagnostic, "source"> & { source?: DiagnosticSource };
 

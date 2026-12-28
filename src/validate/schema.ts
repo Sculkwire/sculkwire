@@ -208,24 +208,18 @@ export async function chooseSchema(
   // route, and takes over when a file targets a format_version newer than rockide's LATEST_GAME_VERSION and the
   // engine dump ships a schema newer than rockide's.
   const rockide = await rockideChoice(packKind, rel, opts);
-  const engine = await engineChoice(kind, value, opts);
-  if (rockide && engine && opts.rockideSchemasDir) {
+  if (!rockide) return engineChoice(kind, value, opts);
+  if (opts.rockideSchemasDir) {
     const fv = formatVersionOf(value);
     const fvTuple = fv ? versionTuple(fv) : [];
     const rockideLatest = await rockideLatestVersion(opts.rockideSchemasDir);
     const rockideTuple = rockideLatest ? versionTuple(rockideLatest) : [];
-    const engineTuple = versionTuple(engine.version ?? "");
-    if (
-      fvTuple.length &&
-      rockideTuple.length &&
-      engineTuple.length &&
-      compareTuples(fvTuple, rockideTuple) > 0 &&
-      compareTuples(engineTuple, rockideTuple) > 0
-    ) {
-      return engine;
+    if (fvTuple.length && rockideTuple.length && compareTuples(fvTuple, rockideTuple) > 0) {
+      const engine = await engineChoice(kind, value, opts);
+      if (engine && compareTuples(versionTuple(engine.version ?? ""), rockideTuple) > 0) return engine;
     }
   }
-  return rockide ?? engine;
+  return rockide;
 }
 
 async function engineChoice(kind: FileKind, value: unknown, opts: SchemaOptions): Promise<SchemaChoice | undefined> {

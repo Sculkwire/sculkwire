@@ -12,7 +12,8 @@ import { cacheDir } from "../core/paths.ts";
 import type { PackKind } from "../core/project.ts";
 import { checkoutCommit, readCommandNames, readSamplesVersion, readScriptModuleVersions, readVanillaData } from "../knowledge/metadata.ts";
 import { classifyFile, type FileKind, JSON_EXT } from "./classify.ts";
-import { Context, loadPack, mapConcurrent, type Pack } from "./context.ts";
+import { mapConcurrent } from "../core/async.ts";
+import { Context, loadPack, type Pack } from "./context.ts";
 import { ReferenceChecker, type RefKind, type VanillaNames } from "./references.ts";
 
 const CACHE_VERSION = 2;

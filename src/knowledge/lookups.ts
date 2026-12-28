@@ -4,6 +4,7 @@
  */
 import { readFile } from "node:fs/promises";
 import { join, posix, relative } from "node:path";
+import { mapConcurrent } from "../core/async.ts";
 import { memoAsync } from "../core/memo.ts";
 import { type Channel, compareDotted } from "../core/version.ts";
 import { DEFAULT_READ_LIMIT, type LineSlice, resolveContainedFile, sliceLines, validateRelativeInput } from "./docs.ts";
@@ -244,10 +245,11 @@ const engineSchemas = memo(async (s) => {
     let entry = byKey.get(key);
     if (!entry) byKey.set(key, (entry = { id, scope, byPath: new Map() }));
     const prev = entry.byPath.get(path);
+    const mergedDesc = desc ?? prev?.desc;
     if (!prev || cmp(fv, prev.fv) < 0) {
-      entry.byPath.set(path, desc ? { fv, path, desc } : prev?.desc ? { fv, path, desc: prev.desc } : { fv, path });
-    } else if (desc && !prev.desc) {
-      prev.desc = desc;
+      entry.byPath.set(path, mergedDesc ? { fv, path, desc: mergedDesc } : { fv, path });
+    } else if (mergedDesc && !prev.desc) {
+      prev.desc = mergedDesc;
     }
   };
 
@@ -262,25 +264,30 @@ const engineSchemas = memo(async (s) => {
     }
   }
 
-  for (const { scope, formatVersion, name, rel } of files) {
-    if (!COMPONENT_TABLES.has(name)) continue;
-    let doc: { properties?: Record<string, { $ref?: string; description?: string }> };
-    try {
-      doc = await readJson(join(schemasBase, ...rel.split("/")));
-    } catch {
-      continue;
-    }
+  type ComponentTableDoc = { properties?: Record<string, { $ref?: string; description?: string }> };
+  const tables = await Promise.all(
+    files
+      .filter((f) => COMPONENT_TABLES.has(f.name))
+      .map(async (f) => ({
+        file: f,
+        doc: await readJson<ComponentTableDoc>(join(schemasBase, ...f.rel.split("/"))).catch(() => undefined),
+      })),
+  );
+  for (const { file: { scope, formatVersion, rel }, doc } of tables) {
+    if (!doc) continue;
     const dir = posix.dirname(rel);
     for (const [id, prop] of Object.entries(doc.properties ?? {})) {
       if (!id.startsWith("minecraft:") || !prop || typeof prop !== "object") continue;
       const desc = typeof prop.description === "string" && prop.description.trim() ? prop.description.trim() : undefined;
       if (typeof prop.$ref === "string") {
-        let targetRel: string;
+        const refFile = prop.$ref.split("#")[0] ?? "";
+        let decoded = refFile;
         try {
-          targetRel = posix.normalize(posix.join(dir, decodeURIComponent(prop.$ref.split("#")[0] ?? "")));
+          decoded = decodeURIComponent(refFile);
         } catch {
-          targetRel = posix.normalize(posix.join(dir, prop.$ref.split("#")[0] ?? ""));
+          // keep raw ref when not valid percent-encoding
         }
+        const targetRel = posix.normalize(posix.join(dir, decoded));
         if (existing.has(targetRel)) {
           const targetFv = targetRel.split("/")[2] ?? formatVersion;
           record(id, scope, targetFv, `metadata/json_schemas/${targetRel}`, desc);
@@ -291,7 +298,7 @@ const engineSchemas = memo(async (s) => {
     }
   }
 
-  for (const e of byKey.values()) {
+  const resolved = await mapConcurrent([...byKey.values()], 32, async (e) => {
     const versions = [...e.byPath.values()].sort((a, b) => cmp(a.fv, b.fv));
     const stable = versions.filter((v) => v.fv !== "beta");
     const latest = (stable.at(-1) ?? versions.at(-1))!;
@@ -300,16 +307,15 @@ const engineSchemas = memo(async (s) => {
       formatVersions: [...new Set(versions.map((v) => v.fv))],
       latest: latest.path,
     };
-    try {
-      const schema = await readJson<{ description?: string }>(join(s.root, latest.path));
-      if (schema.description) ref.description = schema.description;
-      else if (latest.desc) ref.description = latest.desc;
-    } catch {
-      if (latest.desc) ref.description = latest.desc;
-    }
-    const list = out.get(e.id) ?? [];
+    const schema = await readJson<{ description?: string }>(join(s.root, latest.path)).catch(() => undefined);
+    const description = schema?.description || latest.desc;
+    if (description) ref.description = description;
+    return { id: e.id, ref };
+  });
+  for (const { id, ref } of resolved) {
+    const list = out.get(id) ?? [];
     list.push(ref);
-    out.set(e.id, list);
+    out.set(id, list);
   }
   return out;
 });
